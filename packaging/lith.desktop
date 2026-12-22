@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Lith
+Comment=Save instant replay clips
+Exec=lith-client
+Icon=video-display
+Terminal=false
+Categories=AudioVideo;Recorder;
