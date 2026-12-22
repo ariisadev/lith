@@ -19,6 +19,8 @@ This plan is ordered by the chance of losing a recording or reporting a false su
 
 ## Release gate
 
+The independent review found a remaining export failure with synthetic H.264/AAC segments encoded without B-frames. The fixed two-second concat duration can overlap packets at a segment boundary. Using each segment's measured duration passed the same fixture. Resolve this before release and add the no-B-frame fixture to the automated export checks. Hardware applicability still needs testing.
+
 Run formatting, compilation, Clippy, and tests in CI. Use this checklist in the maintainer's Wayland session and record the compositor, portal backend, PipeWire and FFmpeg versions, and GPU and driver where applicable.
 
 - [ ] Launch Lith, deny or cancel screen sharing, then retry and approve. Try closing Lith with the chooser open.
