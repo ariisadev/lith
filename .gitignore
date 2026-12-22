@@ -1,0 +1,36 @@
+# Rust build artifacts
+/target/
+**/target/
+*.rs.bk
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Recordings and replay buffers
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.ts
+/recordings/
+/clips/
+/replays/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+/cache/
+/tmp/
+
+# IDE configuration
+.idea/
+.vscode/
+
+# OS artifacts
+.DS_Store
+Thumbs.db

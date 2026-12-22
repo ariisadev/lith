@@ -1,0 +1,11 @@
+[package]
+name = "lith-client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ashpd = { version = "0.11", features = ["tokio"] }
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+pipewire = "0.10.1"
+iced = "0.14.0"
