@@ -684,6 +684,11 @@ impl FrameInput {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
+            if let Some(status) = child.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "FFmpeg exited while recording: {status}"
+                )));
+            }
             let now = Instant::now();
             let stopping = stop.load(Ordering::Relaxed);
             if stopping
