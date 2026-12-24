@@ -18,7 +18,7 @@ pub fn target_bytes(value: &str) -> Result<u64, String> {
     Ok((mb * 1_000_000.0).floor() as u64)
 }
 
-fn probe(path: &Path) -> Result<(f64, bool, bool), String> {
+fn probe(path: &Path) -> Result<(f64, usize, bool), String> {
     let mut command = Command::new("ffprobe");
     command
         .args([
@@ -46,7 +46,7 @@ fn probe(path: &Path) -> Result<(f64, bool, bool), String> {
         .ok_or("Could not read the MP4 video or its duration")?;
     Ok((
         duration,
-        info.lines().any(|s| s == "codec_type=audio"),
+        info.lines().filter(|s| *s == "codec_type=audio").count(),
         info.lines().any(|s| s == "codec_name=h264"),
     ))
 }
@@ -83,10 +83,10 @@ fn compress_with(
     let source = fs::canonicalize(source).map_err(|e| e.to_string())?;
     let folder = source.parent().ok_or("Clip has no containing folder")?;
     let stem = source.file_stem().ok_or("Clip has no filename")?;
-    let (duration, audio, _) = probe(&source)?;
+    let (duration, audio_tracks, _) = probe(&source)?;
     // Reserve room for MP4 headers and sample tables before splitting the stream budget.
     let budget = target.saturating_sub((target / 20).max(8192)) as f64 * 8.0 / duration;
-    let audio_bps = if audio { AUDIO_BPS } else { 0.0 };
+    let audio_bps = audio_tracks as f64 * AUDIO_BPS;
     let bitrate = (budget - audio_bps).min(100_000_000.0);
     if bitrate < MIN_VIDEO_BPS {
         return Err("Target is too small for this clip. Increase the target size.".into());
@@ -108,7 +108,7 @@ fn compress_with(
                 &output,
                 target,
                 duration,
-                audio,
+                audio_tracks,
                 bitrate,
                 (name, args),
                 &progress,
@@ -155,7 +155,7 @@ fn encode_to_target(
     output: &Path,
     target: u64,
     duration: f64,
-    audio: bool,
+    audio_tracks: usize,
     mut bitrate: f64,
     (name, args): (&str, &[String]),
     progress: &impl Fn(&str, u32, u32),
@@ -178,7 +178,7 @@ fn encode_to_target(
                 "-i",
             ])
             .arg(source)
-            .args(["-map", "0:V:0", "-map", "0:a:0?"]);
+            .args(["-map", "0:V:0", "-map", "0:a?"]);
         command.args(crate::encoder::configure_video_args(
             args,
             Some("pad=ceil(iw/2)*2:ceil(ih/2)*2"),
@@ -227,7 +227,7 @@ fn encode_to_target(
         if size == 0
             || !h264
             || (duration - encoded_duration).abs() > 0.25
-            || audio != encoded_audio
+            || audio_tracks != encoded_audio
         {
             return Err("Compressed clip failed duration or stream verification".into());
         }
@@ -322,8 +322,8 @@ mod tests {
         assert!(updates.get() > 1);
         assert!(size > 0 && size <= target);
         assert_eq!(size, fs::metadata(&export).unwrap().len());
-        let (duration, audio, h264) = probe(&export).unwrap();
-        assert!((duration - 4.0).abs() < 0.1 && audio && h264);
+        let (duration, audio_tracks, h264) = probe(&export).unwrap();
+        assert!((duration - 4.0).abs() < 0.1 && audio_tracks == 1 && h264);
         assert!(
             Command::new("ffmpeg")
                 .args(["-v", "error", "-xerror", "-i"])
@@ -369,8 +369,8 @@ mod tests {
         .unwrap();
         assert!((2..=ATTEMPTS).contains(&attempts.get()));
         assert!(size <= 10_000);
-        let (duration, audio, h264) = probe(&export).unwrap();
-        assert!((duration - 0.2).abs() < 0.02 && !audio && h264);
+        let (duration, audio_tracks, h264) = probe(&export).unwrap();
+        assert!((duration - 0.2).abs() < 0.02 && audio_tracks == 0 && h264);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
 
         let fell_back = Cell::new(false);
@@ -390,6 +390,65 @@ mod tests {
         assert_eq!(encoder, "Software fallback");
         assert!(size <= 20_000);
         assert!(probe(&fallback).is_ok());
-        assert_eq!(fs::read_dir(dir).unwrap().count(), 6);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 6);
+
+        let multi = dir.join("multi");
+        fs::create_dir(&multi).unwrap();
+        let source = multi.join("separate-tracks.mp4");
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=160x90:rate=24:duration=2",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=2",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=880:sample_rate=48000:duration=2",
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-map",
+                    "2:a:0",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "24",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "64k",
+                ])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let original = fs::read(&source).unwrap();
+        let (export, size, _) =
+            compress(&source, 200_000, "Software", "Auto", |_, _, _| {}).unwrap();
+        assert!(size <= 200_000);
+        let (duration, audio_tracks, h264) = probe(&export).unwrap();
+        assert!((duration - 2.0).abs() < 0.1 && audio_tracks == 2 && h264);
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-xerror", "-i"])
+                .arg(&export)
+                .args(["-f", "null", "-"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
     }
 }

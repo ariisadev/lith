@@ -1,7 +1,7 @@
 mod library;
 mod preferences;
 
-use crate::recorder::{BUFFER_BYTES, Settings};
+use crate::recorder::{AudioTrackMode, BUFFER_BYTES, Settings};
 use crate::{Command, Status, smart_export};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::{
@@ -86,6 +86,7 @@ struct Form {
     audio_source: String,
     microphone: crate::recorder::MicrophoneSettings,
     microphone_volume: String,
+    audio_tracks: AudioTrackMode,
     prefix: String,
     export_presets: String,
     mode: String,
@@ -110,6 +111,7 @@ impl From<&Preferences> for Form {
             audio_source: s.audio_source.clone(),
             microphone: s.microphone.clone(),
             microphone_volume: s.microphone.volume.to_string(),
+            audio_tracks: s.audio_tracks,
             prefix: s.filename_prefix.clone(),
             export_presets: prefs.export_presets.join(", "),
             mode: prefs.mode.clone(),
@@ -151,6 +153,7 @@ impl Form {
                         .map_err(|_| "Microphone volume must be 0–100")?,
                     ..self.microphone.clone()
                 },
+                audio_tracks: self.audio_tracks,
                 filename_prefix: self.prefix.clone(),
             },
             export_presets: self
@@ -180,6 +183,7 @@ enum Message {
     Audio(bool),
     Microphone(bool),
     MicrophoneMute(bool),
+    AudioTracks(AudioTrackMode),
     #[cfg(windows)]
     RefreshAudio,
     #[cfg(windows)]
@@ -489,6 +493,7 @@ impl App {
             Message::Audio(v) => self.form.audio = v,
             Message::Microphone(v) => self.form.microphone.enabled = v,
             Message::MicrophoneMute(v) => self.form.microphone.muted = v,
+            Message::AudioTracks(v) => self.form.audio_tracks = v,
             #[cfg(windows)]
             Message::RefreshAudio => {
                 self.audio_devices = None;
@@ -1268,6 +1273,16 @@ impl App {
                     &self.form.microphone_volume,
                     Field::MicrophoneVolume,
                 ))
+                .push(text("Audio tracks").size(14))
+                .push(pick_list(
+                    [
+                        AudioTrackMode::Mixed,
+                        AudioTrackMode::Separate,
+                        AudioTrackMode::MixedAndSeparate,
+                    ],
+                    Some(self.form.audio_tracks),
+                    Message::AudioTracks,
+                ))
                 .push(button("Refresh microphones").on_press(Message::RefreshMicrophones));
             (
                 card(audio.push(button("Refresh playback devices").on_press(Message::RefreshAudio))),
@@ -1329,6 +1344,12 @@ impl App {
             let audio = card(
                 audio
                     .push(button("Refresh microphones").on_press(Message::RefreshPulseMicrophones))
+                    .push(text("Audio tracks").size(14))
+                    .push(pick_list(
+                        [AudioTrackMode::Mixed, AudioTrackMode::Separate, AudioTrackMode::MixedAndSeparate],
+                        Some(self.form.audio_tracks),
+                        Message::AudioTracks,
+                    ))
                     .push(text("Playback sources ending in .monitor are excluded from microphone selection.").size(13))
                     .spacing(10),
             );

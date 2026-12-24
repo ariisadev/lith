@@ -36,7 +36,27 @@ pub struct Settings {
     pub audio: bool,
     pub audio_source: String,
     pub microphone: MicrophoneSettings,
+    pub audio_tracks: AudioTrackMode,
     pub filename_prefix: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioTrackMode {
+    #[default]
+    Mixed,
+    Separate,
+    MixedAndSeparate,
+}
+
+impl std::fmt::Display for AudioTrackMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Mixed => "Mixed",
+            Self::Separate => "Separate",
+            Self::MixedAndSeparate => "Mixed + separate",
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -139,6 +159,7 @@ impl Default for Settings {
             audio: true,
             audio_source: "@DEFAULT_MONITOR@".into(),
             microphone: MicrophoneSettings::default(),
+            audio_tracks: AudioTrackMode::Mixed,
             filename_prefix: "lith".into(),
         }
     }
@@ -388,6 +409,7 @@ fn spawn_encoder(
             &audio_indices,
             microphone_index,
             settings.microphone.volume,
+            settings.audio_tracks,
         ));
     }
     let scale = if let (Some(w), Some(h)) = (settings.width, settings.height) {
@@ -439,35 +461,84 @@ fn audio_output_args(
     inputs: &[u32],
     microphone_index: Option<u32>,
     microphone_volume: u8,
+    mode: AudioTrackMode,
 ) -> Vec<String> {
-    let mut args = vec!["-map".into(), "0:v:0".into()];
-    match inputs {
-        [index] => {
-            args.extend(["-map".into(), format!("{index}:a:0")]);
-            let filter = if Some(*index) == microphone_index {
-                format!(
-                    "volume={}:aresample=async=1000:first_pts=0,apad",
-                    microphone_volume as f64 / 100.0
-                )
+    let mut filters = Vec::new();
+    let mut track_labels = Vec::new();
+    let mut mixed_labels = Vec::new();
+    for (number, index) in inputs.iter().enumerate() {
+        let is_mic = Some(*index) == microphone_index;
+        let mut source = if is_mic {
+            format!("[{index}:a:0]volume={}", microphone_volume as f64 / 100.0)
+        } else {
+            format!("[{index}:a:0]anull")
+        };
+        source.push_str(",aresample=async=1000:first_pts=0,apad");
+        let track = format!("track{number}");
+        let title = if is_mic {
+            "Microphone"
+        } else {
+            "Desktop audio"
+        };
+        track_labels.push((track.clone(), title));
+        if mode == AudioTrackMode::MixedAndSeparate {
+            let mixed = format!("mix{number}");
+            source.push_str(&format!(",asplit=2[{mixed}][{track}]"));
+            mixed_labels.push(format!("[{mixed}]"));
+        } else {
+            source.push_str(&format!("[{track}]"));
+            if mode == AudioTrackMode::Mixed {
+                mixed_labels.push(format!("[{track}]"));
+            }
+        }
+        filters.push(source);
+    }
+    let mut maps = Vec::new();
+    if mode != AudioTrackMode::Separate {
+        if mixed_labels.len() == 1 {
+            maps.push(mixed_labels[0].clone());
+        } else {
+            filters.push(format!(
+                "{}amix=inputs={}:duration=longest:dropout_transition=0,aresample=async=1000:first_pts=0,apad[mixed]",
+                mixed_labels.concat(),
+                mixed_labels.len()
+            ));
+            maps.push("[mixed]".into());
+        }
+    }
+    if mode != AudioTrackMode::Mixed {
+        maps.extend(track_labels.iter().map(|(label, _)| format!("[{label}]")));
+    }
+    let mut args = vec![
+        "-map".into(),
+        "0:v:0".into(),
+        "-filter_complex".into(),
+        filters.join(";"),
+    ];
+    for (index, map) in maps.iter().enumerate() {
+        args.extend(["-map".into(), map.clone()]);
+        let title = if mode == AudioTrackMode::Mixed && index == 0
+            || mode == AudioTrackMode::MixedAndSeparate && index == 0
+        {
+            "Mixed"
+        } else {
+            let track_index = if mode == AudioTrackMode::MixedAndSeparate {
+                index - 1
             } else {
-                "aresample=async=1000:first_pts=0,apad".into()
+                index
             };
-            args.extend(["-af".into(), filter]);
-        }
-        [desktop, microphone] => {
-            let filter = format!(
-                "[{desktop}:a:0]anull[desktop];[{microphone_index}:a:0]volume={}[mic];[desktop][mic]amix=inputs=2:duration=longest:dropout_transition=0,aresample=async=1000:first_pts=0,apad[aout]",
-                microphone_volume as f64 / 100.0,
-                microphone_index = microphone,
-            );
-            args.extend([
-                "-filter_complex".into(),
-                filter,
-                "-map".into(),
-                "[aout]".into(),
-            ]);
-        }
-        _ => return args,
+            track_labels[track_index].1
+        };
+        args.extend([
+            format!("-metadata:s:a:{index}"),
+            format!("title={title}"),
+            format!("-disposition:a:{index}"),
+            if index == 0 {
+                "default".into()
+            } else {
+                "0".into()
+            },
+        ]);
     }
     args.extend([
         "-c:a".into(),
@@ -1701,6 +1772,7 @@ mod tests {
         assert!(!settings.microphone.enabled);
         assert_eq!(settings.microphone.source, "@DEFAULT_SOURCE@");
         assert_eq!(settings.microphone.volume, 100);
+        assert_eq!(settings.audio_tracks, AudioTrackMode::Mixed);
     }
 
     #[cfg(unix)]
@@ -1726,87 +1798,110 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&root).unwrap();
-        let output = root.join("mixed.mp4");
-        let status = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=s=64x64:r=10:d=1",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000:duration=0.2",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=880:sample_rate=48000:duration=0.2",
-            ])
-            .args(audio_output_args(&[1, 2], Some(2), 50))
-            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-t", "1"])
-            .arg(&output)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let probe = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "stream=codec_type,duration",
-                "-of",
-                "csv=p=0",
-            ])
-            .arg(&output)
-            .output()
-            .unwrap();
-        assert!(probe.status.success());
-        assert_eq!(String::from_utf8_lossy(&probe.stdout).lines().count(), 2);
-        assert!(
-            String::from_utf8_lossy(&probe.stdout)
+        for (mode, expected_audio) in [
+            (AudioTrackMode::Mixed, 1),
+            (AudioTrackMode::Separate, 2),
+            (AudioTrackMode::MixedAndSeparate, 3),
+        ] {
+            let output = root.join(format!("{mode}.mp4"));
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=10:d=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=0.2",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=880:sample_rate=48000:duration=0.2",
+                ])
+                .args(audio_output_args(&[1, 2], Some(2), 50, mode))
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-t", "1"])
+                .arg(&output)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{mode}");
+            let probe = Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type,duration",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(&output)
+                .output()
+                .unwrap();
+            assert!(probe.status.success());
+            let streams = String::from_utf8_lossy(&probe.stdout);
+            assert_eq!(streams.lines().count(), expected_audio + 1, "{mode}");
+            assert!(streams
                 .lines()
-                .any(|line| line.starts_with("video,") && line.trim_end().ends_with("1.000000"))
-        );
-        let decoded = Command::new("ffmpeg")
-            .args(["-v", "error", "-i"])
-            .arg(&output)
-            .args([
-                "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
-            ])
-            .output()
-            .unwrap();
-        assert!(decoded.status.success());
-        for frequency in [440.0, 880.0] {
-            let (real, imaginary) = decoded
-                .stdout
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .take(24_000)
-                .enumerate()
-                .map(|(index, bytes)| {
-                    let sample = f64::from(i16::from_le_bytes([bytes[0], bytes[1]]));
-                    let phase = std::f64::consts::TAU * frequency * index as f64 / 48_000.0;
-                    (sample * phase.cos(), sample * phase.sin())
-                })
-                .fold((0.0, 0.0), |(real, imaginary), (r, i)| {
-                    (real + r, imaginary + i)
-                });
+                .any(|line| line.starts_with("video,") && line.trim_end().ends_with("1.000000")));
+            let checks: &[(usize, f64)] = match mode {
+                AudioTrackMode::Mixed => &[(0, 440.0), (0, 880.0)],
+                AudioTrackMode::Separate => &[(0, 440.0), (1, 880.0)],
+                AudioTrackMode::MixedAndSeparate => {
+                    &[(0, 440.0), (0, 880.0), (1, 440.0), (2, 880.0)]
+                }
+            };
+            for (track, frequency) in checks {
+                let track_map = format!("0:a:{track}");
+                let decoded = Command::new("ffmpeg")
+                    .args(["-v", "error", "-i"])
+                    .arg(&output)
+                    .args([
+                        "-map",
+                        track_map.as_str(),
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "48000",
+                        "-f",
+                        "s16le",
+                        "-",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(decoded.status.success());
+                let (real, imaginary) = decoded
+                    .stdout
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .take(24_000)
+                    .enumerate()
+                    .map(|(index, bytes)| {
+                        let sample = f64::from(i16::from_le_bytes([bytes[0], bytes[1]]));
+                        let phase = std::f64::consts::TAU * frequency * index as f64 / 48_000.0;
+                        (sample * phase.cos(), sample * phase.sin())
+                    })
+                    .fold((0.0, 0.0), |(real, imaginary), (r, i)| {
+                        (real + r, imaginary + i)
+                    });
+                assert!(
+                    real.hypot(imaginary) > 1_000_000.0,
+                    "missing {frequency} Hz source in track {track}"
+                );
+            }
             assert!(
-                real.hypot(imaginary) > 1_000_000.0,
-                "missing {frequency} Hz source"
+                Command::new("ffmpeg")
+                    .args(["-v", "error", "-xerror", "-i"])
+                    .arg(&output)
+                    .args(["-f", "null", "-"])
+                    .status()
+                    .unwrap()
+                    .success()
             );
         }
-        let decode = Command::new("ffmpeg")
-            .args(["-v", "error", "-xerror", "-i"])
-            .arg(&output)
-            .args(["-f", "null", "-"])
-            .status()
-            .unwrap();
-        assert!(decode.success());
         fs::remove_dir_all(root).unwrap();
     }
 

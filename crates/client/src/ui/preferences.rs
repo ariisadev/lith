@@ -140,10 +140,15 @@ mod tests {
     fn preferences_round_trip_and_validate() {
         let mut prefs = Preferences::default();
         prefs.settings.microphone.source = "usb-mic-1".into();
+        prefs.settings.audio_tracks = crate::recorder::AudioTrackMode::Separate;
         let data = toml::to_string(&prefs).unwrap();
         let mut loaded: Preferences = toml::from_str(&data).unwrap();
         assert!(loaded.validate().is_ok());
         assert_eq!(loaded.settings.microphone.source, "usb-mic-1");
+        assert_eq!(
+            loaded.settings.audio_tracks,
+            crate::recorder::AudioTrackMode::Separate
+        );
         loaded.settings.filename_prefix = "../bad".into();
         assert!(loaded.validate().is_err());
     }
