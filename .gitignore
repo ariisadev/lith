@@ -30,6 +30,11 @@
 # IDE configuration
 .idea/
 .vscode/
+/.codex/
+/.agents/
+/AGENTS.md
+/LITH_ROADMAP.md
+/RELEASE_PLAN.md
 
 # OS artifacts
 .DS_Store

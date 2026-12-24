@@ -2,7 +2,7 @@ mod library;
 mod preferences;
 
 use crate::recorder::{BUFFER_BYTES, Settings};
-use crate::{Command, Status};
+use crate::{Command, Status, smart_export};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::{
     button, checkbox, column, container, image, pick_list, responsive, row, scrollable, text,
@@ -68,6 +68,7 @@ enum Field {
     Shortcut,
     AudioSource,
     Prefix,
+    ExportPresets,
 }
 
 #[derive(Debug, Clone)]
@@ -81,7 +82,9 @@ struct Form {
     shortcut: String,
     audio: bool,
     audio_source: String,
+    microphone: crate::recorder::MicrophoneSettings,
     prefix: String,
+    export_presets: String,
     mode: String,
     accent: String,
 }
@@ -102,7 +105,9 @@ impl From<&Preferences> for Form {
             shortcut: s.shortcut.clone(),
             audio: s.audio,
             audio_source: s.audio_source.clone(),
+            microphone: s.microphone.clone(),
             prefix: s.filename_prefix.clone(),
+            export_presets: prefs.export_presets.join(", "),
             mode: prefs.mode.clone(),
             accent: prefs.accent.clone(),
         }
@@ -135,8 +140,14 @@ impl Form {
                 shortcut: self.shortcut.clone(),
                 audio: self.audio,
                 audio_source: self.audio_source.clone(),
+                microphone: self.microphone.clone(),
                 filename_prefix: self.prefix.clone(),
             },
+            export_presets: self
+                .export_presets
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .collect(),
             mode: self.mode.clone(),
             accent: self.accent.clone(),
         };
@@ -157,6 +168,10 @@ enum Message {
     Save,
     Field(Field, String),
     Audio(bool),
+    #[cfg(windows)]
+    RefreshAudio,
+    #[cfg(windows)]
+    AudioDevices(Result<Vec<crate::recorder::windows_audio::Device>, String>),
     Mode(String),
     Accent(String),
     Apply,
@@ -175,6 +190,10 @@ enum Message {
     Open(PathBuf),
     Opened(Result<(), String>),
     ActionDone(Result<(), String>),
+    ExportTarget(String),
+    ExportEncoder(&'static str),
+    Compress,
+    Compressed(Result<(PathBuf, u64, String), String>),
 }
 
 struct App {
@@ -203,6 +222,12 @@ struct App {
     loading: bool,
     generation: u64,
     revision: u64,
+    export_target: String,
+    compression: Option<Arc<Mutex<String>>>,
+    export_encoder: &'static str,
+    compression_notice: String,
+    #[cfg(windows)]
+    audio_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
 }
 
 impl App {
@@ -234,6 +259,12 @@ impl App {
             loading: true,
             generation: 0,
             revision: 0,
+            export_target: "10".into(),
+            compression: None,
+            export_encoder: "Auto",
+            compression_notice: String::new(),
+            #[cfg(windows)]
+            audio_devices: None,
         }
     }
 
@@ -375,6 +406,14 @@ impl App {
                 self.tab = tab;
                 self.notice.clear();
                 self.confirm_delete = false;
+                #[cfg(windows)]
+                if tab == Tab::Settings {
+                    self.audio_devices = None;
+                    return blocking(
+                        crate::recorder::windows_audio::devices,
+                        Message::AudioDevices,
+                    );
+                }
                 if tab == Tab::Clips && self.ready {
                     return self.scan();
                 }
@@ -400,8 +439,19 @@ impl App {
                 Field::Shortcut => self.form.shortcut = value,
                 Field::AudioSource => self.form.audio_source = value,
                 Field::Prefix => self.form.prefix = value,
+                Field::ExportPresets => self.form.export_presets = value,
             },
             Message::Audio(v) => self.form.audio = v,
+            #[cfg(windows)]
+            Message::RefreshAudio => {
+                self.audio_devices = None;
+                return blocking(
+                    crate::recorder::windows_audio::devices,
+                    Message::AudioDevices,
+                );
+            }
+            #[cfg(windows)]
+            Message::AudioDevices(devices) => self.audio_devices = Some(devices),
             Message::Mode(v) => self.form.mode = v,
             Message::Accent(v) => self.form.accent = v,
             Message::Apply if self.ready => match self.form.preferences() {
@@ -521,6 +571,64 @@ impl App {
                     let dir = self.prefs.settings.output.clone();
                     return blocking(move || library::delete(&dir, &clip), Message::ActionDone);
                 }
+            }
+            Message::ExportTarget(value) => self.export_target = value,
+            Message::ExportEncoder(mode) => self.export_encoder = mode,
+            Message::Compress if !self.acting && !self.loading && !self.confirm_delete => {
+                let Some(clip) = self
+                    .clips
+                    .iter()
+                    .find(|c| Some(&c.path) == self.selected.as_ref())
+                    .cloned()
+                else {
+                    return Task::none();
+                };
+                let target = match smart_export::target_bytes(&self.export_target) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        self.compression_notice = error;
+                        return Task::none();
+                    }
+                };
+                let folder = self.prefs.settings.output.clone();
+                let progress = Arc::new(Mutex::new("Reading clip…".into()));
+                let mode = self.export_encoder;
+                let preferred = self.prefs.settings.encoder.clone();
+                self.compression_notice.clear();
+                self.compression = Some(progress.clone());
+                self.acting = true;
+                return blocking(
+                    move || {
+                        library::check_file(&folder, &clip).map_err(|e| e.to_string())?;
+                        smart_export::compress(
+                            &clip.path,
+                            target,
+                            mode,
+                            &preferred,
+                            |name, attempt, percent| {
+                                *progress.lock().unwrap() = if attempt == 0 {
+                                    format!("{name}…")
+                                } else {
+                                    format!("{name} · Attempt {attempt} · {percent}%")
+                                };
+                            },
+                        )
+                    },
+                    Message::Compressed,
+                );
+            }
+            Message::Compressed(result) => {
+                self.acting = false;
+                self.compression = None;
+                self.compression_notice = match result {
+                    Ok((path, size, encoder)) => format!(
+                        "Saved {} ({:.3} MB) · {encoder}",
+                        clip_name(&path),
+                        size as f64 / 1_000_000.0
+                    ),
+                    Err(error) => format!("Smart Export failed: {error}"),
+                };
+                return self.scan();
             }
             Message::Open(path) => return Task::perform(library::open(path), Message::Opened),
             Message::Opened(Err(e)) => self.notice = e,
@@ -658,7 +766,9 @@ impl App {
                 )),
                 text(format!(
                     "Save shortcut  ·  {}",
-                    if self.shown.shortcut_hint.is_empty() {
+                    if cfg!(windows) && self.shown.shortcut_hint.is_empty() {
+                        "Ctrl+S in Lith"
+                    } else if self.shown.shortcut_hint.is_empty() {
                         "Unbound"
                     } else {
                         &self.shown.shortcut_hint
@@ -847,6 +957,36 @@ impl App {
                 .spacing(8),
             );
             pane = pane
+                .push(text("Smart Export").size(17))
+                .push(
+                    pick_list(
+                        self.prefs
+                            .export_presets
+                            .iter()
+                            .map(|size| format!("{size} MB"))
+                            .collect::<Vec<_>>(),
+                        None::<String>,
+                        |value| Message::ExportTarget(value.trim_end_matches(" MB").to_owned()),
+                    )
+                    .placeholder("Size presets"),
+                )
+                .push(text("Export encoder").size(14))
+                .push(pick_list(
+                    ["Auto", "Hardware", "Software"],
+                    Some(self.export_encoder),
+                    Message::ExportEncoder,
+                ))
+                .push(text("Maximum file size (MB)").size(14))
+                .push(text_input("Target MB", &self.export_target).on_input(Message::ExportTarget))
+                .push(
+                    button("Export compressed copy")
+                        .style(button::secondary)
+                        .on_press_maybe(
+                            (!self.acting && !self.loading && !self.confirm_delete)
+                                .then_some(Message::Compress),
+                        ),
+                );
+            pane = pane
                 .push(text("Rename clip").size(14))
                 .push(
                     text_input("Clip name", &self.rename)
@@ -987,20 +1127,64 @@ impl App {
                 ),
                 text("Encoder").size(14),
                 pick_list(
-                    ["Auto", "Software", "VAAPI", "NVENC"],
+                    if cfg!(windows) {
+                        &["Auto", "Software", "NVENC"][..]
+                    } else {
+                        &["Auto", "Software", "VAAPI", "NVENC"][..]
+                    },
                     Some(self.form.encoder.as_str()),
                     |v| Message::Field(Field::Encoder, v.into())
                 ),
             ]
             .spacing(10),
         );
-        let audio = card(column![
+        #[cfg(windows)]
+        let (audio, shortcuts) = {
+            let selected = match &self.audio_devices {
+                Some(Ok(devices)) => devices
+                    .iter()
+                    .find(|d| d.id == self.form.audio_source)
+                    .cloned(),
+                _ => None,
+            };
+            let mut audio = column![
+                text("Audio").size(22),
+                checkbox(self.form.audio)
+                    .label("Record desktop audio")
+                    .on_toggle(Message::Audio),
+            ]
+            .spacing(10);
+            audio = match &self.audio_devices {
+                Some(Ok(devices)) => audio.push(
+                    pick_list(devices.clone(), selected, |device| {
+                        Message::Field(Field::AudioSource, device.id)
+                    })
+                    .placeholder("Select a playback device"),
+                ),
+                Some(Err(error)) => {
+                    audio.push(text(format!("Could not list playback devices: {error}")))
+                }
+                None => audio.push(text("Finding playback devices…")),
+            };
+            (
+                card(audio.push(button("Refresh playback devices").on_press(Message::RefreshAudio))),
+                card(column![
+                    text("Shortcuts").size(22),
+                    text(&self.shown.shortcut),
+                    field("Save replay shortcut", &self.form.shortcut, Field::Shortcut),
+                    text("Example: Ctrl+Shift+F9. Ctrl+S also saves a replay when Lith is focused.").size(13),
+                ].spacing(10)),
+            )
+        };
+        #[cfg(unix)]
+        let (audio, shortcuts) = {
+            let audio = card(column![
             text("Audio").size(22),
             checkbox(self.form.audio).label("Record desktop audio").on_toggle(Message::Audio),
             field("PulseAudio playback monitor source", &self.form.audio_source, Field::AudioSource),
             text("Use the monitor of your playback device. Routing is controlled by the audio server.").size(13),
         ].spacing(10));
-        let shortcuts = card(
+            let shortcuts = card(
             column![
                 text("Shortcuts").size(22),
                 text(format!(
@@ -1018,11 +1202,18 @@ impl App {
             ]
             .spacing(10),
         );
+            (audio, shortcuts)
+        };
         let storage = card(
             column![
                 text("Storage").size(22),
                 field("Output folder", &self.form.output, Field::Output),
                 field("Clip filename prefix", &self.form.prefix, Field::Prefix),
+                field(
+                    "Export presets in MB (comma separated)",
+                    &self.form.export_presets,
+                    Field::ExportPresets
+                ),
                 text(format!(
                     "Live buffer  ·  {:.1} / {} MiB",
                     self.shown.buffer_bytes as f64 / 1048576.0,
@@ -1079,16 +1270,23 @@ impl App {
     }
 
     fn feedback(&self) -> Element<'_, Message> {
+        let export = if let Some(progress) = &self.compression {
+            format!("Smart Export · {}", progress.lock().unwrap())
+        } else {
+            self.compression_notice.clone()
+        };
         let notice = if self.notice.is_empty() {
             &self.shown.notice
         } else {
             &self.notice
         };
-        if notice.is_empty() {
-            iced::widget::Space::new().height(0).into()
-        } else {
-            card(text(notice).size(14))
+        let mut messages = column![].spacing(6);
+        for message in [notice, &export] {
+            if !message.is_empty() {
+                messages = messages.push(card(text(message.to_owned()).size(14)));
+            }
         }
+        messages.into()
     }
 }
 

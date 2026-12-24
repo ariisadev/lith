@@ -3,6 +3,7 @@ use iced::{Color, Theme, theme::Palette};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
@@ -12,6 +13,7 @@ pub struct Preferences {
     pub settings: Settings,
     pub mode: String,
     pub accent: String,
+    pub export_presets: Vec<String>,
 }
 
 impl Default for Preferences {
@@ -20,6 +22,7 @@ impl Default for Preferences {
             settings: Settings::default(),
             mode: "System".into(),
             accent: "Lavender".into(),
+            export_presets: ["8", "10", "25"].map(String::from).to_vec(),
         }
     }
 }
@@ -31,6 +34,14 @@ impl Preferences {
             || !matches!(self.accent.as_str(), "Lavender" | "Blue" | "Teal")
         {
             return Err("Invalid appearance settings".into());
+        }
+        if !(1..=8).contains(&self.export_presets.len())
+            || self
+                .export_presets
+                .iter()
+                .any(|value| crate::smart_export::target_bytes(value).is_err())
+        {
+            return Err("Set 1–8 export presets between 0.01 and 10000 MB".into());
         }
         Ok(())
     }
@@ -63,12 +74,20 @@ impl Preferences {
 }
 
 fn path() -> Result<PathBuf, String> {
+    #[cfg(unix)]
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
         .ok_or("No configuration directory available")?;
-    Ok(base.join("lith").join("settings.toml"))
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or("APPDATA is unavailable")?;
+    Ok(base
+        .join(if cfg!(windows) { "Lith" } else { "lith" })
+        .join("settings.toml"))
 }
 
 pub fn load() -> Result<Preferences, String> {
@@ -93,15 +112,15 @@ pub fn save(prefs: &Preferences) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .as_nanos();
     let temp = dir.join(format!(".settings-{}-{nonce}.tmp", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|e| e.to_string())?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&temp).map_err(|e| e.to_string())?;
     let result = (|| {
         file.write_all(data.as_bytes())?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temp, &path)
     })();
     let _ = fs::remove_file(temp);
@@ -113,10 +132,12 @@ mod tests {
     use super::*;
     #[test]
     fn preferences_round_trip_and_validate() {
-        let prefs = Preferences::default();
+        let mut prefs = Preferences::default();
+        prefs.settings.microphone.source = "usb-mic-1".into();
         let data = toml::to_string(&prefs).unwrap();
         let mut loaded: Preferences = toml::from_str(&data).unwrap();
         assert!(loaded.validate().is_ok());
+        assert_eq!(loaded.settings.microphone.source, "usb-mic-1");
         loaded.settings.filename_prefix = "../bad".into();
         assert!(loaded.validate().is_err());
     }

@@ -13,3 +13,22 @@ jobs:
       - run: cargo check --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: choco install ffmpeg --yes --no-progress
+      - name: Check media tools on PATH
+        run: |
+          Get-Command ffmpeg, ffprobe -ErrorAction Stop
+          if (-not (ffmpeg -hide_banner -encoders | Select-String -Quiet 'libx264')) {
+            throw 'FFmpeg needs libx264 for the recorder regression tests.'
+          }
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo check --locked --workspace --all-targets
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release -p lith-client
+      - run: ./packaging/package-windows.ps1

@@ -1,12 +1,9 @@
 use iced::widget::image::Handle;
-use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct Clip {
@@ -14,8 +11,7 @@ pub struct Clip {
     pub size: u64,
     pub date: u64,
     pub created: bool,
-    dev: u64,
-    ino: u64,
+    identity: (u64, u64),
 }
 
 #[derive(Debug, Clone)]
@@ -57,8 +53,7 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
             size: metadata.len(),
             date: date.map_or(0, |d| d.as_secs()),
             created: created.is_some(),
-            dev: metadata.dev(),
-            ino: metadata.ino(),
+            identity: file_identity(&entry.path(), &metadata).map_err(|e| e.to_string())?,
         });
     }
     clips.sort_by_key(|clip| std::cmp::Reverse(clip.date));
@@ -67,12 +62,9 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
 
 pub fn preview(path: &Path) -> Result<Preview, String> {
     let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
-    let probe = Command::new("timeout")
+    let mut command = Command::new("ffprobe");
+    command
         .args([
-            "-k",
-            "1",
-            "8",
-            "ffprobe",
             "-v",
             "error",
             "-show_entries",
@@ -80,27 +72,25 @@ pub fn preview(path: &Path) -> Result<Preview, String> {
             "-of",
             "default=noprint_wrappers=1",
         ])
-        .arg(&path)
-        .output()
+        .arg(&path);
+    let probe = crate::platform::media_output(&mut command, Duration::from_secs(8))
         .map_err(|e| e.to_string())?;
     if !probe.status.success() {
         return Err("Could not inspect clip".into());
     }
-    let raw = Command::new("timeout")
-        .args(["-k", "1", "8", "ffmpeg", "-v", "error", "-i"])
-        .arg(&path)
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:(ow-iw)/2:(oh-ih)/2",
-            "-pix_fmt",
-            "rgba",
-            "-f",
-            "rawvideo",
-            "-",
-        ])
-        .output()
+    let mut command = Command::new("ffmpeg");
+    command.args(["-v", "error", "-i"]).arg(&path).args([
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:(ow-iw)/2:(oh-ih)/2",
+        "-pix_fmt",
+        "rgba",
+        "-f",
+        "rawvideo",
+        "-",
+    ]);
+    let raw = crate::platform::media_output(&mut command, Duration::from_secs(8))
         .map_err(|e| e.to_string())?;
     if !raw.status.success() || raw.stdout.len() != 160 * 90 * 4 {
         return Err("Could not generate thumbnail".into());
@@ -142,7 +132,30 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn check_file(dir: &Path, clip: &Clip) -> io::Result<()> {
+#[cfg(unix)]
+fn file_identity(_path: &Path, metadata: &fs::Metadata) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path, _metadata: &fs::Metadata) -> io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = fs::File::open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+pub(super) fn check_file(dir: &Path, clip: &Clip) -> io::Result<()> {
     let path = &clip.path;
     let metadata = fs::symlink_metadata(path)?;
     if path.parent() != Some(dir)
@@ -150,8 +163,7 @@ fn check_file(dir: &Path, clip: &Clip) -> io::Result<()> {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
         || !metadata.file_type().is_file()
-        || metadata.dev() != clip.dev
-        || metadata.ino() != clip.ino
+        || file_identity(path, &metadata)? != clip.identity
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -171,22 +183,7 @@ pub fn rename(dir: &Path, clip: &Clip, name: &str) -> Result<(), String> {
     if *path == target {
         return Ok(());
     }
-    let source = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    let target = CString::new(target.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            target.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error().to_string())
-    }
+    crate::platform::rename_new(path, &target).map_err(|e| e.to_string())
 }
 
 pub fn delete(dir: &Path, clip: &Clip) -> Result<(), String> {
@@ -195,6 +192,7 @@ pub fn delete(dir: &Path, clip: &Clip) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(unix)]
 pub async fn open(path: PathBuf) -> Result<(), String> {
     let path = tokio::fs::canonicalize(path)
         .await
@@ -210,6 +208,36 @@ pub async fn open(path: PathBuf) -> Result<(), String> {
     } else {
         Err(format!("Could not open location ({status})"))
     }
+}
+
+#[cfg(windows)]
+pub async fn open(path: PathBuf) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        use std::ptr::null;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let path = crate::platform::wide_path(&std::path::absolute(path)?)?;
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                null(),
+                path.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if result <= 32 {
+            Err(io::Error::other(format!(
+                "Could not open location (ShellExecuteW {result})"
+            )))
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

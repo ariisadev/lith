@@ -1,12 +1,15 @@
-use pipewire as pw;
-use pw::spa::param::ParamType;
-use pw::spa::param::format::{FormatProperties, MediaSubtype, MediaType};
-use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
-use pw::spa::pod::serialize::PodSerializer;
-use pw::spa::pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value};
-use pw::spa::utils::{Choice, ChoiceEnum, SpaTypes};
+#[cfg(any(windows, test))]
+mod audio_timeline;
+#[cfg(windows)]
+pub(crate) mod windows_audio;
+#[cfg(test)]
+use shared::capture::packed_frame;
+use shared::capture::{Format, FrameMessage};
+#[cfg(unix)]
+mod pipewire_capture;
 use std::fs::{self, File};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -32,15 +35,43 @@ pub struct Settings {
     pub shortcut: String,
     pub audio: bool,
     pub audio_source: String,
+    pub microphone: MicrophoneSettings,
     pub filename_prefix: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct MicrophoneSettings {
+    pub enabled: bool,
+    pub source: String,
+    pub volume: u8,
+    pub muted: bool,
+}
+
+impl Default for MicrophoneSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            source: "@DEFAULT_SOURCE@".into(),
+            volume: 100,
+            muted: false,
+        }
+    }
 }
 
 impl Default for Settings {
     fn default() -> Self {
+        #[cfg(unix)]
         let output = std::env::var_os("XDG_VIDEOS_DIR")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Videos")))
             .unwrap_or_else(|| PathBuf::from("."))
+            .join("Lith");
+        #[cfg(windows)]
+        let output = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Videos")
             .join("Lith");
         Self {
             output,
@@ -51,8 +82,9 @@ impl Default for Settings {
             height: None,
             encoder: "Auto".into(),
             shortcut: "F9".into(),
-            audio: false,
+            audio: true,
             audio_source: "@DEFAULT_MONITOR@".into(),
+            microphone: MicrophoneSettings::default(),
             filename_prefix: "lith".into(),
         }
     }
@@ -82,6 +114,10 @@ impl Settings {
             || self.output.as_os_str().is_empty()
             || (self.audio
                 && (self.audio_source.trim().is_empty() || self.audio_source.contains('\0')))
+            || (self.microphone.enabled
+                && (self.microphone.source.trim().is_empty()
+                    || self.microphone.source.contains('\0')))
+            || self.microphone.volume > 100
             || !matches!(
                 self.encoder.as_str(),
                 "Auto" | "Software" | "VAAPI" | "NVENC"
@@ -97,21 +133,38 @@ impl Settings {
 }
 
 fn buffer_root() -> io::Result<PathBuf> {
-    let candidates = [
-        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")),
-    ];
-    for base in candidates.into_iter().flatten() {
-        let root = base.join("lith");
-        if private_dir(&root).is_ok() {
-            return Ok(root);
+    #[cfg(windows)]
+    {
+        let path = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| io::Error::other("LOCALAPPDATA is unavailable"))?
+            .join("Lith")
+            .join("Replay");
+        fs::create_dir_all(&path)?;
+        if !fs::symlink_metadata(&path)?.is_dir() {
+            return Err(io::Error::other("Invalid Windows replay directory"));
         }
+        Ok(path)
     }
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "no writable, user-owned XDG runtime or cache directory",
-    ))
+    #[cfg(unix)]
+    {
+        let candidates = [
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")),
+        ];
+        for base in candidates.into_iter().flatten() {
+            let root = base.join("lith");
+            if private_dir(&root).is_ok() {
+                return Ok(root);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "no writable, user-owned XDG runtime or cache directory",
+        ))
+    }
 }
 
 #[cfg(unix)]
@@ -132,9 +185,18 @@ fn private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub fn socket_path() -> io::Result<PathBuf> {
     Ok(buffer_root()?.join("lith.sock"))
 }
+
+#[cfg(unix)]
+fn process_may_be_alive(pid: u32) -> bool {
+    Path::new("/proc").join(pid.to_string()).exists()
+}
+
+#[cfg(windows)]
+use crate::platform::process_may_be_alive;
 
 fn unique_buffer_dir() -> io::Result<PathBuf> {
     let root = buffer_root()?;
@@ -145,28 +207,20 @@ fn unique_buffer_dir() -> io::Result<PathBuf> {
             .strip_prefix("buffer-")
             .and_then(|s| s.split('-').next())
             .and_then(|s| s.parse::<u32>().ok())
-            && !Path::new("/proc").join(pid.to_string()).exists()
+            && !process_may_be_alive(pid)
             && entry.file_type()?.is_dir()
         {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
+    create_buffer_dir(&root)
+}
+
+fn create_buffer_dir(root: &Path) -> io::Result<PathBuf> {
     for nonce in 0..1000 {
         let path = root.join(format!("buffer-{}-{nonce}", std::process::id()));
-        #[cfg(unix)]
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        builder.mode(0o700);
-        match builder.create(&path) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-                }
-                return Ok(path);
-            }
+        match crate::platform::private_dir_builder().create(&path) {
+            Ok(()) => return Ok(path),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -177,400 +231,13 @@ fn unique_buffer_dir() -> io::Result<PathBuf> {
     ))
 }
 
-fn ffmpeg_ok(args: &[&str]) -> bool {
-    let Ok(mut child) = Command::new("ffmpeg")
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-            Ok(None) if start.elapsed() < Duration::from_secs(3) => {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
-}
-
-fn encoder(settings: &Settings) -> io::Result<(String, Vec<String>)> {
-    let software = || {
-        ffmpeg_ok(&[
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=s=128x128:r=1",
-            "-frames:v",
-            "1",
-            "-c:v",
-            "libx264",
-            "-f",
-            "null",
-            "-",
-        ])
-    };
-    if settings.encoder == "Software" {
-        return software()
-            .then_some((
-                "Software".into(),
-                vec![
-                    "-c:v".into(),
-                    "libx264".into(),
-                    "-preset".into(),
-                    "veryfast".into(),
-                ],
-            ))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "libx264 encoder is unavailable")
-            });
-    }
-    let vaapi = fs::read_dir("/dev/dri")
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.file_name()
-                .is_some_and(|s| s.to_string_lossy().starts_with("renderD"))
-                && ffmpeg_ok(&[
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-vaapi_device",
-                    &path.to_string_lossy(),
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "color=s=128x128:r=1",
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    "format=nv12,hwupload",
-                    "-c:v",
-                    "h264_vaapi",
-                    "-f",
-                    "null",
-                    "-",
-                ])
-        });
-    let nvenc = || {
-        ffmpeg_ok(&[
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=s=128x128:r=1",
-            "-frames:v",
-            "1",
-            "-c:v",
-            "h264_nvenc",
-            "-f",
-            "null",
-            "-",
-        ])
-    };
-    match settings.encoder.as_str() {
-        "Auto" | "VAAPI" if vaapi.is_some() => Ok((
-            "VAAPI".into(),
-            vec![
-                "-vaapi_device".into(),
-                vaapi.unwrap().to_string_lossy().into_owned(),
-                "-vf".into(),
-                "format=nv12,hwupload".into(),
-                "-c:v".into(),
-                "h264_vaapi".into(),
-            ],
-        )),
-        "Auto" | "NVENC" if nvenc() => {
-            Ok(("NVENC".into(), vec!["-c:v".into(), "h264_nvenc".into()]))
-        }
-        "Auto" if software() => Ok((
-            "Software".into(),
-            vec![
-                "-c:v".into(),
-                "libx264".into(),
-                "-preset".into(),
-                "veryfast".into(),
-            ],
-        )),
-        _ => Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            if settings.encoder == "Auto" {
-                "no usable H.264 encoder found"
-            } else {
-                "selected hardware encoder is unavailable"
-            },
-        )),
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Format {
-    width: u32,
-    height: u32,
-    pixel: &'static str,
-}
-
-enum FrameMessage {
-    Format(Format),
-    Frame(Instant, Vec<u8>),
-    Stop,
-}
-
-fn packed_frame(
-    bytes: &[u8],
-    offset: usize,
-    size: usize,
-    stride: i32,
-    width: u32,
-    height: u32,
-) -> Option<Vec<u8>> {
-    let row = (width as usize).checked_mul(4)?;
-    let pitch = if stride == 0 {
-        row
-    } else {
-        stride.unsigned_abs() as usize
-    };
-    if pitch < row
-        || height == 0
-        || (height as usize - 1).checked_mul(pitch)?.checked_add(row)? > size
-    {
-        return None;
-    }
-    let distance = (height as usize - 1).checked_mul(pitch)?;
-    let last = if stride < 0 {
-        offset.checked_sub(distance)?
-    } else {
-        offset.checked_add(distance)?
-    };
-    if offset.max(last).checked_add(row)? > bytes.len() {
-        return None;
-    }
-    let mut out = vec![0; row.checked_mul(height as usize)?];
-    for y in 0..height as usize {
-        let start = if stride < 0 {
-            offset.checked_sub(y.checked_mul(pitch)?)?
-        } else {
-            offset.checked_add(y.checked_mul(pitch)?)?
-        };
-        if start.checked_add(row)? > bytes.len() {
-            return None;
-        }
-        out[y * row..(y + 1) * row].copy_from_slice(&bytes[start..start + row]);
-    }
-    Some(out)
-}
-
-fn capture(
-    fd: OwnedFd,
-    node_id: u32,
-    sender: mpsc::SyncSender<FrameMessage>,
-    stop: Arc<AtomicBool>,
-    error: Arc<Mutex<Option<String>>>,
-    fps: u32,
-    queued: Arc<AtomicBool>,
-) -> io::Result<()> {
-    pw::init();
-    let mainloop = pw::main_loop::MainLoopBox::new(None).map_err(pw_error)?;
-    let context = pw::context::ContextBox::new(mainloop.loop_(), None).map_err(pw_error)?;
-    let core = context.connect_fd(fd, None).map_err(pw_error)?;
-    let stream = pw::stream::StreamBox::new(&core, "lith-capture", pw::properties::properties! {
-        *pw::keys::MEDIA_TYPE => "Video", *pw::keys::MEDIA_CATEGORY => "Capture", *pw::keys::MEDIA_ROLE => "Screen",
-    }).map_err(pw_error)?;
-    let mut next_frame: Option<Instant> = None;
-    let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-    let listener = stream
-        .add_local_listener_with_user_data(None::<Format>)
-        .state_changed({
-            let error = error.clone();
-            let stop = stop.clone();
-            move |_, _, old, new| {
-                let message = match new {
-                    pw::stream::StreamState::Error(message) => Some(message),
-                    pw::stream::StreamState::Unconnected
-                        if old != pw::stream::StreamState::Unconnected =>
-                    {
-                        Some("PipeWire capture disconnected".into())
-                    }
-                    _ => None,
-                };
-                if let Some(message) = message {
-                    *error.lock().unwrap() = Some(message);
-                    stop.store(true, Ordering::Relaxed);
-                }
-            }
-        })
-        .param_changed({
-            let sender = sender.clone();
-            let error = error.clone();
-            let stop = stop.clone();
-            move |_, format, id, pod| {
-                if id != ParamType::Format.as_raw() {
-                    return;
-                }
-                let Some(pod) = pod else {
-                    return;
-                };
-                let mut info = VideoInfoRaw::new();
-                if info.parse(pod).is_err() {
-                    *error.lock().unwrap() = Some("unsupported PipeWire format".into());
-                    stop.store(true, Ordering::Relaxed);
-                    return;
-                }
-                let pixel = match info.format() {
-                    VideoFormat::BGRx => "bgr0",
-                    VideoFormat::BGRA => "bgra",
-                    _ => {
-                        *error.lock().unwrap() = Some("unsupported PipeWire pixel format".into());
-                        stop.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                };
-                let size = info.size();
-                if size.width < 2 || size.height < 2 || size.width > 7680 || size.height > 4320 {
-                    *error.lock().unwrap() = Some("invalid capture size".into());
-                    stop.store(true, Ordering::Relaxed);
-                    return;
-                }
-                let next = Format {
-                    width: size.width,
-                    height: size.height,
-                    pixel,
-                };
-                if *format == Some(next) {
-                    return;
-                }
-                *format = Some(next);
-                if sender.try_send(FrameMessage::Format(next)).is_err() {
-                    *error.lock().unwrap() = Some("capture format update was lost".into());
-                    stop.store(true, Ordering::Relaxed);
-                }
-            }
-        })
-        .process(move |stream, format| {
-            if let Some(mut buffer) = stream.dequeue_buffer() {
-                let Some(format) = *format else {
-                    return;
-                };
-                let now = Instant::now();
-                if next_frame.is_some_and(|due| now < due) {
-                    return;
-                }
-                if queued.swap(true, Ordering::Relaxed) {
-                    return;
-                }
-                let mut sent = false;
-                if let Some(data) = buffer.datas_mut().first_mut() {
-                    let chunk = data.chunk();
-                    let (offset, size, stride) = (
-                        chunk.offset() as usize,
-                        chunk.size() as usize,
-                        chunk.stride(),
-                    );
-                    if let Some(bytes) = data.data()
-                        && let Some(frame) =
-                            packed_frame(bytes, offset, size, stride, format.width, format.height)
-                        && sender.try_send(FrameMessage::Frame(now, frame)).is_ok()
-                    {
-                        sent = true;
-                        let due = next_frame.unwrap_or(now);
-                        next_frame = Some(if now.duration_since(due) >= interval {
-                            now + interval
-                        } else {
-                            due + interval
-                        });
-                    }
-                }
-                if !sent {
-                    queued.store(false, Ordering::Relaxed);
-                }
-            }
-        })
-        .register()
-        .map_err(pw_error)?;
-    let obj = Object {
-        type_: SpaTypes::ObjectParamFormat.as_raw(),
-        id: ParamType::EnumFormat.as_raw(),
-        properties: vec![
-            Property {
-                key: FormatProperties::MediaType.as_raw(),
-                flags: PropertyFlags::empty(),
-                value: Value::Id(pw::spa::utils::Id(MediaType::Video.as_raw())),
-            },
-            Property {
-                key: FormatProperties::MediaSubtype.as_raw(),
-                flags: PropertyFlags::empty(),
-                value: Value::Id(pw::spa::utils::Id(MediaSubtype::Raw.as_raw())),
-            },
-            Property {
-                key: FormatProperties::VideoFormat.as_raw(),
-                flags: PropertyFlags::empty(),
-                value: Value::Choice(ChoiceValue::Id(Choice(
-                    pw::spa::utils::ChoiceFlags::empty(),
-                    ChoiceEnum::Enum {
-                        default: pw::spa::utils::Id(VideoFormat::BGRx.as_raw()),
-                        alternatives: vec![
-                            pw::spa::utils::Id(VideoFormat::BGRx.as_raw()),
-                            pw::spa::utils::Id(VideoFormat::BGRA.as_raw()),
-                        ],
-                    },
-                ))),
-            },
-        ],
-    };
-    let bytes = PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(obj))
-        .map_err(pw_error)?
-        .0
-        .into_inner();
-    let pod = Pod::from_bytes(&bytes)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid PipeWire format pod"))?;
-    stream
-        .connect(
-            pw::spa::utils::Direction::Input,
-            Some(node_id),
-            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
-            &mut [pod],
-        )
-        .map_err(pw_error)?;
-    while !stop.load(Ordering::Relaxed) {
-        mainloop
-            .loop_()
-            .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(50)));
-    }
-    drop(listener);
-    Ok(())
-}
-
-fn pw_error(error: impl std::fmt::Display) -> io::Error {
-    io::Error::other(error.to_string())
-}
-
 fn spawn_encoder(
     dir: &Path,
     format: Format,
     settings: &Settings,
     encoder_args: &[String],
     segment_start: u32,
+    #[cfg(windows)] audio: Option<&windows_audio::AudioInput>,
 ) -> io::Result<Child> {
     let mut command = Command::new("ffmpeg");
     command.args([
@@ -588,6 +255,7 @@ fn spawn_encoder(
         "-i",
         "-",
     ]);
+    #[cfg(unix)]
     if settings.audio {
         command.args([
             "-thread_queue_size",
@@ -596,6 +264,29 @@ fn spawn_encoder(
             "pulse",
             "-i",
             &settings.audio_source,
+        ]);
+    }
+    #[cfg(windows)]
+    if let Some(audio) = audio {
+        command.args([
+            "-thread_queue_size",
+            "32",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "1",
+            "-f",
+            audio.format,
+            "-ar",
+            &audio.rate.to_string(),
+            "-ac",
+            &audio.channels.to_string(),
+            "-i",
+            &audio.path,
+        ]);
+    }
+    if settings.audio {
+        command.args([
             "-map",
             "0:v:0",
             "-map",
@@ -609,7 +300,6 @@ fn spawn_encoder(
             "-shortest",
         ]);
     }
-    let mut args = encoder_args.to_vec();
     let scale = if let (Some(w), Some(h)) = (settings.width, settings.height) {
         Some(format!("scale={w}:{h}"))
     } else if !format.width.is_multiple_of(2) || !format.height.is_multiple_of(2) {
@@ -617,18 +307,11 @@ fn spawn_encoder(
     } else {
         None
     };
-    if let Some(scale) = scale {
-        if let Some(index) = args.iter().position(|arg| arg == "-vf") {
-            args[index + 1] = format!("{scale},{}", args[index + 1]);
-        } else {
-            command.args(["-vf", &scale]);
-        }
-    }
-    if !args.iter().any(|arg| arg == "h264_vaapi") {
-        command.args(["-pix_fmt", "yuv420p"]);
-    }
+    command.args(crate::encoder::configure_video_args(
+        encoder_args,
+        scale.as_deref(),
+    ));
     command
-        .args(&args)
         .args([
             "-b:v",
             &format!("{}k", settings.bitrate),
@@ -666,8 +349,9 @@ fn segment_time_delta(fps: u32) -> String {
     format!("{:.6}", 0.5 / f64::from(fps))
 }
 
+#[cfg(unix)]
 fn audio_available(source: &str) -> bool {
-    ffmpeg_ok(&[
+    crate::encoder::ffmpeg_ok(&[
         "-hide_banner",
         "-loglevel",
         "error",
@@ -694,6 +378,128 @@ impl Drop for EncoderProcess {
     }
 }
 
+struct RecordingProcess {
+    child: EncoderProcess,
+    #[cfg(windows)]
+    input: Option<FrameInput>,
+}
+
+impl RecordingProcess {
+    fn new(child: Child) -> Self {
+        #[cfg(windows)]
+        let (input, child) = {
+            let mut child = child;
+            (
+                FrameInput::new(child.stdin.take().expect("encoder stdin is piped")),
+                child,
+            )
+        };
+        Self {
+            child: EncoderProcess(child),
+            #[cfg(windows)]
+            input: Some(input),
+        }
+    }
+
+    fn write(&mut self, frame: &Arc<Vec<u8>>, stop: &AtomicBool) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            write_frame(&mut self.child.0, frame, stop)
+        }
+        #[cfg(windows)]
+        {
+            self.input.as_ref().expect("encoder input open").write(
+                &mut self.child.0,
+                frame.clone(),
+                stop,
+            )
+        }
+    }
+
+    fn close_input(&mut self) {
+        #[cfg(unix)]
+        drop(self.child.0.stdin.take());
+        #[cfg(windows)]
+        if let Some(input) = self.input.take() {
+            drop(input.sender);
+            let _ = input.thread.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RecordingProcess {
+    fn drop(&mut self) {
+        let _ = self.child.0.kill();
+        self.close_input();
+    }
+}
+
+#[cfg(any(windows, all(unix, test)))]
+struct FrameInput {
+    sender: mpsc::SyncSender<Arc<Vec<u8>>>,
+    completion: mpsc::Receiver<io::Result<()>>,
+    thread: JoinHandle<()>,
+}
+
+#[cfg(any(windows, all(unix, test)))]
+impl FrameInput {
+    fn new(mut stdin: std::process::ChildStdin) -> Self {
+        let (sender, frames) = mpsc::sync_channel::<Arc<Vec<u8>>>(1);
+        let (done, completion) = mpsc::sync_channel(1);
+        let thread = std::thread::spawn(move || {
+            while let Ok(frame) = frames.recv() {
+                let result = stdin.write_all(&frame);
+                let failed = result.is_err();
+                if done.send(result).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            sender,
+            completion,
+            thread,
+        }
+    }
+
+    fn write(&self, child: &mut Child, frame: Arc<Vec<u8>>, stop: &AtomicBool) -> io::Result<()> {
+        self.sender
+            .try_send(frame)
+            .map_err(|_| io::Error::other("FFmpeg input unavailable"))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stop_deadline = None;
+        loop {
+            match self.completion.recv_timeout(Duration::from_millis(20)) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("FFmpeg input closed"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            let now = Instant::now();
+            let stopping = stop.load(Ordering::Relaxed);
+            if stopping
+                && now < *stop_deadline.get_or_insert(now + Duration::from_millis(500))
+                && now < deadline
+            {
+                continue;
+            }
+            let error = if stopping {
+                io::Error::new(io::ErrorKind::Interrupted, "recording stopped")
+            } else if now >= deadline {
+                io::Error::new(io::ErrorKind::TimedOut, "FFmpeg stopped accepting frames")
+            } else {
+                continue;
+            };
+            // Closing the child's read end unblocks the synchronous Windows pipe write.
+            let _ = child.kill();
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(unix)]
 fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let stdin = process
@@ -713,12 +519,23 @@ fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Resu
     }
     let mut remaining = bytes;
     let mut progress = Instant::now();
+    let mut stop_deadline = None;
     while !remaining.is_empty() {
         if stop.load(Ordering::Relaxed) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "recording stopped",
-            ));
+            if remaining.len() == bytes.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "recording stopped",
+                ));
+            }
+            let now = Instant::now();
+            if now >= *stop_deadline.get_or_insert(now + Duration::from_millis(500)) {
+                let _ = process.kill();
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "recording stopped during an FFmpeg write",
+                ));
+            }
         }
         match stdin.write(remaining) {
             Ok(0) => {
@@ -747,12 +564,12 @@ fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Resu
 }
 
 fn write_recording_frame(
-    process: &mut EncoderProcess,
-    frame: &[u8],
+    process: &mut RecordingProcess,
+    frame: &Arc<Vec<u8>>,
     stop: &AtomicBool,
     audio: bool,
 ) -> io::Result<()> {
-    write_frame(&mut process.0, frame, stop).map_err(|error| {
+    process.write(frame, stop).map_err(|error| {
         if stop.load(Ordering::Relaxed) {
             return error;
         }
@@ -865,12 +682,32 @@ fn writer(
     queued: Arc<AtomicBool>,
     report: Arc<Mutex<BufferReport>>,
 ) -> io::Result<()> {
-    let (selected, args) = encoder(&settings)?;
+    let (selected, args) = crate::encoder::detect(&settings.encoder)?;
+    #[cfg(unix)]
     if settings.audio && !audio_available(&settings.audio_source) {
         *warning.lock().unwrap() =
             Some("Audio source unavailable; recording without audio.".into());
         settings.audio = false;
     }
+    #[cfg(windows)]
+    let mut windows_audio = if settings.audio {
+        match windows_audio::AudioInput::open(&settings.audio_source) {
+            Ok(input) => Some(input),
+            Err(error) => {
+                *warning.lock().unwrap() =
+                    Some(format!("Recording without Windows audio: {error}"));
+                settings.audio = false;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let audio = windows_audio
+        .as_ref()
+        .map_or_else(|| "Off".into(), |input| input.name.clone());
+    #[cfg(unix)]
     let audio = if settings.audio {
         settings.audio_source.clone()
     } else {
@@ -881,11 +718,11 @@ fn writer(
         report.encoder = selected.clone();
         report.audio = audio;
     }
-    let mut child: Option<EncoderProcess> = None;
+    let mut child: Option<RecordingProcess> = None;
     let mut format: Option<Format> = None;
     let mut start: Option<Instant> = None;
     let mut written = 0u64;
-    let mut last_frame: Option<Vec<u8>> = None;
+    let mut last_frame: Option<Arc<Vec<u8>>> = None;
     let segment_count = settings.duration.div_ceil(SEGMENT_SECONDS) as usize;
     let mut last_cleanup = Instant::now();
     let first_frame_deadline = Instant::now() + Duration::from_secs(10);
@@ -893,11 +730,20 @@ fn writer(
         if stop.load(Ordering::Relaxed) {
             break;
         }
+        #[cfg(windows)]
+        if let Some(error) = windows_audio
+            .as_ref()
+            .and_then(windows_audio::AudioInput::error)
+        {
+            return Err(io::Error::other(format!(
+                "{error}. Save any completed replay, then restart recording."
+            )));
+        }
         match receiver.recv_timeout(Duration::from_millis(50)) {
             Ok(FrameMessage::Format(next)) => {
                 if format.is_some_and(|old| old != next) {
                     return Err(io::Error::other(
-                        "PipeWire format changed during recording; restart the buffer",
+                        "Capture format changed during recording; restart the buffer",
                     ));
                 }
                 if next.width < 2 || next.height < 2 || next.width > 7680 || next.height > 4320 {
@@ -908,9 +754,19 @@ fn writer(
                 }
                 format = Some(next);
                 if child.is_none() {
-                    child = Some(EncoderProcess(spawn_encoder(
-                        &dir, next, &settings, &args, 0,
+                    child = Some(RecordingProcess::new(spawn_encoder(
+                        &dir,
+                        next,
+                        &settings,
+                        &args,
+                        0,
+                        #[cfg(windows)]
+                        windows_audio.as_ref(),
                     )?));
+                    #[cfg(test)]
+                    {
+                        report.lock().unwrap().encoder_pid = child.as_ref().map(|p| p.child.0.id());
+                    }
                 }
             }
             Ok(FrameMessage::Frame(time, frame)) => {
@@ -918,11 +774,17 @@ fn writer(
                 let Some(process) = child.as_mut() else {
                     continue;
                 };
-                let began = *start.get_or_insert_with(Instant::now);
+                #[cfg(windows)]
+                if let Some(input) = windows_audio.as_mut() {
+                    input.start(time);
+                }
+                let began = *start.get_or_insert(time);
                 let target = (time.saturating_duration_since(began).as_secs_f64()
                     * settings.fps as f64)
                     .floor() as u64;
                 if target < written {
+                    // The CFR clock may have already filled this slot. Keep fresh pixels for the next one.
+                    last_frame = Some(Arc::new(frame));
                     continue;
                 }
                 check_backlog(target, written, settings.fps)?;
@@ -944,7 +806,13 @@ fn writer(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                write_recording_frame(process, &frame, &stop, settings.audio)?;
+                let frame = Arc::new(frame);
+                if let Err(error) = write_recording_frame(process, &frame, &stop, settings.audio) {
+                    if stop.load(Ordering::Relaxed) && error.kind() == io::ErrorKind::Interrupted {
+                        break;
+                    }
+                    return Err(error);
+                }
                 written += 1;
                 last_frame = Some(frame);
                 if !active.swap(true, Ordering::Relaxed) {
@@ -958,7 +826,7 @@ fn writer(
                 }
                 if start.is_none() {
                     if let Some(process) = child.as_mut()
-                        && let Some(status) = process.0.try_wait()?
+                        && let Some(status) = process.child.0.try_wait()?
                     {
                         return Err(io::Error::other(format!(
                             "FFmpeg exited before the first frame: {status}{}",
@@ -972,7 +840,7 @@ fn writer(
                     if Instant::now() >= first_frame_deadline {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
-                            "No valid PipeWire frame received within ten seconds",
+                            "No valid capture frame received within ten seconds",
                         ));
                     }
                 }
@@ -1009,10 +877,10 @@ fn writer(
     }
     active.store(false, Ordering::Relaxed);
     if let Some(mut process) = child {
-        drop(process.0.stdin.take());
+        process.close_input();
         let began = Instant::now();
         loop {
-            if let Some(status) = process.0.try_wait()? {
+            if let Some(status) = process.child.0.try_wait()? {
                 if !status.success() {
                     return Err(io::Error::other(format!("FFmpeg failed: {status}")));
                 }
@@ -1032,6 +900,8 @@ fn writer(
 
 #[derive(Clone, Default)]
 pub struct BufferReport {
+    #[cfg(test)]
+    encoder_pid: Option<u32>,
     pub encoder: String,
     pub audio: String,
     pub bytes: u64,
@@ -1053,10 +923,51 @@ pub struct FfmpegRecorder {
 }
 
 impl FfmpegRecorder {
+    #[cfg(unix)]
     pub fn start(fd: OwnedFd, node_id: u32, settings: Settings) -> io::Result<Self> {
+        Self::start_with(settings, move |sender, stop, error, fps, queued| {
+            pipewire_capture::capture(fd, node_id, sender, stop, error, fps, queued)
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn start(settings: Settings) -> io::Result<Self> {
+        Self::start_with(settings, |sender, stop, _, fps, queued| {
+            shared::capture::windows::capture_primary(fps, sender, queued, stop)
+        })
+    }
+
+    fn start_with(
+        settings: Settings,
+        capture: impl FnOnce(
+            mpsc::SyncSender<FrameMessage>,
+            Arc<AtomicBool>,
+            Arc<Mutex<Option<String>>>,
+            u32,
+            Arc<AtomicBool>,
+        ) -> io::Result<()>
+        + Send
+        + 'static,
+    ) -> io::Result<Self> {
         settings.validate()?;
         fs::create_dir_all(&settings.output)?;
         let dir = unique_buffer_dir()?;
+        Ok(Self::start_in(settings, dir, capture))
+    }
+
+    fn start_in(
+        settings: Settings,
+        dir: PathBuf,
+        capture: impl FnOnce(
+            mpsc::SyncSender<FrameMessage>,
+            Arc<AtomicBool>,
+            Arc<Mutex<Option<String>>>,
+            u32,
+            Arc<AtomicBool>,
+        ) -> io::Result<()>
+        + Send
+        + 'static,
+    ) -> Self {
         let gate = Arc::new(Mutex::new(()));
         let error = Arc::new(Mutex::new(None));
         let warning = Arc::new(Mutex::new(None));
@@ -1088,7 +999,7 @@ impl FfmpegRecorder {
                     report,
                 ) {
                     if !stop.load(Ordering::Relaxed) {
-                        *error.lock().unwrap() = Some(e.to_string());
+                        error.lock().unwrap().get_or_insert_with(|| e.to_string());
                     }
                     active.store(false, Ordering::Relaxed);
                     stop.store(true, Ordering::Relaxed);
@@ -1102,21 +1013,17 @@ impl FfmpegRecorder {
             let fps = settings.fps;
             let queued = queued.clone();
             std::thread::spawn(move || {
-                if let Err(e) = capture(
-                    fd,
-                    node_id,
-                    sender,
-                    stop.clone(),
-                    error.clone(),
-                    fps,
-                    queued,
-                ) {
-                    *error.lock().unwrap() = Some(e.to_string());
+                let result = capture(sender, stop.clone(), error.clone(), fps, queued);
+                if !stop.load(Ordering::Relaxed) {
+                    error.lock().unwrap().get_or_insert_with(|| match result {
+                        Ok(()) => "Screen capture ended unexpectedly".into(),
+                        Err(error) => error.to_string(),
+                    });
                     stop.store(true, Ordering::Relaxed);
                 }
             })
         };
-        Ok(Self {
+        Self {
             dir,
             settings,
             gate,
@@ -1128,7 +1035,7 @@ impl FfmpegRecorder {
             warning,
             active,
             report,
-        })
+        }
     }
 
     pub fn report(&self) -> BufferReport {
@@ -1148,14 +1055,29 @@ impl FfmpegRecorder {
                 "buffer is warming up",
             ));
         }
-        let snapshot = ClipSnapshot {
-            dir: unique_buffer_dir()?,
+        let mut snapshot = ClipSnapshot {
+            dir: create_buffer_dir(
+                self.dir
+                    .parent()
+                    .ok_or_else(|| io::Error::other("Missing replay directory parent"))?,
+            )?,
             output: self.settings.output.clone(),
             prefix: self.settings.filename_prefix.clone(),
             segments: files.iter().map(|(_, duration)| *duration).collect(),
+            copies: Vec::new(),
         };
+        let mut bytes = 0u64;
         for (index, (file, _)) in files.iter().enumerate() {
-            fs::hard_link(file, snapshot.dir.join(format!("{index:09}.ts")))?;
+            bytes = bytes.saturating_add(fs::metadata(file)?.len());
+            if bytes > BUFFER_BYTES {
+                return Err(io::Error::other(
+                    "Replay snapshot exceeds the buffer storage budget",
+                ));
+            }
+            let destination = snapshot.dir.join(format!("{index:09}.ts"));
+            if let Some(input) = crate::platform::snapshot_file(file, &destination)? {
+                snapshot.copies.push((input, destination));
+            }
         }
         Ok(snapshot)
     }
@@ -1192,10 +1114,14 @@ pub struct ClipSnapshot {
     output: PathBuf,
     prefix: String,
     segments: Vec<f64>,
+    copies: Vec<(File, PathBuf)>,
 }
 
 impl ClipSnapshot {
-    pub fn save(self) -> io::Result<PathBuf> {
+    pub fn save(mut self) -> io::Result<PathBuf> {
+        for (mut input, destination) in self.copies.drain(..) {
+            io::copy(&mut input, &mut File::create_new(destination)?)?;
+        }
         export_snapshot(&self.dir, &self.output, &self.prefix, &self.segments)
     }
 }
@@ -1245,12 +1171,7 @@ fn export_snapshot(
             .unwrap_or_default()
             .as_nanos()
     ));
-    #[cfg(unix)]
-    use std::os::unix::fs::DirBuilderExt;
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(&temp_dir)?;
+    crate::platform::private_dir_builder().create(&temp_dir)?;
     let temp = temp_dir.join("clip.mp4");
     let result = (|| {
         let mut child = EncoderProcess(
@@ -1294,7 +1215,7 @@ fn export_snapshot(
             .as_secs();
         for suffix in 0..1000 {
             let path = output_dir.join(format!("{prefix}-{timestamp}-{suffix}.mp4"));
-            match fs::hard_link(&temp, &path) {
+            match crate::platform::publish(&temp, &path) {
                 Ok(()) => return Ok(path),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -1312,6 +1233,230 @@ fn export_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn stalled_pipe_is_unblocked_on_stop() {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut child = EncoderProcess(child);
+        let input = FrameInput::new(child.0.stdin.take().unwrap());
+        let stop = AtomicBool::new(true);
+        let began = Instant::now();
+        let error = input
+            .write(&mut child.0, Arc::new(vec![0; 1024 * 1024]), &stop)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        child.0.wait().unwrap();
+        drop(input.sender);
+        input.thread.join().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_finishes_an_inflight_raw_frame() {
+        let path = std::env::temp_dir().join(format!(
+            "lith-frame-stop-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                r#"dd bs=1 count=1 of="$1" status=none; sleep 0.15; exec cat >> "$1""#,
+                "sh",
+            ])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut child = EncoderProcess(child);
+        let stop = AtomicBool::new(false);
+        let frame = vec![7u8; 1024 * 1024];
+        std::thread::scope(|scope| {
+            let stop = &stop;
+            let writer = scope.spawn(|| write_frame(&mut child.0, &frame, stop));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while fs::metadata(&path).map_or(true, |file| file.len() == 0) {
+                assert!(
+                    Instant::now() < deadline,
+                    "test reader did not receive data"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stop.store(true, Ordering::Relaxed);
+            writer.join().unwrap().unwrap();
+        });
+        drop(child.0.stdin.take());
+        assert!(child.0.wait().unwrap().success());
+        let data = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(data, frame);
+    }
+
+    #[test]
+    fn saves_live_replays_and_recovers_after_encoder_exit() {
+        use std::sync::atomic::AtomicU32;
+
+        fn wait_until(test: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !test() {
+                assert!(Instant::now() < deadline, "timed out waiting for recorder");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        fn kill_encoder(pid: u32) {
+            #[cfg(unix)]
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Foundation::CloseHandle;
+                use windows_sys::Win32::System::Threading::{
+                    OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+                };
+                let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+                assert!(!handle.is_null());
+                let result = unsafe { TerminateProcess(handle, 42) };
+                unsafe { CloseHandle(handle) };
+                assert_ne!(result, 0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "lith-live-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let output = root.join("clips");
+        let buffer = root.join("synthetic-buffer");
+        fs::create_dir(&output).unwrap();
+        fs::create_dir(&buffer).unwrap();
+
+        let sent = Arc::new(AtomicU32::new(0));
+        let dropped = Arc::new(AtomicU32::new(0));
+        let start = |dir: PathBuf| {
+            let settings = Settings {
+                output: output.clone(),
+                duration: 8,
+                fps: 30,
+                bitrate: 3000,
+                encoder: "Software".into(),
+                ..Settings::default()
+            };
+            let sent = sent.clone();
+            let dropped = dropped.clone();
+            FfmpegRecorder::start_in(settings, dir, move |sender, stop, _, fps, queued| {
+                sender
+                    .try_send(FrameMessage::Format(Format {
+                        width: 640,
+                        height: 360,
+                        pixel: "bgra",
+                    }))
+                    .map_err(io::Error::other)?;
+                let origin = Instant::now();
+                let mut index = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    let time = origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
+                    std::thread::sleep(time.saturating_duration_since(Instant::now()));
+                    if queued.swap(true, Ordering::Relaxed) {
+                        dropped.fetch_add(1, Ordering::Relaxed);
+                    } else if sender
+                        .try_send(FrameMessage::Frame(time, vec![index as u8; 640 * 360 * 4]))
+                        .is_ok()
+                    {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        queued.store(false, Ordering::Relaxed);
+                    }
+                    index += 1;
+                }
+                Ok(())
+            })
+        };
+
+        let mut recorder = start(buffer.clone());
+        wait_until(|| recorder.report().available_seconds >= 1.8);
+        let first = recorder.snapshot().unwrap().save().unwrap();
+        wait_until(|| recorder.report().available_seconds >= 3.8);
+        let second = recorder.snapshot().unwrap().save().unwrap();
+        assert_ne!(first, second);
+        assert!(recorder.active.load(Ordering::Relaxed));
+        let report = recorder.report();
+        assert!(report.bytes > 0 && report.bytes <= BUFFER_BYTES);
+        kill_encoder(report.encoder_pid.unwrap());
+        wait_until(|| recorder.error.lock().unwrap().is_some());
+        recorder.halt();
+        let recovered = recorder.snapshot().unwrap().save().unwrap();
+        for path in [first, second, recovered] {
+            assert!(fs::metadata(&path).unwrap().len() > 0);
+            assert!(
+                Command::new("ffmpeg")
+                    .args(["-v", "error", "-xerror", "-i"])
+                    .arg(path)
+                    .args(["-f", "null", "-"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 3);
+        recorder.stop();
+        assert!(!buffer.exists());
+
+        fs::create_dir(&buffer).unwrap();
+        let mut restarted = start(buffer.clone());
+        wait_until(|| restarted.active.load(Ordering::Relaxed));
+        restarted.stop();
+        assert!(!buffer.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        eprintln!(
+            "synthetic 640x360/30 FPS: {} frames accepted, {} queue drops, {} buffer bytes after two completed segments",
+            sent.load(Ordering::Relaxed),
+            dropped.load(Ordering::Relaxed),
+            report.bytes
+        );
+    }
+
+    #[test]
+    fn unexpected_capture_end_sets_recoverable_error() {
+        let root = std::env::temp_dir().join(format!(
+            "lith-capture-end-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let mut recorder =
+            FfmpegRecorder::start_in(Settings::default(), root.clone(), |_, _, _, _, _| Ok(()));
+        recorder.capture.take().unwrap().join().unwrap();
+        assert_eq!(
+            recorder.error.lock().unwrap().as_deref(),
+            Some("Screen capture ended unexpectedly")
+        );
+        recorder.stop();
+        assert!(!root.exists());
+    }
+
     #[test]
     fn prunes_old_segments_by_count_and_bytes() {
         let dir = std::env::temp_dir().join(format!(
@@ -1355,9 +1500,23 @@ mod tests {
     #[test]
     fn settings_bounds() {
         let mut settings = Settings::default();
+        assert!(!settings.microphone.enabled);
+        assert_eq!(settings.microphone.volume, 100);
         assert!(settings.validate().is_ok());
         settings.fps = 0;
         assert!(settings.validate().is_err());
+        settings.fps = 30;
+        settings.microphone.volume = 101;
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn older_settings_get_safe_microphone_defaults() {
+        let settings: Settings = toml::from_str("audio = false\n").unwrap();
+        assert!(!settings.audio);
+        assert!(!settings.microphone.enabled);
+        assert_eq!(settings.microphone.source, "@DEFAULT_SOURCE@");
+        assert_eq!(settings.microphone.volume, 100);
     }
 
     #[test]
@@ -1519,10 +1678,34 @@ mod tests {
         let second = export_snapshot(&snapshot, &output, "replay", &durations).unwrap();
         assert_ne!(path, second);
         fs::write(snapshot.join("seg_999999999.ts"), b"corrupt segment").unwrap();
-        let mut corrupt = durations;
+        let mut corrupt = durations.clone();
         corrupt.push(2.0);
         assert!(export_snapshot(&snapshot, &output, "replay", &corrupt).is_err());
         assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
+
+        let copy_dir = root.join("copy-snapshot");
+        fs::create_dir(&copy_dir).unwrap();
+        let mut copies = Vec::new();
+        for index in 0..durations.len() {
+            let source = snapshot.join(format!("seg_{index:09}.ts"));
+            let input = File::open(&source).unwrap();
+            fs::remove_file(source).unwrap();
+            copies.push((input, copy_dir.join(format!("{index:09}.ts"))));
+        }
+        let copied = ClipSnapshot {
+            dir: copy_dir.clone(),
+            output,
+            prefix: "copied".into(),
+            segments: durations,
+            copies,
+        }
+        .save()
+        .unwrap();
+        assert_eq!(
+            fs::metadata(copied).unwrap().len(),
+            fs::metadata(path).unwrap().len()
+        );
+        assert!(!copy_dir.exists());
         fs::remove_dir_all(root).unwrap();
     }
 }
