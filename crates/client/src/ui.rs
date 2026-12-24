@@ -671,7 +671,21 @@ impl App {
             },
             Message::Audio(v) => self.form.audio = v,
             Message::Microphone(v) => self.form.microphone.enabled = v,
-            Message::MicrophoneMute(v) => self.form.microphone.muted = v,
+            Message::MicrophoneMute(v) => {
+                self.form.microphone.muted = v;
+                if self.tab == Tab::Home && self.ready && !self.saving {
+                    let mut prefs = self.prefs.clone();
+                    prefs.settings.microphone.muted = v;
+                    self.saving = true;
+                    return blocking(
+                        move || {
+                            preferences::save(&prefs)?;
+                            Ok(prefs)
+                        },
+                        Message::Applied,
+                    );
+                }
+            }
             Message::AudioTracks(v) => self.form.audio_tracks = v,
             #[cfg(windows)]
             Message::RefreshAudio => {
@@ -1005,6 +1019,14 @@ impl App {
                 },
             ]
             .spacing(8),
+            if self.prefs.settings.microphone.enabled {
+                checkbox(self.prefs.settings.microphone.muted)
+                    .label("Mute microphone")
+                    .on_toggle(Message::MicrophoneMute)
+            } else {
+                checkbox(self.prefs.settings.microphone.muted)
+                    .label("Microphone disabled · enable it in Settings")
+            },
         ]
         .spacing(12);
         let details = card(
@@ -1533,12 +1555,18 @@ impl App {
                     .on_toggle(Message::Microphone),
             );
             audio = match &self.microphone_devices {
-                Some(Ok(devices)) => audio.push(
+                Some(Ok(devices)) if self.form.microphone.enabled => audio.push(
                     pick_list(devices.clone(), selected_microphone, |device| {
                         Message::Field(Field::MicrophoneSource, device.id)
                     })
                     .placeholder("Select a microphone"),
                 ),
+                Some(Ok(_)) => audio.push(text(format!(
+                    "Microphone device · {} (enable recording to change)",
+                    selected_microphone
+                        .as_ref()
+                        .map_or("Not selected", |device| device.id.as_str())
+                ))),
                 Some(Err(error)) => {
                     audio.push(text(format!("Could not list microphones: {error}")))
                 }
@@ -1547,14 +1575,30 @@ impl App {
             audio = audio
                 .push(
                     checkbox(self.form.microphone.muted)
-                        .label("Mute microphone in recording")
-                        .on_toggle(Message::MicrophoneMute),
+                        .label("Mute microphone")
+                        .on_toggle_maybe(
+                            self.form
+                                .microphone
+                                .enabled
+                                .then_some(Message::MicrophoneMute),
+                        ),
                 )
-                .push(field(
-                    "Microphone recording volume (0–100)",
-                    &self.form.microphone_volume,
-                    Field::MicrophoneVolume,
-                ))
+                .push({
+                    let volume = text_input(
+                        "Microphone recording volume (0–100)",
+                        &self.form.microphone_volume,
+                    );
+                    column![
+                        text("Microphone recording volume (0–100)").size(14),
+                        volume.on_input_maybe(
+                            self.form
+                                .microphone
+                                .enabled
+                                .then_some(|v| { Message::Field(Field::MicrophoneVolume, v) })
+                        ),
+                    ]
+                    .spacing(5)
+                })
                 .push(text("Audio tracks").size(14))
                 .push(pick_list(
                     [
@@ -1599,21 +1643,41 @@ impl App {
                     .label("Record microphone")
                     .on_toggle(Message::Microphone),
                 checkbox(self.form.microphone.muted)
-                    .label("Mute microphone in recording")
-                    .on_toggle(Message::MicrophoneMute),
-                field(
-                    "Microphone recording volume (0–100)",
-                    &self.form.microphone_volume,
-                    Field::MicrophoneVolume
-                ),
+                    .label("Mute microphone")
+                    .on_toggle_maybe(
+                        self.form
+                            .microphone
+                            .enabled
+                            .then_some(Message::MicrophoneMute)
+                    ),
+                column![
+                    text("Microphone recording volume (0–100)").size(14),
+                    text_input(
+                        "Microphone recording volume (0–100)",
+                        &self.form.microphone_volume
+                    )
+                    .on_input_maybe(
+                        self.form
+                            .microphone
+                            .enabled
+                            .then_some(|v| { Message::Field(Field::MicrophoneVolume, v) })
+                    ),
+                ]
+                .spacing(5),
             ];
             audio = match &self.pulse_microphones {
-                Some(Ok(sources)) => audio.push(
+                Some(Ok(sources)) if self.form.microphone.enabled => audio.push(
                     pick_list(sources.clone(), selected_microphone, |source| {
                         Message::Field(Field::MicrophoneSource, source.id)
                     })
                     .placeholder("Select a microphone"),
                 ),
+                Some(Ok(_)) => audio.push(text(format!(
+                    "Microphone device · {} (enable recording to change)",
+                    selected_microphone
+                        .as_ref()
+                        .map_or("Not selected", |source| source.id.as_str())
+                ))),
                 Some(Err(error)) => audio
                     .push(text(format!("Could not list microphones: {error}")))
                     .push(field(
