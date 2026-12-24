@@ -92,11 +92,17 @@ fn path() -> Result<PathBuf, String> {
 
 pub fn load() -> Result<Preferences, String> {
     let path = path()?;
-    let prefs: Preferences = match fs::read_to_string(path) {
-        Ok(data) => toml::from_str(&data).map_err(|e| e.to_string())?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Preferences::default(),
+    let data = match fs::read_to_string(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Preferences::default()),
         Err(e) => return Err(e.to_string()),
     };
+    parse(&data)
+}
+
+fn parse(data: &str) -> Result<Preferences, String> {
+    let mut prefs: Preferences = toml::from_str(data).map_err(|e| e.to_string())?;
+    prefs.settings.microphone.volume = prefs.settings.microphone.volume.min(100);
     prefs.validate()?;
     Ok(prefs)
 }
@@ -140,5 +146,13 @@ mod tests {
         assert_eq!(loaded.settings.microphone.source, "usb-mic-1");
         loaded.settings.filename_prefix = "../bad".into();
         assert!(loaded.validate().is_err());
+    }
+
+    #[test]
+    fn clamps_invalid_microphone_gain_when_loading() {
+        let mut prefs = Preferences::default();
+        prefs.settings.microphone.volume = 255;
+        let loaded = parse(&toml::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(loaded.settings.microphone.volume, 100);
     }
 }

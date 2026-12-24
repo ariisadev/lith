@@ -58,7 +58,7 @@ Open **Settings → Audio**, enable desktop audio, and choose the default playba
 
 Set the global Save replay shortcut under **Settings → Shortcuts**, for example `Ctrl+Shift+F9`. The shortcut is registered when the buffer starts and released when it stops. If Windows reports a conflict, change the shortcut and restart the buffer. Ctrl+S with Lith focused and the Save clip button still work.
 
-Windows preferences use `%APPDATA%\Lith`, replay storage uses `%LOCALAPPDATA%\Lith\Replay`, and the default clip folder is `%USERPROFILE%\Videos\Lith`. A display size change stops capture and leaves completed segments available to save. See [the Windows verification checklist](LITH_ROADMAP.md#native-windows-replay-audio-and-shortcut-checks) for runtime checks.
+Windows preferences use `%APPDATA%\Lith`, replay storage uses `%LOCALAPPDATA%\Lith\Replay`, and the default clip folder is `%USERPROFILE%\Videos\Lith`. A display size change stops capture and leaves completed segments available to save. Native Windows capture and audio still need a Windows desktop test.
 
 ## Use
 
@@ -75,7 +75,9 @@ The Clips page browses the configured output folder. Changing that folder takes 
 
 Use Ctrl+1 through Ctrl+3 to switch pages, Ctrl+R to start or stop recording on Home, and Ctrl+S to save a clip or apply settings. In Clips, Ctrl+F focuses search, and the arrow keys select a clip when focus is outside a text field.
 
-Enable **Record desktop audio** to include system playback. Use `@DEFAULT_MONITOR@` to select the default playback monitor at startup, or run `pactl list short sources` and enter a playback monitor name. Custom names are passed to the audio server, which controls source routing if a device disappears. Point the setting at a monitor to avoid recording a microphone.
+Desktop audio is enabled by default for new installations. Use **Record desktop audio** to change it. On Linux, enter `@DEFAULT_MONITOR@` or a playback monitor source name. The Windows page lists available output endpoints.
+
+Microphone recording is off by default. Enable **Record microphone** in Settings to select a PulseAudio-compatible input, set its recording gain, or mute it. The gain affects Lith's recorded mix and does not change the system microphone volume. On Windows, Lith lists available input devices. If a microphone cannot start, Lith continues without it and reports a warning. Desktop audio and microphone are mixed into one compatible audio track; separate tracks and application-specific isolation are not available yet.
 
 If the audio source cannot start, Lith reports the problem and records video only. If recording fails after starting, use **Save clip** to recover the completed segments before starting a new buffer.
 
@@ -108,9 +110,9 @@ Configure a compositor keybinding to run that command. For example, in Sway add 
 | Software `libx264` | Runtime fallback implemented; end-to-end playback verification pending |
 | Desktop audio | Synthetic AAC export tested; live PulseAudio and PipeWire capture and sync unverified |
 | GNOME, KDE, Sway, Hyprland | Unverified individually |
-| Windows | Not implemented in V0.1 |
+| Windows | Cross-target compilation and synthetic tests pass; native WGC and WASAPI runtime checks pending |
 
-Capture currently accepts negotiated BGRx and BGRA raw frames. A format or resolution change during recording stops the buffer with an error. Restart it to renegotiate. Microphone mixing, multiple audio tracks, multi-monitor selection, and Windows capture are outside V0.1. Export uses completed segments at a nominal two-second cadence. Clip length is approximate, particularly at low frame rates and during warm-up. The newest partial segment is omitted.
+Capture currently accepts negotiated BGRx and BGRA raw frames. A format or resolution change during recording stops the buffer with an error. Restart it to renegotiate. Multiple audio tracks, per-application audio isolation, and multi-monitor selection are not implemented. Export uses completed segments at a nominal two-second cadence. Clip length is approximate, particularly at low frame rates and during warm-up. The newest partial segment is omitted.
 
 Choose an output filesystem that supports hard links. Lith uses them to publish finished clips without replacing an existing file.
 
@@ -123,4 +125,4 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-See [RELEASE_PLAN.md](RELEASE_PLAN.md) for the audit, stages, and machine release gate.
+Project roadmaps and release notes are kept locally and are not included in the repository.

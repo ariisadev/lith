@@ -67,6 +67,8 @@ enum Field {
     Encoder,
     Shortcut,
     AudioSource,
+    MicrophoneSource,
+    MicrophoneVolume,
     Prefix,
     ExportPresets,
 }
@@ -83,6 +85,7 @@ struct Form {
     audio: bool,
     audio_source: String,
     microphone: crate::recorder::MicrophoneSettings,
+    microphone_volume: String,
     prefix: String,
     export_presets: String,
     mode: String,
@@ -106,6 +109,7 @@ impl From<&Preferences> for Form {
             audio: s.audio,
             audio_source: s.audio_source.clone(),
             microphone: s.microphone.clone(),
+            microphone_volume: s.microphone.volume.to_string(),
             prefix: s.filename_prefix.clone(),
             export_presets: prefs.export_presets.join(", "),
             mode: prefs.mode.clone(),
@@ -140,7 +144,13 @@ impl Form {
                 shortcut: self.shortcut.clone(),
                 audio: self.audio,
                 audio_source: self.audio_source.clone(),
-                microphone: self.microphone.clone(),
+                microphone: crate::recorder::MicrophoneSettings {
+                    volume: self
+                        .microphone_volume
+                        .parse()
+                        .map_err(|_| "Microphone volume must be 0–100")?,
+                    ..self.microphone.clone()
+                },
                 filename_prefix: self.prefix.clone(),
             },
             export_presets: self
@@ -168,10 +178,20 @@ enum Message {
     Save,
     Field(Field, String),
     Audio(bool),
+    Microphone(bool),
+    MicrophoneMute(bool),
     #[cfg(windows)]
     RefreshAudio,
     #[cfg(windows)]
     AudioDevices(Result<Vec<crate::recorder::windows_audio::Device>, String>),
+    #[cfg(windows)]
+    RefreshMicrophones,
+    #[cfg(windows)]
+    MicrophoneDevices(Result<Vec<crate::recorder::windows_audio::Device>, String>),
+    #[cfg(unix)]
+    PulseMicrophones(Result<Vec<crate::recorder::AudioSource>, String>),
+    #[cfg(unix)]
+    RefreshPulseMicrophones,
     Mode(String),
     Accent(String),
     Apply,
@@ -228,6 +248,10 @@ struct App {
     compression_notice: String,
     #[cfg(windows)]
     audio_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
+    #[cfg(windows)]
+    microphone_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
+    #[cfg(unix)]
+    pulse_microphones: Option<Result<Vec<crate::recorder::AudioSource>, String>>,
 }
 
 impl App {
@@ -265,6 +289,10 @@ impl App {
             compression_notice: String::new(),
             #[cfg(windows)]
             audio_devices: None,
+            #[cfg(windows)]
+            microphone_devices: None,
+            #[cfg(unix)]
+            pulse_microphones: None,
         }
     }
 
@@ -409,9 +437,24 @@ impl App {
                 #[cfg(windows)]
                 if tab == Tab::Settings {
                     self.audio_devices = None;
+                    self.microphone_devices = None;
+                    return Task::batch([
+                        blocking(
+                            crate::recorder::windows_audio::devices,
+                            Message::AudioDevices,
+                        ),
+                        blocking(
+                            crate::recorder::windows_audio::microphone_devices,
+                            Message::MicrophoneDevices,
+                        ),
+                    ]);
+                }
+                #[cfg(unix)]
+                if tab == Tab::Settings {
+                    self.pulse_microphones = None;
                     return blocking(
-                        crate::recorder::windows_audio::devices,
-                        Message::AudioDevices,
+                        crate::recorder::microphone_sources,
+                        Message::PulseMicrophones,
                     );
                 }
                 if tab == Tab::Clips && self.ready {
@@ -438,10 +481,14 @@ impl App {
                 Field::Encoder => self.form.encoder = value,
                 Field::Shortcut => self.form.shortcut = value,
                 Field::AudioSource => self.form.audio_source = value,
+                Field::MicrophoneSource => self.form.microphone.source = value,
+                Field::MicrophoneVolume => self.form.microphone_volume = value,
                 Field::Prefix => self.form.prefix = value,
                 Field::ExportPresets => self.form.export_presets = value,
             },
             Message::Audio(v) => self.form.audio = v,
+            Message::Microphone(v) => self.form.microphone.enabled = v,
+            Message::MicrophoneMute(v) => self.form.microphone.muted = v,
             #[cfg(windows)]
             Message::RefreshAudio => {
                 self.audio_devices = None;
@@ -452,6 +499,26 @@ impl App {
             }
             #[cfg(windows)]
             Message::AudioDevices(devices) => self.audio_devices = Some(devices),
+            #[cfg(windows)]
+            Message::RefreshMicrophones => {
+                self.microphone_devices = None;
+                return blocking(
+                    crate::recorder::windows_audio::microphone_devices,
+                    Message::MicrophoneDevices,
+                );
+            }
+            #[cfg(windows)]
+            Message::MicrophoneDevices(devices) => self.microphone_devices = Some(devices),
+            #[cfg(unix)]
+            Message::PulseMicrophones(devices) => self.pulse_microphones = Some(devices),
+            #[cfg(unix)]
+            Message::RefreshPulseMicrophones => {
+                self.pulse_microphones = None;
+                return blocking(
+                    crate::recorder::microphone_sources,
+                    Message::PulseMicrophones,
+                );
+            }
             Message::Mode(v) => self.form.mode = v,
             Message::Accent(v) => self.form.accent = v,
             Message::Apply if self.ready => match self.form.preferences() {
@@ -1166,6 +1233,42 @@ impl App {
                 }
                 None => audio.push(text("Finding playback devices…")),
             };
+            let selected_microphone = match &self.microphone_devices {
+                Some(Ok(devices)) => devices
+                    .iter()
+                    .find(|device| device.id == self.form.microphone.source)
+                    .cloned(),
+                _ => None,
+            };
+            audio = audio.push(
+                checkbox(self.form.microphone.enabled)
+                    .label("Record microphone")
+                    .on_toggle(Message::Microphone),
+            );
+            audio = match &self.microphone_devices {
+                Some(Ok(devices)) => audio.push(
+                    pick_list(devices.clone(), selected_microphone, |device| {
+                        Message::Field(Field::MicrophoneSource, device.id)
+                    })
+                    .placeholder("Select a microphone"),
+                ),
+                Some(Err(error)) => {
+                    audio.push(text(format!("Could not list microphones: {error}")))
+                }
+                None => audio.push(text("Finding microphones…")),
+            };
+            audio = audio
+                .push(
+                    checkbox(self.form.microphone.muted)
+                        .label("Mute microphone in recording")
+                        .on_toggle(Message::MicrophoneMute),
+                )
+                .push(field(
+                    "Microphone recording volume (0–100)",
+                    &self.form.microphone_volume,
+                    Field::MicrophoneVolume,
+                ))
+                .push(button("Refresh microphones").on_press(Message::RefreshMicrophones));
             (
                 card(audio.push(button("Refresh playback devices").on_press(Message::RefreshAudio))),
                 card(column![
@@ -1178,12 +1281,57 @@ impl App {
         };
         #[cfg(unix)]
         let (audio, shortcuts) = {
-            let audio = card(column![
-            text("Audio").size(22),
-            checkbox(self.form.audio).label("Record desktop audio").on_toggle(Message::Audio),
-            field("PulseAudio playback monitor source", &self.form.audio_source, Field::AudioSource),
-            text("Use the monitor of your playback device. Routing is controlled by the audio server.").size(13),
-        ].spacing(10));
+            let selected_microphone = match &self.pulse_microphones {
+                Some(Ok(sources)) => sources
+                    .iter()
+                    .find(|source| source.id == self.form.microphone.source)
+                    .cloned(),
+                _ => None,
+            };
+            let mut audio = column![
+                text("Audio").size(22),
+                checkbox(self.form.audio)
+                    .label("Record desktop audio")
+                    .on_toggle(Message::Audio),
+                field(
+                    "PulseAudio playback monitor source",
+                    &self.form.audio_source,
+                    Field::AudioSource
+                ),
+                checkbox(self.form.microphone.enabled)
+                    .label("Record microphone")
+                    .on_toggle(Message::Microphone),
+                checkbox(self.form.microphone.muted)
+                    .label("Mute microphone in recording")
+                    .on_toggle(Message::MicrophoneMute),
+                field(
+                    "Microphone recording volume (0–100)",
+                    &self.form.microphone_volume,
+                    Field::MicrophoneVolume
+                ),
+            ];
+            audio = match &self.pulse_microphones {
+                Some(Ok(sources)) => audio.push(
+                    pick_list(sources.clone(), selected_microphone, |source| {
+                        Message::Field(Field::MicrophoneSource, source.id)
+                    })
+                    .placeholder("Select a microphone"),
+                ),
+                Some(Err(error)) => audio
+                    .push(text(format!("Could not list microphones: {error}")))
+                    .push(field(
+                        "PulseAudio microphone source",
+                        &self.form.microphone.source,
+                        Field::MicrophoneSource,
+                    )),
+                None => audio.push(text("Finding microphones…")),
+            };
+            let audio = card(
+                audio
+                    .push(button("Refresh microphones").on_press(Message::RefreshPulseMicrophones))
+                    .push(text("Playback sources ending in .monitor are excluded from microphone selection.").size(13))
+                    .spacing(10),
+            );
             let shortcuts = card(
             column![
                 text("Shortcuts").size(22),

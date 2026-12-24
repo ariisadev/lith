@@ -39,6 +39,60 @@ pub struct Settings {
     pub filename_prefix: String,
 }
 
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioSource {
+    pub id: String,
+    label: String,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for AudioSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+#[cfg(unix)]
+pub fn microphone_sources() -> Result<Vec<AudioSource>, String> {
+    let output = Command::new("pactl")
+        .args(["list", "sources"])
+        .output()
+        .map_err(|error| format!("Could not list PulseAudio sources: {error}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    Ok(parse_pulse_sources(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+#[cfg(unix)]
+fn parse_pulse_sources(text: &str) -> Vec<AudioSource> {
+    let mut sources = vec![AudioSource {
+        id: "@DEFAULT_SOURCE@".into(),
+        label: "Default microphone".into(),
+    }];
+    for block in text.split("Source #").skip(1) {
+        let value = |key: &str| {
+            block
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(key))
+                .map(str::trim)
+        };
+        let Some(id) = value("Name:") else { continue };
+        if id.ends_with(".monitor") {
+            continue;
+        }
+        let label = value("Description:").unwrap_or(id);
+        sources.push(AudioSource {
+            id: id.into(),
+            label: label.into(),
+        });
+    }
+    sources
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct MicrophoneSettings {
@@ -238,6 +292,7 @@ fn spawn_encoder(
     encoder_args: &[String],
     segment_start: u32,
     #[cfg(windows)] audio: Option<&windows_audio::AudioInput>,
+    #[cfg(windows)] microphone: Option<&windows_audio::AudioInput>,
 ) -> io::Result<Child> {
     let mut command = Command::new("ffmpeg");
     command.args([
@@ -255,6 +310,10 @@ fn spawn_encoder(
         "-i",
         "-",
     ]);
+    let mut audio_indices = Vec::new();
+    let mut microphone_index = None;
+    #[cfg(windows)]
+    let mut has_desktop_audio = false;
     #[cfg(unix)]
     if settings.audio {
         command.args([
@@ -265,6 +324,21 @@ fn spawn_encoder(
             "-i",
             &settings.audio_source,
         ]);
+        audio_indices.push(1);
+    }
+    #[cfg(unix)]
+    if settings.microphone.enabled && !settings.microphone.muted {
+        command.args([
+            "-thread_queue_size",
+            "64",
+            "-f",
+            "pulse",
+            "-i",
+            &settings.microphone.source,
+        ]);
+        let index = if settings.audio { 2 } else { 1 };
+        audio_indices.push(index);
+        microphone_index = Some(index);
     }
     #[cfg(windows)]
     if let Some(audio) = audio {
@@ -284,21 +358,37 @@ fn spawn_encoder(
             "-i",
             &audio.path,
         ]);
+        audio_indices.push(1);
+        has_desktop_audio = true;
     }
-    if settings.audio {
+    #[cfg(windows)]
+    if let Some(microphone) = microphone {
         command.args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
-            "-af",
-            "aresample=async=1000:first_pts=0",
-            "-shortest",
+            "-thread_queue_size",
+            "32",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "1",
+            "-f",
+            microphone.format,
+            "-ar",
+            &microphone.rate.to_string(),
+            "-ac",
+            &microphone.channels.to_string(),
+            "-i",
+            &microphone.path,
         ]);
+        let index = if has_desktop_audio { 2 } else { 1 };
+        audio_indices.push(index);
+        microphone_index = Some(index);
+    }
+    if !audio_indices.is_empty() {
+        command.args(audio_output_args(
+            &audio_indices,
+            microphone_index,
+            settings.microphone.volume,
+        ));
     }
     let scale = if let (Some(w), Some(h)) = (settings.width, settings.height) {
         Some(format!("scale={w}:{h}"))
@@ -343,6 +433,50 @@ fn spawn_encoder(
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
     command.spawn()
+}
+
+fn audio_output_args(
+    inputs: &[u32],
+    microphone_index: Option<u32>,
+    microphone_volume: u8,
+) -> Vec<String> {
+    let mut args = vec!["-map".into(), "0:v:0".into()];
+    match inputs {
+        [index] => {
+            args.extend(["-map".into(), format!("{index}:a:0")]);
+            let filter = if Some(*index) == microphone_index {
+                format!(
+                    "volume={}:aresample=async=1000:first_pts=0,apad",
+                    microphone_volume as f64 / 100.0
+                )
+            } else {
+                "aresample=async=1000:first_pts=0,apad".into()
+            };
+            args.extend(["-af".into(), filter]);
+        }
+        [desktop, microphone] => {
+            let filter = format!(
+                "[{desktop}:a:0]anull[desktop];[{microphone_index}:a:0]volume={}[mic];[desktop][mic]amix=inputs=2:duration=longest:dropout_transition=0,aresample=async=1000:first_pts=0,apad[aout]",
+                microphone_volume as f64 / 100.0,
+                microphone_index = microphone,
+            );
+            args.extend([
+                "-filter_complex".into(),
+                filter,
+                "-map".into(),
+                "[aout]".into(),
+            ]);
+        }
+        _ => return args,
+    }
+    args.extend([
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "160k".into(),
+        "-shortest".into(),
+    ]);
+    args
 }
 
 fn segment_time_delta(fps: u32) -> String {
@@ -689,9 +823,19 @@ fn writer(
             Some("Audio source unavailable; recording without audio.".into());
         settings.audio = false;
     }
+    #[cfg(unix)]
+    if settings.microphone.enabled
+        && !settings.microphone.muted
+        && !audio_available(&settings.microphone.source)
+    {
+        *warning.lock().unwrap() = Some(
+            "Microphone unavailable; recording without microphone audio. Check the selected input in Settings.".into(),
+        );
+        settings.microphone.enabled = false;
+    }
     #[cfg(windows)]
     let mut windows_audio = if settings.audio {
-        match windows_audio::AudioInput::open(&settings.audio_source) {
+        match windows_audio::AudioInput::open(&settings.audio_source, false) {
             Ok(input) => Some(input),
             Err(error) => {
                 *warning.lock().unwrap() =
@@ -704,15 +848,42 @@ fn writer(
         None
     };
     #[cfg(windows)]
-    let audio = windows_audio
-        .as_ref()
-        .map_or_else(|| "Off".into(), |input| input.name.clone());
-    #[cfg(unix)]
-    let audio = if settings.audio {
-        settings.audio_source.clone()
+    let mut windows_microphone = if settings.microphone.enabled && !settings.microphone.muted {
+        match windows_audio::AudioInput::open(&settings.microphone.source, true) {
+            Ok(input) => Some(input),
+            Err(error) => {
+                *warning.lock().unwrap() =
+                    Some(format!("Recording without Windows microphone: {error}"));
+                settings.microphone.enabled = false;
+                None
+            }
+        }
     } else {
-        "Off".into()
+        None
     };
+    #[cfg(windows)]
+    let audio = match (windows_audio.as_ref(), windows_microphone.as_ref()) {
+        (Some(desktop), Some(mic)) => {
+            format!("Desktop · {} + Microphone · {}", desktop.name, mic.name)
+        }
+        (Some(desktop), None) => format!("Desktop · {}", desktop.name),
+        (None, Some(mic)) => format!("Microphone · {}", mic.name),
+        (None, None) => "Off".into(),
+    };
+    #[cfg(unix)]
+    let audio = match (
+        settings.audio,
+        settings.microphone.enabled && !settings.microphone.muted,
+    ) {
+        (true, true) => format!(
+            "Desktop · {} + Microphone · {}",
+            settings.audio_source, settings.microphone.source
+        ),
+        (true, false) => format!("Desktop · {}", settings.audio_source),
+        (false, true) => format!("Microphone · {}", settings.microphone.source),
+        (false, false) => "Off".into(),
+    };
+    let has_audio = settings.audio || (settings.microphone.enabled && !settings.microphone.muted);
     {
         let mut report = report.lock().unwrap();
         report.encoder = selected.clone();
@@ -739,6 +910,15 @@ fn writer(
                 "{error}. Save any completed replay, then restart recording."
             )));
         }
+        #[cfg(windows)]
+        if let Some(error) = windows_microphone
+            .as_ref()
+            .and_then(windows_audio::AudioInput::error)
+        {
+            *warning.lock().unwrap() = Some(format!(
+                "Windows microphone stopped: {error}. Recording continues with silence on the microphone input."
+            ));
+        }
         match receiver.recv_timeout(Duration::from_millis(50)) {
             Ok(FrameMessage::Format(next)) => {
                 if format.is_some_and(|old| old != next) {
@@ -762,6 +942,8 @@ fn writer(
                         0,
                         #[cfg(windows)]
                         windows_audio.as_ref(),
+                        #[cfg(windows)]
+                        windows_microphone.as_ref(),
                     )?));
                     #[cfg(test)]
                     {
@@ -778,6 +960,10 @@ fn writer(
                 if let Some(input) = windows_audio.as_mut() {
                     input.start(time);
                 }
+                #[cfg(windows)]
+                if let Some(input) = windows_microphone.as_mut() {
+                    input.start(time);
+                }
                 let began = *start.get_or_insert(time);
                 let target = (time.saturating_duration_since(began).as_secs_f64()
                     * settings.fps as f64)
@@ -790,9 +976,7 @@ fn writer(
                 check_backlog(target, written, settings.fps)?;
                 while written < target {
                     if let Some(previous) = &last_frame {
-                        if let Err(e) =
-                            write_recording_frame(process, previous, &stop, settings.audio)
-                        {
+                        if let Err(e) = write_recording_frame(process, previous, &stop, has_audio) {
                             if stop.load(Ordering::Relaxed) {
                                 break;
                             }
@@ -807,7 +991,7 @@ fn writer(
                     break;
                 }
                 let frame = Arc::new(frame);
-                if let Err(error) = write_recording_frame(process, &frame, &stop, settings.audio) {
+                if let Err(error) = write_recording_frame(process, &frame, &stop, has_audio) {
                     if stop.load(Ordering::Relaxed) && error.kind() == io::ErrorKind::Interrupted {
                         break;
                     }
@@ -850,8 +1034,7 @@ fn writer(
                         (began.elapsed().as_secs_f64() * settings.fps as f64).floor() as u64;
                     check_backlog(target, written, settings.fps)?;
                     while written <= target {
-                        if let Err(e) = write_recording_frame(process, frame, &stop, settings.audio)
-                        {
+                        if let Err(e) = write_recording_frame(process, frame, &stop, has_audio) {
                             if stop.load(Ordering::Relaxed) {
                                 break;
                             }
@@ -1359,6 +1542,7 @@ mod tests {
                 fps: 30,
                 bitrate: 3000,
                 encoder: "Software".into(),
+                audio: false,
                 ..Settings::default()
             };
             let sent = sent.clone();
@@ -1517,6 +1701,113 @@ mod tests {
         assert!(!settings.microphone.enabled);
         assert_eq!(settings.microphone.source, "@DEFAULT_SOURCE@");
         assert_eq!(settings.microphone.volume, 100);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pulse_microphone_discovery_excludes_playback_monitors() {
+        let sources = parse_pulse_sources(
+            "Source #1\n\tName: alsa_input.usb\n\tDescription: USB microphone\nSource #2\n\tName: alsa_output.pci.monitor\n\tDescription: Speakers monitor\n",
+        );
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[1].id, "alsa_input.usb");
+        assert_eq!(sources[1].to_string(), "USB microphone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mixes_synthetic_desktop_and_microphone_inputs() {
+        let root = std::env::temp_dir().join(format!(
+            "lith-audio-mix-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let output = root.join("mixed.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x64:r=10:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=48000:duration=0.2",
+            ])
+            .args(audio_output_args(&[1, 2], Some(2), 50))
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-t", "1"])
+            .arg(&output)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,duration",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        assert_eq!(String::from_utf8_lossy(&probe.stdout).lines().count(), 2);
+        assert!(
+            String::from_utf8_lossy(&probe.stdout)
+                .lines()
+                .any(|line| line.starts_with("video,") && line.trim_end().ends_with("1.000000"))
+        );
+        let decoded = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&output)
+            .args([
+                "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        for frequency in [440.0, 880.0] {
+            let (real, imaginary) = decoded
+                .stdout
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(24_000)
+                .enumerate()
+                .map(|(index, bytes)| {
+                    let sample = f64::from(i16::from_le_bytes([bytes[0], bytes[1]]));
+                    let phase = std::f64::consts::TAU * frequency * index as f64 / 48_000.0;
+                    (sample * phase.cos(), sample * phase.sin())
+                })
+                .fold((0.0, 0.0), |(real, imaginary), (r, i)| {
+                    (real + r, imaginary + i)
+                });
+            assert!(
+                real.hypot(imaginary) > 1_000_000.0,
+                "missing {frequency} Hz source"
+            );
+        }
+        let decode = Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&output)
+            .args(["-f", "null", "-"])
+            .status()
+            .unwrap();
+        assert!(decode.success());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

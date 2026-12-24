@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Pipes::{
 };
 
 pub const DEFAULT: &str = "@DEFAULT_MONITOR@";
+pub const DEFAULT_MICROPHONE: &str = "@DEFAULT_SOURCE@";
 const QUEUE: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +64,25 @@ pub fn devices() -> Result<Vec<Device>, String> {
     Ok(list)
 }
 
+pub fn microphone_devices() -> Result<Vec<Device>, String> {
+    let host = cpal::default_host();
+    let mut list = vec![Device {
+        id: DEFAULT_MICROPHONE.into(),
+        label: "Default microphone".into(),
+    }];
+    for device in host.input_devices().map_err(|e| e.to_string())? {
+        if let Ok(id) = device.id() {
+            list.push(Device {
+                id: id.to_string(),
+                label: device
+                    .description()
+                    .map_or_else(|_| "Microphone".into(), |d| d.name().into()),
+            });
+        }
+    }
+    Ok(list)
+}
+
 pub(super) struct AudioInput {
     pub name: String,
     pub path: String,
@@ -77,21 +97,48 @@ pub(super) struct AudioInput {
 }
 
 impl AudioInput {
-    pub fn open(source: &str) -> io::Result<Self> {
+    pub fn open(source: &str, microphone: bool) -> io::Result<Self> {
         let host = cpal::default_host();
-        let follow_default = source == DEFAULT;
-        let device = if follow_default {
-            host.default_output_device()
+        let default_source = if microphone {
+            DEFAULT_MICROPHONE
         } else {
-            // Search render endpoints only. Never fall back to a microphone.
-            host.output_devices()
-                .map_err(io::Error::other)?
+            DEFAULT
+        };
+        let follow_default = source == default_source;
+        let device = if follow_default {
+            if microphone {
+                host.default_input_device()
+            } else {
+                host.default_output_device()
+            }
+        } else {
+            let devices = if microphone {
+                host.input_devices()
+                    .map_err(io::Error::other)?
+                    .collect::<Vec<_>>()
+            } else {
+                host.output_devices()
+                    .map_err(io::Error::other)?
+                    .collect::<Vec<_>>()
+            };
+            devices
+                .into_iter()
                 .find(|d| d.id().is_ok_and(|id| id.to_string() == source))
         }
-        .ok_or_else(|| io::Error::other("Windows playback device is unavailable"))?;
+        .ok_or_else(|| {
+            io::Error::other(if microphone {
+                "Windows microphone is unavailable"
+            } else {
+                "Windows playback device is unavailable"
+            })
+        })?;
         let id = device.id().map_err(io::Error::other)?;
         let name = label(&device);
-        let native = device.default_output_config().map_err(io::Error::other)?;
+        let native = if microphone {
+            device.default_input_config().map_err(io::Error::other)?
+        } else {
+            device.default_output_config().map_err(io::Error::other)?
+        };
         let config = native.config();
         let format = match native.sample_format() {
             cpal::SampleFormat::F32 => "f32le",
@@ -142,8 +189,9 @@ impl AudioInput {
                 },
                 move |error| {
                     if error.kind() != cpal::ErrorKind::Xrun {
+                        let source = if microphone { "microphone" } else { "playback" };
                         let _ = stream_error
-                            .try_send(format!("Windows playback capture failed: {error}"));
+                            .try_send(format!("Windows {source} capture failed: {error}"));
                     }
                 },
                 Some(Duration::from_secs(2)),
@@ -164,10 +212,13 @@ impl AudioInput {
             let Ok(origin) = origin.recv() else { return };
             let current = || {
                 !follow_default
-                    || cpal::default_host()
-                        .default_output_device()
-                        .and_then(|d| d.id().ok())
-                        .as_ref()
+                    || (if microphone {
+                        cpal::default_host().default_input_device()
+                    } else {
+                        cpal::default_host().default_output_device()
+                    })
+                    .and_then(|d| d.id().ok())
+                    .as_ref()
                         == Some(&id)
             };
             let timeline = Timeline {
