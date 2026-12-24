@@ -196,6 +196,10 @@ enum Message {
     PulseMicrophones(Result<Vec<crate::recorder::AudioSource>, String>),
     #[cfg(unix)]
     RefreshPulseMicrophones,
+    #[cfg(unix)]
+    AudioApplications(Result<Vec<crate::recorder::app_audio::Application>, String>),
+    #[cfg(unix)]
+    RefreshApplications,
     Mode(String),
     Accent(String),
     Apply,
@@ -256,6 +260,8 @@ struct App {
     microphone_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
     #[cfg(unix)]
     pulse_microphones: Option<Result<Vec<crate::recorder::AudioSource>, String>>,
+    #[cfg(unix)]
+    audio_applications: Option<Result<Vec<crate::recorder::app_audio::Application>, String>>,
 }
 
 impl App {
@@ -297,6 +303,8 @@ impl App {
             microphone_devices: None,
             #[cfg(unix)]
             pulse_microphones: None,
+            #[cfg(unix)]
+            audio_applications: None,
         }
     }
 
@@ -456,10 +464,17 @@ impl App {
                 #[cfg(unix)]
                 if tab == Tab::Settings {
                     self.pulse_microphones = None;
-                    return blocking(
-                        crate::recorder::microphone_sources,
-                        Message::PulseMicrophones,
-                    );
+                    self.audio_applications = None;
+                    return Task::batch([
+                        blocking(
+                            crate::recorder::microphone_sources,
+                            Message::PulseMicrophones,
+                        ),
+                        blocking(
+                            crate::recorder::app_audio::discover,
+                            Message::AudioApplications,
+                        ),
+                    ]);
                 }
                 if tab == Tab::Clips && self.ready {
                     return self.scan();
@@ -522,6 +537,16 @@ impl App {
                 return blocking(
                     crate::recorder::microphone_sources,
                     Message::PulseMicrophones,
+                );
+            }
+            #[cfg(unix)]
+            Message::AudioApplications(apps) => self.audio_applications = Some(apps),
+            #[cfg(unix)]
+            Message::RefreshApplications => {
+                self.audio_applications = None;
+                return blocking(
+                    crate::recorder::app_audio::discover,
+                    Message::AudioApplications,
                 );
             }
             Message::Mode(v) => self.form.mode = v,
@@ -1341,6 +1366,34 @@ impl App {
                     )),
                 None => audio.push(text("Finding microphones…")),
             };
+            let application_list = match &self.audio_applications {
+                Some(Ok(applications)) if applications.is_empty() => {
+                    column![text("No active playback applications found.").size(13)]
+                }
+                Some(Ok(applications)) => {
+                    let mut list = column![];
+                    for application in applications {
+                        list = list.push(
+                            text(format!(
+                                "{} · {} stream{}",
+                                application.name,
+                                application.streams.len(),
+                                if application.streams.len() == 1 {
+                                    ""
+                                } else {
+                                    "s"
+                                }
+                            ))
+                            .size(14),
+                        );
+                    }
+                    list
+                }
+                Some(Err(error)) => {
+                    column![text(format!("Could not discover playback apps: {error}")).size(13)]
+                }
+                None => column![text("Discovering playback applications…").size(13)],
+            };
             let audio = card(
                 audio
                     .push(button("Refresh microphones").on_press(Message::RefreshPulseMicrophones))
@@ -1350,6 +1403,9 @@ impl App {
                         Some(self.form.audio_tracks),
                         Message::AudioTracks,
                     ))
+                    .push(text("Detected playback applications").size(14))
+                    .push(application_list)
+                    .push(button("Refresh applications").on_press(Message::RefreshApplications))
                     .push(text("Playback sources ending in .monitor are excluded from microphone selection.").size(13))
                     .spacing(10),
             );

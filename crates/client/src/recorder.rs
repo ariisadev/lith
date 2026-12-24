@@ -1,3 +1,5 @@
+#[cfg(unix)]
+pub(crate) mod app_audio;
 #[cfg(any(windows, test))]
 mod audio_timeline;
 #[cfg(windows)]
