@@ -677,17 +677,17 @@ impl FrameInput {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut stop_deadline = None;
         loop {
+            if let Some(status) = child.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "FFmpeg exited while recording: {status}"
+                )));
+            }
             match self.completion.recv_timeout(Duration::from_millis(20)) {
                 Ok(result) => return result,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(io::Error::other("FFmpeg input closed"));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-            if let Some(status) = child.try_wait()? {
-                return Err(io::Error::other(format!(
-                    "FFmpeg exited while recording: {status}"
-                )));
             }
             let now = Instant::now();
             let stopping = stop.load(Ordering::Relaxed);
