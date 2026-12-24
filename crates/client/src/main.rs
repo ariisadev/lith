@@ -6,6 +6,7 @@ mod encoder;
 mod platform;
 mod recorder;
 mod smart_export;
+mod studio;
 mod ui;
 
 #[cfg(unix)]

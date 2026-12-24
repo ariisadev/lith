@@ -2,11 +2,11 @@ mod library;
 mod preferences;
 
 use crate::recorder::{AudioTrackMode, BUFFER_BYTES, Settings};
-use crate::{Command, Status, smart_export};
+use crate::{Command, Status, smart_export, studio::Project};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::{
-    button, checkbox, column, container, image, pick_list, responsive, row, scrollable, text,
-    text_input,
+    button, checkbox, column, container, image, pick_list, responsive, row, scrollable, slider,
+    text, text_input,
 };
 use iced::{Border, Element, Length, Subscription, Task, Theme, theme};
 use library::{Clip, Preview};
@@ -55,6 +55,7 @@ enum Tab {
     Home,
     Clips,
     Settings,
+    Studio,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -222,6 +223,12 @@ enum Message {
     ExportEncoder(&'static str),
     Compress,
     Compressed(Result<(PathBuf, u64, String), String>),
+    EditClip(PathBuf),
+    ProjectLoaded(Result<(Project, Preview), String>),
+    StudioSeek(f64),
+    StudioSeekReleased,
+    StudioPreviewed(u64, Result<Preview, String>),
+    StudioBack,
 }
 
 struct App {
@@ -254,6 +261,11 @@ struct App {
     compression: Option<Arc<Mutex<String>>>,
     export_encoder: &'static str,
     compression_notice: String,
+    project: Option<Project>,
+    studio_preview: Option<Result<Preview, String>>,
+    studio_seek_ns: u64,
+    studio_generation: u64,
+    studio_loading: bool,
     #[cfg(windows)]
     audio_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
     #[cfg(windows)]
@@ -297,6 +309,11 @@ impl App {
             compression: None,
             export_encoder: "Auto",
             compression_notice: String::new(),
+            project: None,
+            studio_preview: None,
+            studio_seek_ns: 0,
+            studio_generation: 0,
+            studio_loading: false,
             #[cfg(windows)]
             audio_devices: None,
             #[cfg(windows)]
@@ -371,6 +388,7 @@ impl App {
                         "1" => Some(Message::Navigate(Tab::Home)),
                         "2" => Some(Message::Navigate(Tab::Clips)),
                         "3" => Some(Message::Navigate(Tab::Settings)),
+                        "4" if self.tab == Tab::Studio => Some(Message::StudioBack),
                         "s" if self.tab == Tab::Settings => Some(Message::Apply),
                         "s" if self.shown.available_seconds > 0.0 && !self.shown.exporting => {
                             Some(Message::Save)
@@ -479,6 +497,60 @@ impl App {
                 if tab == Tab::Clips && self.ready {
                     return self.scan();
                 }
+            }
+            Message::EditClip(path) if !self.acting && !self.loading => {
+                self.tab = Tab::Studio;
+                self.project = None;
+                self.studio_preview = None;
+                self.studio_loading = true;
+                self.studio_seek_ns = 0;
+                return blocking(
+                    move || {
+                        let duration = library::duration_ns(&path)?;
+                        let project = Project::open_or_create(path.clone(), duration)?;
+                        let preview = library::preview_at(&path, 0)?;
+                        Ok((project, preview))
+                    },
+                    Message::ProjectLoaded,
+                );
+            }
+            Message::ProjectLoaded(result) => {
+                self.studio_loading = false;
+                match result {
+                    Ok((project, preview)) => {
+                        self.studio_seek_ns = 0;
+                        self.project = Some(project);
+                        self.studio_preview = Some(Ok(preview));
+                    }
+                    Err(error) => self.notice = format!("Could not open Studio project: {error}"),
+                }
+            }
+            Message::StudioSeek(value) => {
+                self.studio_seek_ns = (value.max(0.0) * 1_000_000_000.0) as u64;
+            }
+            Message::StudioSeekReleased => {
+                let Some(project) = &self.project else {
+                    return Task::none();
+                };
+                let path = project.media.clone();
+                let seek = self.studio_seek_ns.min(project.duration_ns);
+                self.studio_generation += 1;
+                let generation = self.studio_generation;
+                self.studio_loading = true;
+                return blocking(
+                    move || library::preview_at(&path, seek),
+                    move |result| Message::StudioPreviewed(generation, result),
+                );
+            }
+            Message::StudioPreviewed(generation, result)
+                if generation == self.studio_generation =>
+            {
+                self.studio_loading = false;
+                self.studio_preview = Some(result);
+            }
+            Message::StudioBack => {
+                self.tab = Tab::Clips;
+                self.studio_loading = false;
             }
             Message::Start => {
                 let _ = self
@@ -758,6 +830,7 @@ impl App {
                 Tab::Clips => self.clips_view(size.width),
                 Tab::Settings if !self.ready => text("Loading settings…").into(),
                 Tab::Settings => self.settings_view(size.width),
+                Tab::Studio => self.studio_view(size.width),
             };
             let nav = row![
                 self.nav_button("Home", Tab::Home),
@@ -1047,6 +1120,9 @@ impl App {
             pane = pane.push(
                 row![
                     button("Open").on_press(Message::Open(path.clone())),
+                    button("Edit clip")
+                        .style(button::secondary)
+                        .on_press(Message::EditClip(path.clone())),
                     button("Folder")
                         .style(button::secondary)
                         .on_press(Message::Open(self.prefs.settings.output.clone())),
@@ -1177,6 +1253,59 @@ impl App {
             self.feedback(),
         ]
         .spacing(16)
+        .padding(20)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn studio_view(&self, width: f32) -> Element<'_, Message> {
+        let Some(project) = &self.project else {
+            return column![
+                heading("Lith Studio", "Preparing clip project"),
+                text(if self.studio_loading {
+                    "Loading media and project…"
+                } else {
+                    "Select a clip from the library to begin."
+                }),
+                button("Back to clips").on_press(Message::StudioBack),
+                self.feedback(),
+            ]
+            .spacing(14)
+            .padding(20)
+            .into();
+        };
+        let duration = project.duration_ns as f64 / 1_000_000_000.0;
+        let current = self.studio_seek_ns as f64 / 1_000_000_000.0;
+        let preview: Element<'_, Message> = match &self.studio_preview {
+            Some(Ok(preview)) => image(preview.image.clone())
+                .width(Length::Fill)
+                .height(Length::Shrink)
+                .into(),
+            Some(Err(error)) => text(format!("Preview unavailable: {error}")).into(),
+            None if self.studio_loading => text("Loading preview…").into(),
+            None => text("Preview unavailable.").into(),
+        };
+        column![
+            text("Lith Studio").size(30),
+            text(clip_name(&project.media)).size(15),
+            container(preview)
+                .width(Length::Fill)
+                .max_width(if width >= 900.0 { 900 } else { 640 }),
+            text(format!("{current:.2}s  /  {duration:.2}s")).size(14),
+            slider(
+                0.0..=duration as f32,
+                current.min(duration) as f32,
+                |value| Message::StudioSeek(value as f64),
+            )
+            .on_release(Message::StudioSeekReleased),
+            text("Project saved beside the original clip. Scrubbing updates a frame preview.")
+                .size(13),
+            button("Back to clips")
+                .style(button::secondary)
+                .on_press(Message::StudioBack),
+            self.feedback(),
+        ]
+        .spacing(14)
         .padding(20)
         .width(Length::Fill)
         .into()

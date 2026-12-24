@@ -61,6 +61,42 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
 }
 
 pub fn preview(path: &Path) -> Result<Preview, String> {
+    preview_frame(path, 0, 160, 90)
+}
+
+pub fn duration_ns(path: &Path) -> Result<u64, String> {
+    let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let mut command = Command::new("ffprobe");
+    command
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
+        .arg(path);
+    let output = crate::platform::media_output(&mut command, Duration::from_secs(8))
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("Could not read clip duration".into());
+    }
+    let seconds = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "Could not read clip duration")?;
+    if !seconds.is_finite() || seconds <= 0.0 || seconds >= u64::MAX as f64 / 1_000_000_000.0 {
+        return Err("Clip duration is outside the supported range".into());
+    }
+    Ok((seconds * 1_000_000_000.0).round() as u64)
+}
+
+pub fn preview_at(path: &Path, time_ns: u64) -> Result<Preview, String> {
+    preview_frame(path, time_ns, 640, 360)
+}
+
+fn preview_frame(path: &Path, time_ns: u64, width: u32, height: u32) -> Result<Preview, String> {
     let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
     let mut command = Command::new("ffprobe");
     command
@@ -79,20 +115,24 @@ pub fn preview(path: &Path) -> Result<Preview, String> {
         return Err("Could not inspect clip".into());
     }
     let mut command = Command::new("ffmpeg");
-    command.args(["-v", "error", "-i"]).arg(&path).args([
-        "-frames:v",
-        "1",
-        "-vf",
-        "scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:(ow-iw)/2:(oh-ih)/2",
-        "-pix_fmt",
-        "rgba",
-        "-f",
-        "rawvideo",
-        "-",
-    ]);
+    let seek = format!("{:.9}", time_ns as f64 / 1_000_000_000.0);
+    command
+        .args(["-v", "error", "-ss", &seek, "-i"])
+        .arg(&path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &format!("scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"),
+            "-pix_fmt",
+            "rgba",
+            "-f",
+            "rawvideo",
+            "-",
+        ]);
     let raw = crate::platform::media_output(&mut command, Duration::from_secs(8))
         .map_err(|e| e.to_string())?;
-    if !raw.status.success() || raw.stdout.len() != 160 * 90 * 4 {
+    if !raw.status.success() || raw.stdout.len() != width as usize * height as usize * 4 {
         return Err("Could not generate thumbnail".into());
     }
     let info = String::from_utf8_lossy(&probe.stdout)
@@ -110,7 +150,7 @@ pub fn preview(path: &Path) -> Result<Preview, String> {
     };
     let duration = value("duration").parse::<f64>().unwrap_or(0.0);
     Ok(Preview {
-        image: Handle::from_rgba(160, 90, raw.stdout),
+        image: Handle::from_rgba(width, height, raw.stdout),
         info: format!(
             "{duration:.1}s  ·  {}×{}  ·  {}{}",
             value("width"),
@@ -278,5 +318,40 @@ mod tests {
             assert!(!valid_name(name));
         }
         assert!(!valid_name(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn probes_duration_and_generates_seek_preview() {
+        let dir = std::env::temp_dir().join(format!(
+            "lith-preview-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("clip.mp4");
+        let mut command = Command::new("ffmpeg");
+        command
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:r=10:d=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&path);
+        let output = crate::platform::media_output(&mut command, Duration::from_secs(8)).unwrap();
+        assert!(output.status.success());
+        assert!(duration_ns(&path).unwrap() >= 1_900_000_000);
+        preview_at(&path, 1_000_000_000).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 }
