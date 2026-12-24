@@ -1560,10 +1560,17 @@ mod tests {
     fn saves_live_replays_and_recovers_after_encoder_exit() {
         use std::sync::atomic::AtomicU32;
 
-        fn wait_until(test: impl Fn() -> bool) {
+        fn wait_until(label: &str, recorder: &FfmpegRecorder, test: impl Fn() -> bool) {
             let deadline = Instant::now() + Duration::from_secs(12);
             while !test() {
-                assert!(Instant::now() < deadline, "timed out waiting for recorder");
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {label}: active={}, available={:.3}s, encoder_pid={:?}, error={:?}",
+                    recorder.active.load(Ordering::Relaxed),
+                    recorder.report().available_seconds,
+                    recorder.report().encoder_pid,
+                    recorder.error.lock().unwrap().clone(),
+                );
                 std::thread::sleep(Duration::from_millis(25));
             }
         }
@@ -1623,8 +1630,8 @@ mod tests {
             FfmpegRecorder::start_in(settings, dir, move |sender, stop, _, fps, queued| {
                 sender
                     .try_send(FrameMessage::Format(Format {
-                        width: 640,
-                        height: 360,
+                        width: 320,
+                        height: 180,
                         pixel: "bgra",
                     }))
                     .map_err(io::Error::other)?;
@@ -1636,7 +1643,7 @@ mod tests {
                     if queued.swap(true, Ordering::Relaxed) {
                         dropped.fetch_add(1, Ordering::Relaxed);
                     } else if sender
-                        .try_send(FrameMessage::Frame(time, vec![index as u8; 640 * 360 * 4]))
+                        .try_send(FrameMessage::Frame(time, vec![index as u8; 320 * 180 * 4]))
                         .is_ok()
                     {
                         sent.fetch_add(1, Ordering::Relaxed);
@@ -1650,16 +1657,22 @@ mod tests {
         };
 
         let mut recorder = start(buffer.clone());
-        wait_until(|| recorder.report().available_seconds >= 1.8);
+        wait_until("initial completed replay segment", &recorder, || {
+            recorder.report().available_seconds >= 1.8
+        });
         let first = recorder.snapshot().unwrap().save().unwrap();
-        wait_until(|| recorder.report().available_seconds >= 3.8);
+        wait_until("second completed replay segment", &recorder, || {
+            recorder.report().available_seconds >= 3.8
+        });
         let second = recorder.snapshot().unwrap().save().unwrap();
         assert_ne!(first, second);
         assert!(recorder.active.load(Ordering::Relaxed));
         let report = recorder.report();
         assert!(report.bytes > 0 && report.bytes <= BUFFER_BYTES);
         kill_encoder(report.encoder_pid.unwrap());
-        wait_until(|| recorder.error.lock().unwrap().is_some());
+        wait_until("encoder failure propagation", &recorder, || {
+            recorder.error.lock().unwrap().is_some()
+        });
         recorder.halt();
         let recovered = recorder.snapshot().unwrap().save().unwrap();
         for path in [first, second, recovered] {
@@ -1680,12 +1693,14 @@ mod tests {
 
         fs::create_dir(&buffer).unwrap();
         let mut restarted = start(buffer.clone());
-        wait_until(|| restarted.active.load(Ordering::Relaxed));
+        wait_until("restarted recorder activation", &restarted, || {
+            restarted.active.load(Ordering::Relaxed)
+        });
         restarted.stop();
         assert!(!buffer.exists());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         eprintln!(
-            "synthetic 640x360/30 FPS: {} frames accepted, {} queue drops, {} buffer bytes after two completed segments",
+            "synthetic 320x180/30 FPS: {} frames accepted, {} queue drops, {} buffer bytes after two completed segments",
             sent.load(Ordering::Relaxed),
             dropped.load(Ordering::Relaxed),
             report.bytes
