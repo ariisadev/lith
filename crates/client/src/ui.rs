@@ -232,6 +232,8 @@ enum Message {
     StudioTrimOut(String),
     StudioSaveTrim,
     StudioSaved(Result<Project, String>),
+    StudioRender,
+    StudioRendered(Result<PathBuf, String>),
     StudioBack,
 }
 
@@ -271,6 +273,8 @@ struct App {
     studio_generation: u64,
     studio_loading: bool,
     studio_saving: bool,
+    studio_rendering: bool,
+    studio_rendered: Option<PathBuf>,
     trim_in: String,
     trim_out: String,
     #[cfg(windows)]
@@ -322,6 +326,8 @@ impl App {
             studio_generation: 0,
             studio_loading: false,
             studio_saving: false,
+            studio_rendering: false,
+            studio_rendered: None,
             trim_in: String::new(),
             trim_out: String::new(),
             #[cfg(windows)]
@@ -611,6 +617,27 @@ impl App {
                         self.notice = "Trim saved to the project.".into();
                     }
                     Err(error) => self.notice = format!("Could not save trim: {error}"),
+                }
+            }
+            Message::StudioRender if !self.studio_rendering && !self.studio_saving => {
+                let Some(project) = self.project.clone() else {
+                    return Task::none();
+                };
+                self.studio_rendering = true;
+                self.studio_rendered = None;
+                return blocking(
+                    move || crate::studio::render_trim(&project),
+                    Message::StudioRendered,
+                );
+            }
+            Message::StudioRendered(result) => {
+                self.studio_rendering = false;
+                match result {
+                    Ok(path) => {
+                        self.notice = format!("Rendered {}", clip_name(&path));
+                        self.studio_rendered = Some(path);
+                    }
+                    Err(error) => self.notice = format!("Could not render clip: {error}"),
                 }
             }
             Message::StudioBack => {
@@ -1350,6 +1377,16 @@ impl App {
             None if self.studio_loading => text("Loading preview…").into(),
             None => text("Preview unavailable.").into(),
         };
+        let rendered: Element<'_, Message> = if let Some(path) = &self.studio_rendered {
+            button("Open rendered clip")
+                .style(button::secondary)
+                .on_press(Message::Open(path.clone()))
+                .into()
+        } else {
+            text("Render output appears beside the source clip")
+                .size(13)
+                .into()
+        };
         column![
             text("Lith Studio").size(30),
             text(clip_name(&project.media)).size(15),
@@ -1373,9 +1410,22 @@ impl App {
                     "Save trim"
                 })
                 .style(button::secondary)
-                .on_press_maybe((!self.studio_saving).then_some(Message::StudioSaveTrim)),
+                .on_press_maybe(
+                    (!self.studio_saving && !self.studio_rendering)
+                        .then_some(Message::StudioSaveTrim)
+                ),
             ]
             .spacing(8),
+            button(if self.studio_rendering {
+                "Rendering…"
+            } else {
+                "Render saved trim"
+            })
+            .style(primary)
+            .on_press_maybe(
+                (!self.studio_saving && !self.studio_rendering).then_some(Message::StudioRender)
+            ),
+            rendered,
             text("Project saved beside the original clip. Scrubbing updates a frame preview.")
                 .size(13),
             button("Back to clips")
