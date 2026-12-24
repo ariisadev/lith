@@ -84,6 +84,16 @@ impl Project {
         result.map_err(|e: io::Error| e.to_string())
     }
 
+    pub fn set_trim(&mut self, source_in_ns: u64, source_out_ns: u64) -> Result<(), String> {
+        let clip = self
+            .clips
+            .first_mut()
+            .ok_or("Project has no timeline clip")?;
+        clip.source_in_ns = source_in_ns;
+        clip.source_out_ns = source_out_ns;
+        self.validate()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.version != VERSION {
             return Err(format!("Unsupported Lith project version {}", self.version));
@@ -211,6 +221,40 @@ mod tests {
         };
         project.save().unwrap();
         assert_eq!(Project::open_or_create(media.clone(), 20).unwrap(), project);
+        assert_eq!(fs::read(media).unwrap(), b"original recording");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saves_trim_bounds_without_changing_source_media() {
+        let root = std::env::temp_dir().join(format!(
+            "lith-project-trim-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let media = root.join("capture.mp4");
+        fs::write(&media, b"original recording").unwrap();
+        let mut project = Project {
+            version: VERSION,
+            media: media.clone(),
+            duration_ns: 10_000_000_000,
+            clips: vec![TimelineClip {
+                position_ns: 0,
+                source_in_ns: 0,
+                source_out_ns: 10_000_000_000,
+            }],
+        };
+        project.set_trim(2_000_000_000, 7_000_000_000).unwrap();
+        project.save().unwrap();
+        assert_eq!(
+            Project::open_or_create(media.clone(), project.duration_ns).unwrap(),
+            project
+        );
+        assert!(project.set_trim(7_000_000_000, 2_000_000_000).is_err());
         assert_eq!(fs::read(media).unwrap(), b"original recording");
         let _ = fs::remove_dir_all(root);
     }

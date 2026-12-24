@@ -228,6 +228,10 @@ enum Message {
     StudioSeek(f64),
     StudioSeekReleased,
     StudioPreviewed(u64, Result<Preview, String>),
+    StudioTrimIn(String),
+    StudioTrimOut(String),
+    StudioSaveTrim,
+    StudioSaved(Result<Project, String>),
     StudioBack,
 }
 
@@ -266,6 +270,9 @@ struct App {
     studio_seek_ns: u64,
     studio_generation: u64,
     studio_loading: bool,
+    studio_saving: bool,
+    trim_in: String,
+    trim_out: String,
     #[cfg(windows)]
     audio_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
     #[cfg(windows)]
@@ -314,6 +321,9 @@ impl App {
             studio_seek_ns: 0,
             studio_generation: 0,
             studio_loading: false,
+            studio_saving: false,
+            trim_in: String::new(),
+            trim_out: String::new(),
             #[cfg(windows)]
             audio_devices: None,
             #[cfg(windows)]
@@ -519,6 +529,10 @@ impl App {
                 match result {
                     Ok((project, preview)) => {
                         self.studio_seek_ns = 0;
+                        if let Some(clip) = project.clips.first() {
+                            self.trim_in = format!("{:.3}", clip.source_in_ns as f64 / 1e9);
+                            self.trim_out = format!("{:.3}", clip.source_out_ns as f64 / 1e9);
+                        }
                         self.project = Some(project);
                         self.studio_preview = Some(Ok(preview));
                     }
@@ -547,6 +561,57 @@ impl App {
             {
                 self.studio_loading = false;
                 self.studio_preview = Some(result);
+            }
+            Message::StudioTrimIn(value) => self.trim_in = value,
+            Message::StudioTrimOut(value) => self.trim_out = value,
+            Message::StudioSaveTrim if !self.studio_saving => {
+                let Some(mut project) = self.project.clone() else {
+                    return Task::none();
+                };
+                let parse_time = |value: &str| {
+                    let seconds = value
+                        .parse::<f64>()
+                        .map_err(|_| "Trim time must be seconds".to_owned())?;
+                    if !seconds.is_finite()
+                        || seconds < 0.0
+                        || seconds > project.duration_ns as f64 / 1e9
+                    {
+                        return Err("Trim times must be within the clip duration".to_owned());
+                    }
+                    Ok((seconds * 1e9).round() as u64)
+                };
+                let (start, end) = match (parse_time(&self.trim_in), parse_time(&self.trim_out)) {
+                    (Ok(start), Ok(end)) => (start, end),
+                    (Err(error), _) | (_, Err(error)) => {
+                        self.notice = error;
+                        return Task::none();
+                    }
+                };
+                if let Err(error) = project.set_trim(start, end) {
+                    self.notice = error;
+                    return Task::none();
+                }
+                self.studio_saving = true;
+                return blocking(
+                    move || {
+                        project.save()?;
+                        Ok(project)
+                    },
+                    Message::StudioSaved,
+                );
+            }
+            Message::StudioSaved(result) => {
+                self.studio_saving = false;
+                match result {
+                    Ok(project) => {
+                        self.trim_in = format!("{:.3}", project.clips[0].source_in_ns as f64 / 1e9);
+                        self.trim_out =
+                            format!("{:.3}", project.clips[0].source_out_ns as f64 / 1e9);
+                        self.project = Some(project);
+                        self.notice = "Trim saved to the project.".into();
+                    }
+                    Err(error) => self.notice = format!("Could not save trim: {error}"),
+                }
             }
             Message::StudioBack => {
                 self.tab = Tab::Clips;
@@ -1298,6 +1363,19 @@ impl App {
                 |value| Message::StudioSeek(value as f64),
             )
             .on_release(Message::StudioSeekReleased),
+            text("Trim range · seconds").size(15),
+            row![
+                text_input("In", &self.trim_in).on_input(Message::StudioTrimIn),
+                text_input("Out", &self.trim_out).on_input(Message::StudioTrimOut),
+                button(if self.studio_saving {
+                    "Saving…"
+                } else {
+                    "Save trim"
+                })
+                .style(button::secondary)
+                .on_press_maybe((!self.studio_saving).then_some(Message::StudioSaveTrim)),
+            ]
+            .spacing(8),
             text("Project saved beside the original clip. Scrubbing updates a frame preview.")
                 .size(13),
             button("Back to clips")
