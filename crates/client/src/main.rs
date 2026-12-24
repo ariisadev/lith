@@ -19,6 +19,16 @@ use tokio::sync::{mpsc, oneshot};
 pub struct Status {
     pub state: String,
     pub notice: String,
+    pub available_seconds: f64,
+    pub buffer_bytes: u64,
+    pub target_seconds: u32,
+    pub encoder: String,
+    pub audio: String,
+    pub shortcut: String,
+    pub shortcut_hint: String,
+    pub exporting: bool,
+    pub export_revision: u64,
+    pub last_export: Option<PathBuf>,
 }
 
 pub enum Command {
@@ -49,7 +59,8 @@ fn main() -> iced::Result {
     let (sender, receiver) = mpsc::unbounded_channel();
     let status = Arc::new(Mutex::new(Status {
         state: "Stopped".into(),
-        notice: String::new(),
+        shortcut: "Checked when recording starts".into(),
+        ..Status::default()
     }));
     let backend_status = status.clone();
     let backend_sender = sender.clone();
@@ -184,6 +195,7 @@ async fn shortcut_task(
     sender: mpsc::UnboundedSender<Command>,
     trigger: String,
     mut stop: oneshot::Receiver<()>,
+    status: Arc<Mutex<Status>>,
 ) -> Result<(), String> {
     let (shortcuts, session) = tokio::select! {
         _ = &mut stop => return Ok(()),
@@ -197,11 +209,19 @@ async fn shortcut_task(
         _ = &mut stop => Ok(()),
         result = async {
             let mut stream = shortcuts.receive_activated().await.map_err(|e| e.to_string())?;
-            shortcuts.bind_shortcuts(
+            let request = shortcuts.bind_shortcuts(
                 &session,
                 &[NewShortcut::new("save_clip", "Save Lith Replay Clip").preferred_trigger(trigger.as_str())],
                 None,
-            ).await.map_err(|e| e.to_string())?.response().map_err(|e| e.to_string())?;
+            ).await.map_err(|e| e.to_string())?;
+            let response = request.response().map_err(|e| e.to_string())?;
+            let binding = response.shortcuts().iter().find(|shortcut| shortcut.id() == "save_clip")
+                .ok_or("The desktop did not assign a shortcut")?;
+            {
+                let mut status = status.lock().unwrap();
+                status.shortcut = "Portal shortcut assigned at start".into();
+                status.shortcut_hint = binding.trigger_description().into();
+            }
             while let Some(event) = stream.next().await {
                 if event.shortcut_id() == "save_clip" {
                     let _ = sender.send(Command::Save(None));
@@ -293,21 +313,37 @@ async fn run_backend(
     .await
     {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            status.lock().unwrap().notice = format!("Portal app registration unavailable: {e}")
-        }
-        Err(_) => status.lock().unwrap().notice = "Portal app registration timed out".into(),
+        Ok(Err(e)) => eprintln!("Lith: desktop portal app registration unavailable: {e}"),
+        Err(_) => eprintln!("Lith: desktop portal app registration timed out"),
     }
+    let portal_status = status.clone();
+    tokio::spawn(async move {
+        let result = tokio::time::timeout(Duration::from_secs(2), GlobalShortcuts::new()).await;
+        let mut status = portal_status.lock().unwrap();
+        if status.state == "Stopped" && status.shortcut == "Checked when recording starts" {
+            status.shortcut = match result {
+                Ok(Ok(_)) => "Portal available · binds when recording starts".into(),
+                Ok(Err(_)) => "Portal unavailable · use the CLI fallback".into(),
+                Err(_) => "Portal check timed out · use the CLI fallback".into(),
+            };
+        }
+    });
     loop {
         tokio::select! {
             command = receiver.recv() => match command {
                 Some(Command::Start(settings)) => {
-                    if (recorder.is_some() && !failed) || starting.is_some() { continue; }
-                    if let Some(rec) = recorder.take() {
-                        let _ = tokio::task::spawn_blocking(move || rec.lock().unwrap().stop()).await;
-                    }
+                    if recorder.is_some() || starting.is_some() { continue; }
                     failed = false;
-                    status.lock().unwrap().state = "Requesting screen capture permission…".into();
+                    {
+                        let mut status = status.lock().unwrap();
+                        status.state = "Requesting screen capture permission…".into();
+                        status.notice.clear();
+                        status.available_seconds = 0.0;
+                        status.buffer_bytes = 0;
+                        status.target_seconds = settings.duration;
+                        status.encoder.clear();
+                        status.audio.clear();
+                    }
                     let trigger = settings.shortcut.clone();
                     let (cancel, stop) = oneshot::channel();
                     starting = Some((cancel, tokio::spawn(start_capture(settings, stop)), trigger));
@@ -320,7 +356,15 @@ async fn run_backend(
                     stop_portal(screencast_session.take()).await;
                     if let Some(rec) = recorder.take() { let _ = tokio::task::spawn_blocking(move || rec.lock().unwrap().stop()).await; }
                     failed = false;
-                    status.lock().unwrap().state = "Stopped".into();
+                    let mut status = status.lock().unwrap();
+                    status.state = "Stopped".into();
+                    status.available_seconds = 0.0;
+                    status.buffer_bytes = 0;
+                    status.target_seconds = 0;
+                    status.encoder.clear();
+                    status.audio.clear();
+                    status.shortcut = "Checked when recording starts".into();
+                    status.shortcut_hint.clear();
                 }
                 Some(Command::Save(reply)) => {
                     if export.as_ref().is_some_and(|job| !job.is_finished()) {
@@ -328,6 +372,7 @@ async fn run_backend(
                         if let Some(reply) = reply { let _ = reply.send(Err("export already in progress".into())); }
                     } else if let Some(rec) = recorder.as_ref().cloned() {
                         let status = status.clone();
+                        status.lock().unwrap().exporting = true;
                         let snapshot = tokio::task::spawn_blocking(move || rec.lock().unwrap().snapshot())
                             .await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()));
                         export = Some(tokio::spawn(async move {
@@ -336,7 +381,18 @@ async fn run_backend(
                                     .await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string())),
                                 Err(e) => Err(e),
                             };
-                            status.lock().unwrap().notice = match &result { Ok(path) => format!("Saved {}", path.display()), Err(e) => format!("Export failed: {e}") };
+                            {
+                                let mut status = status.lock().unwrap();
+                                status.exporting = false;
+                                status.notice = match &result {
+                                    Ok(path) => {
+                                        status.last_export = Some(path.clone());
+                                        status.export_revision = status.export_revision.wrapping_add(1);
+                                        format!("Saved {}", path.display())
+                                    }
+                                    Err(e) => format!("Export failed: {e}"),
+                                };
+                            }
                             if let Some(reply) = reply { let _ = reply.send(result); }
                         }));
                     } else {
@@ -373,13 +429,19 @@ async fn run_backend(
                         });
                         screencast_session = Some((cancel, task));
                         recorder = Some(Arc::new(Mutex::new(rec)));
-                        status.lock().unwrap().state = "Starting encoder…".into();
+                        {
+                            let mut status = status.lock().unwrap();
+                            status.state = "Starting encoder…".into();
+                            status.shortcut = "Waiting for shortcut portal…".into();
+                        }
                         let (cancel, stop) = oneshot::channel();
                         let shortcut_sender = sender.clone();
                         let shortcut_status = status.clone();
                         let task = tokio::spawn(async move {
-                            if let Err(e) = shortcut_task(shortcut_sender, trigger, stop).await {
-                                shortcut_status.lock().unwrap().notice = format!("Global shortcut unavailable: {e}. Use the Save button or compositor keybinding.");
+                            if let Err(e) = shortcut_task(shortcut_sender, trigger, stop, shortcut_status.clone()).await {
+                                let mut status = shortcut_status.lock().unwrap();
+                                status.shortcut = format!("Portal shortcut unavailable: {e}");
+                                status.shortcut_hint.clear();
                             }
                         });
                         shortcut = Some((cancel, task));
@@ -400,8 +462,13 @@ async fn run_backend(
                     let mut state = status.lock().unwrap();
                     state.notice = error;
                     state.state = "Recording failed".into();
+                    state.shortcut = "Inactive after recording failure".into();
+                    state.shortcut_hint.clear();
                 } else if let Some(rec) = recorder.as_ref().and_then(|rec| rec.try_lock().ok()) {
+                    let report = rec.report();
                     let mut state = status.lock().unwrap();
+                    (state.encoder, state.audio) = (report.encoder, report.audio);
+                    (state.available_seconds, state.buffer_bytes) = (report.available_seconds, report.bytes);
                     if let Some(warning) = rec.warning.lock().unwrap().take() {
                         state.notice = warning;
                     }

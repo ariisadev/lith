@@ -8,5 +8,7 @@ ashpd = { version = "0.11", features = ["tokio"] }
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
 pipewire = "0.10.1"
-iced = { version = "0.14.0", features = ["tokio"] }
+iced = { version = "0.14.0", features = ["tokio", "image-without-codecs"] }
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+toml = "1"

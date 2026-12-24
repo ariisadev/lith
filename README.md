@@ -11,6 +11,7 @@ V0.1 preparation is in progress. The build and synthetic export tests can run wi
 - Linux with a Wayland compositor and working ScreenCast portal implementation (`xdg-desktop-portal` plus a backend for your desktop)
 - PipeWire and its development headers (`libpipewire-0.3` and SPA headers)
 - FFmpeg with the `libx264` encoder; VAAPI or NVENC support is optional
+- `ffprobe` for clip metadata and `xdg-open` to open clips and folders
 - For desktop audio, FFmpeg with the `pulse` input and a PulseAudio-compatible server, such as PipeWire with `pipewire-pulse`
 - Rust toolchain supporting edition 2024, Cargo, `pkg-config`, C compiler, and Clang/libclang for PipeWire bindings
 - A writable XDG runtime directory or XDG cache directory
@@ -34,10 +35,16 @@ The server crate is a scaffold and is not part of the recorder or release packag
 
 ## Use
 
-1. Open Lith and set replay duration, FPS, bitrate, output directory, encoder, resolution, and shortcut trigger before starting. `Source` preserves the capture size; a value such as `1920x1080` scales the encoded output.
-2. Select **Start** and approve the ScreenCast prompt. The status changes to **Recording** after the encoder starts.
-3. Wait at least two seconds for a complete segment, then select **Save clip**. Clips appear in the configured output directory. Lith reports warm-up and export failures in the window.
-4. Select **Stop** before changing settings. Closing the window also stops capture and FFmpeg.
+1. Open **Settings** to choose a quality preset or set resolution, FPS, bitrate, and replay duration yourself. `Source` uses the captured dimensions. Recording settings take effect the next time you start the buffer.
+2. On **Home**, start the buffer and approve the ScreenCast prompt. The replay meter counts finished segments, including during warm-up.
+3. Use **Save clip** or the shortcut shown on Home. Successful saves appear in **Clips**.
+4. Open **Clips** to search and sort the current output folder or open, rename, and delete an existing MP4. Delete removes the file after confirmation.
+
+Settings are stored in `$XDG_CONFIG_HOME/lith/settings.toml`, which defaults to `$HOME/.config/lith/settings.toml`. Appearance can follow the system theme or use a fixed light or dark theme.
+
+The Clips page browses the configured output folder. Changing that folder takes effect for capture on the next start. If you save from the current buffer after changing folders, use **Open** next to the saved clip on Home to reach it.
+
+Use Ctrl+1 through Ctrl+3 to switch pages, Ctrl+R to start or stop recording on Home, and Ctrl+S to save a clip or apply settings. In Clips, Ctrl+F focuses search, and the arrow keys select a clip when focus is outside a text field.
 
 Enable **Record desktop audio** to include system playback. Use `@DEFAULT_MONITOR@` to select the default playback monitor at startup, or run `pactl list short sources` and enter a playback monitor name. Custom names are passed to the audio server, which controls source routing if a device disappears. Point the setting at a monitor to avoid recording a microphone.
 
@@ -64,10 +71,10 @@ Configure a compositor keybinding to run that command. For example, in Sway add 
 | Area | Status |
 | --- | --- |
 | Linux compile, formatting, Clippy, unit tests | Passed locally; CI workflow added, run pending |
-| Iced window startup | Compiled; graphical launch on a compositor is unverified |
+| Iced window startup | Rendered in an isolated virtual KWin session |
 | ScreenCast portal and PipeWire capture | Implemented; live Wayland verification pending |
 | GlobalShortcuts portal | Implemented with CLI fallback; compositor verification pending |
-| CLI socket save | Implemented; live instance verification pending |
+| CLI socket save | Verified the stopped-buffer response against a running instance in virtual KWin |
 | VAAPI and NVENC | Runtime probe implemented; no GPU has been verified |
 | Software `libx264` | Runtime fallback implemented; end-to-end playback verification pending |
 | Desktop audio | Synthetic AAC export tested; live PulseAudio and PipeWire capture and sync unverified |

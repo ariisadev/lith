@@ -16,9 +16,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SEGMENT_SECONDS: u32 = 2;
-const BUFFER_BYTES: u64 = 512 * 1024 * 1024;
+pub const BUFFER_BYTES: u64 = 512 * 1024 * 1024;
+const SEGMENT_INDEX: &str = "segments.csv";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub output: PathBuf,
     pub duration: u32,
@@ -30,6 +32,7 @@ pub struct Settings {
     pub shortcut: String,
     pub audio: bool,
     pub audio_source: String,
+    pub filename_prefix: String,
 }
 
 impl Default for Settings {
@@ -50,12 +53,25 @@ impl Default for Settings {
             shortcut: "F9".into(),
             audio: false,
             audio_source: "@DEFAULT_MONITOR@".into(),
+            filename_prefix: "lith".into(),
         }
     }
 }
 
 impl Settings {
     pub fn validate(&self) -> io::Result<()> {
+        if self.filename_prefix.is_empty()
+            || self.filename_prefix.len() > 64
+            || !self
+                .filename_prefix
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Clip prefix must contain 1–64 letters, digits, underscores, or hyphens",
+            ));
+        }
         if !(2..=600).contains(&self.duration)
             || !(1..=120).contains(&self.fps)
             || !(500..=100_000).contains(&self.bitrate)
@@ -630,11 +646,15 @@ fn spawn_encoder(
             &SEGMENT_SECONDS.to_string(),
             "-segment_time_delta",
             &segment_time_delta(settings.fps),
+            "-segment_list_size",
+            &(settings.duration.div_ceil(SEGMENT_SECONDS) + 3).to_string(),
             "-reset_timestamps",
             "1",
             "-segment_start_number",
             &segment_start.to_string(),
         ])
+        .arg("-segment_list")
+        .arg(dir.join(SEGMENT_INDEX))
         .arg(dir.join("seg_%09d.ts"))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -750,18 +770,53 @@ fn write_recording_frame(
     })
 }
 
-fn completed_segments(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut files: Vec<_> = fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "ts"))
-        .collect();
-    files.sort();
-    files.pop();
+fn completed_segments(dir: &Path, count: usize) -> io::Result<Vec<(PathBuf, f64)>> {
+    let csv = match fs::read_to_string(dir.join(SEGMENT_INDEX)) {
+        Ok(csv) => csv,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut files = Vec::new();
+    // FFmpeg lists each segment after closing it. Ignore an in-progress CSV line.
+    for line in csv
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+    {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid FFmpeg segment index");
+        let mut fields = line.trim_end().split(',');
+        let name = fields.next().ok_or_else(invalid)?;
+        let start = fields
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+            .ok_or_else(invalid)?;
+        let end = fields
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+            .ok_or_else(invalid)?;
+        let duration = end - start;
+        if !duration.is_finite()
+            || duration <= 0.0
+            || fields.next().is_some()
+            || !name
+                .strip_prefix("seg_")
+                .and_then(|s| s.strip_suffix(".ts"))
+                .is_some_and(|s| s.len() >= 9 && s.bytes().all(|c| c.is_ascii_digit()))
+        {
+            return Err(invalid());
+        }
+        let file = dir.join(name);
+        match fs::metadata(&file) {
+            Ok(metadata) if metadata.len() > 0 => files.push((file, duration)),
+            Ok(_) => return Err(invalid()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // Pruned from the start of the ring.
+            Err(e) => return Err(e),
+        }
+    }
+    files.drain(..files.len().saturating_sub(count));
     Ok(files)
 }
 
-fn prune_segments(dir: &Path, max_completed: usize, byte_limit: u64) -> io::Result<()> {
+fn prune_segments(dir: &Path, max_completed: usize, byte_limit: u64) -> io::Result<u64> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -786,7 +841,7 @@ fn prune_segments(dir: &Path, max_completed: usize, byte_limit: u64) -> io::Resu
             "Active recording segment exceeded the replay buffer storage limit",
         ));
     }
-    Ok(())
+    Ok(bytes)
 }
 
 fn check_backlog(target: u64, written: u64, fps: u32) -> io::Result<()> {
@@ -808,6 +863,7 @@ fn writer(
     stop: Arc<AtomicBool>,
     warning: Arc<Mutex<Option<String>>>,
     queued: Arc<AtomicBool>,
+    report: Arc<Mutex<BufferReport>>,
 ) -> io::Result<()> {
     let (selected, args) = encoder(&settings)?;
     if settings.audio && !audio_available(&settings.audio_source) {
@@ -815,12 +871,22 @@ fn writer(
             Some("Audio source unavailable; recording without audio.".into());
         settings.audio = false;
     }
+    let audio = if settings.audio {
+        settings.audio_source.clone()
+    } else {
+        "Off".into()
+    };
+    {
+        let mut report = report.lock().unwrap();
+        report.encoder = selected.clone();
+        report.audio = audio;
+    }
     let mut child: Option<EncoderProcess> = None;
     let mut format: Option<Format> = None;
     let mut start: Option<Instant> = None;
     let mut written = 0u64;
     let mut last_frame: Option<Vec<u8>> = None;
-    let max_segments = settings.duration.div_ceil(SEGMENT_SECONDS) as usize + 2;
+    let segment_count = settings.duration.div_ceil(SEGMENT_SECONDS) as usize;
     let mut last_cleanup = Instant::now();
     let first_frame_deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -930,7 +996,14 @@ fn writer(
         }
         if last_cleanup.elapsed() >= Duration::from_secs(SEGMENT_SECONDS as u64) {
             let _lock = gate.lock().unwrap();
-            prune_segments(&dir, max_segments, BUFFER_BYTES)?;
+            let bytes = prune_segments(&dir, segment_count + 2, BUFFER_BYTES)?;
+            let available_seconds = completed_segments(&dir, segment_count)?
+                .iter()
+                .map(|(_, duration)| duration)
+                .sum();
+            let mut report = report.lock().unwrap();
+            report.bytes = bytes;
+            report.available_seconds = available_seconds;
             last_cleanup = Instant::now();
         }
     }
@@ -957,6 +1030,14 @@ fn writer(
     Ok(())
 }
 
+#[derive(Clone, Default)]
+pub struct BufferReport {
+    pub encoder: String,
+    pub audio: String,
+    pub bytes: u64,
+    pub available_seconds: f64,
+}
+
 pub struct FfmpegRecorder {
     dir: PathBuf,
     settings: Settings,
@@ -968,6 +1049,7 @@ pub struct FfmpegRecorder {
     pub error: Arc<Mutex<Option<String>>>,
     pub warning: Arc<Mutex<Option<String>>>,
     pub active: Arc<AtomicBool>,
+    report: Arc<Mutex<BufferReport>>,
 }
 
 impl FfmpegRecorder {
@@ -982,6 +1064,7 @@ impl FfmpegRecorder {
         let stop = Arc::new(AtomicBool::new(false));
         let queued = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel(2);
+        let report = Arc::new(Mutex::new(BufferReport::default()));
         let writer = {
             let dir = dir.clone();
             let settings = settings.clone();
@@ -991,6 +1074,7 @@ impl FfmpegRecorder {
             let stop = stop.clone();
             let warning = warning.clone();
             let queued = queued.clone();
+            let report = report.clone();
             std::thread::spawn(move || {
                 if let Err(e) = writer(
                     receiver,
@@ -1001,6 +1085,7 @@ impl FfmpegRecorder {
                     stop.clone(),
                     warning,
                     queued,
+                    report,
                 ) {
                     if !stop.load(Ordering::Relaxed) {
                         *error.lock().unwrap() = Some(e.to_string());
@@ -1042,12 +1127,21 @@ impl FfmpegRecorder {
             error,
             warning,
             active,
+            report,
         })
+    }
+
+    pub fn report(&self) -> BufferReport {
+        self.report.lock().unwrap().clone()
+    }
+
+    fn segment_count(&self) -> usize {
+        self.settings.duration.div_ceil(SEGMENT_SECONDS) as usize
     }
 
     pub fn snapshot(&self) -> io::Result<ClipSnapshot> {
         let _lock = self.gate.lock().unwrap();
-        let files = completed_segments(&self.dir)?;
+        let files = completed_segments(&self.dir, self.segment_count())?;
         if files.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -1057,12 +1151,10 @@ impl FfmpegRecorder {
         let snapshot = ClipSnapshot {
             dir: unique_buffer_dir()?,
             output: self.settings.output.clone(),
+            prefix: self.settings.filename_prefix.clone(),
+            segments: files.iter().map(|(_, duration)| *duration).collect(),
         };
-        let count = self.settings.duration.div_ceil(SEGMENT_SECONDS) as usize;
-        for (index, file) in files[files.len().saturating_sub(count)..]
-            .iter()
-            .enumerate()
-        {
+        for (index, (file, _)) in files.iter().enumerate() {
             fs::hard_link(file, snapshot.dir.join(format!("{index:09}.ts")))?;
         }
         Ok(snapshot)
@@ -1076,6 +1168,10 @@ impl FfmpegRecorder {
         }
         if let Some(thread) = self.writer.take() {
             let _ = thread.join();
+            if let Ok(segments) = completed_segments(&self.dir, self.segment_count()) {
+                self.report.lock().unwrap().available_seconds =
+                    segments.iter().map(|(_, duration)| duration).sum();
+            }
         }
     }
 
@@ -1094,11 +1190,13 @@ impl Drop for FfmpegRecorder {
 pub struct ClipSnapshot {
     dir: PathBuf,
     output: PathBuf,
+    prefix: String,
+    segments: Vec<f64>,
 }
 
 impl ClipSnapshot {
     pub fn save(self) -> io::Result<PathBuf> {
-        export_snapshot(&self.dir, &self.output)
+        export_snapshot(&self.dir, &self.output, &self.prefix, &self.segments)
     }
 }
 
@@ -1108,7 +1206,12 @@ impl Drop for ClipSnapshot {
     }
 }
 
-fn export_snapshot(snapshot: &Path, output_dir: &Path) -> io::Result<PathBuf> {
+fn export_snapshot(
+    snapshot: &Path,
+    output_dir: &Path,
+    prefix: &str,
+    durations: &[f64],
+) -> io::Result<PathBuf> {
     let mut list = File::create(snapshot.join("concat.txt"))?;
     let mut count = 0;
     let mut files: Vec<_> = fs::read_dir(snapshot)?
@@ -1117,10 +1220,14 @@ fn export_snapshot(snapshot: &Path, output_dir: &Path) -> io::Result<PathBuf> {
         .filter(|p| p.extension().is_some_and(|e| e == "ts"))
         .collect();
     files.sort();
-    for file in files {
+    if files.len() != durations.len() {
+        return Err(io::Error::other(
+            "Export snapshot and segment index disagree",
+        ));
+    }
+    for (file, duration) in files.into_iter().zip(durations) {
         let name = file.file_name().unwrap().to_string_lossy();
-        // TS probe durations include packet lead-in and inflate the concat joins.
-        writeln!(list, "file '{name}'\nduration {SEGMENT_SECONDS}")?;
+        writeln!(list, "file '{name}'\nduration {duration:.6}")?;
         count += 1;
     }
     if count == 0 {
@@ -1186,7 +1293,7 @@ fn export_snapshot(snapshot: &Path, output_dir: &Path) -> io::Result<PathBuf> {
             .unwrap_or_default()
             .as_secs();
         for suffix in 0..1000 {
-            let path = output_dir.join(format!("lith-{timestamp}-{suffix}.mp4"));
+            let path = output_dir.join(format!("{prefix}-{timestamp}-{suffix}.mp4"));
             match fs::hard_link(&temp, &path) {
                 Ok(()) => return Ok(path),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1269,10 +1376,10 @@ mod tests {
         fs::create_dir_all(&output).unwrap();
         fs::write(snapshot.join("000000002.ts"), b"invalid").unwrap();
         fs::write(snapshot.join("000000001.ts"), b"invalid").unwrap();
-        assert!(export_snapshot(&snapshot, &output).is_err());
+        assert!(export_snapshot(&snapshot, &output, "lith", &[2.0, 2.0]).is_err());
         assert_eq!(
             fs::read_to_string(snapshot.join("concat.txt")).unwrap(),
-            "file '000000001.ts'\nduration 2\nfile '000000002.ts'\nduration 2\n"
+            "file '000000001.ts'\nduration 2.000000\nfile '000000002.ts'\nduration 2.000000\n"
         );
         assert_eq!(fs::read_dir(output).unwrap().count(), 0);
         fs::remove_dir_all(root).unwrap();
@@ -1309,6 +1416,8 @@ mod tests {
                 "4",
                 "-c:v",
                 "libx264",
+                "-bf",
+                "0",
                 "-c:a",
                 "aac",
                 "-g",
@@ -1323,15 +1432,28 @@ mod tests {
                 "2",
                 "-segment_time_delta",
                 &segment_time_delta(29),
+                "-segment_list_size",
+                "4",
                 "-reset_timestamps",
                 "1",
             ])
-            .arg(snapshot.join("%09d.ts"))
+            .arg("-segment_list")
+            .arg(snapshot.join(SEGMENT_INDEX))
+            .arg(snapshot.join("seg_%09d.ts"))
             .status()
             .unwrap();
         assert!(status.success());
-        assert_eq!(completed_segments(&snapshot).unwrap().len(), 1);
-        let path = export_snapshot(&snapshot, &output).unwrap();
+        let segments = completed_segments(&snapshot, 10).unwrap();
+        assert_eq!(segments.len(), 2);
+        let durations: Vec<f64> = segments.into_iter().map(|(_, duration)| duration).collect();
+        assert_ne!(durations[0], 2.0);
+        let path = export_snapshot(&snapshot, &output, "replay", &durations).unwrap();
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("replay-")
+        );
         assert!(fs::metadata(&path).unwrap().len() > 0);
         let probe = Command::new("ffprobe")
             .args([
@@ -1394,10 +1516,12 @@ mod tests {
             }
         }
         assert_eq!(last.len(), 2);
-        let second = export_snapshot(&snapshot, &output).unwrap();
+        let second = export_snapshot(&snapshot, &output, "replay", &durations).unwrap();
         assert_ne!(path, second);
-        fs::write(snapshot.join("999999999.ts"), b"corrupt segment").unwrap();
-        assert!(export_snapshot(&snapshot, &output).is_err());
+        fs::write(snapshot.join("seg_999999999.ts"), b"corrupt segment").unwrap();
+        let mut corrupt = durations;
+        corrupt.push(2.0);
+        assert!(export_snapshot(&snapshot, &output, "replay", &corrupt).is_err());
         assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
         fs::remove_dir_all(root).unwrap();
     }

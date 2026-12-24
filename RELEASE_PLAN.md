@@ -19,12 +19,14 @@ This plan is ordered by the chance of losing a recording or reporting a false su
 
 ## Release gate
 
-The independent review found a remaining export failure with synthetic H.264/AAC segments encoded without B-frames. The fixed two-second concat duration can overlap packets at a segment boundary. Using each segment's measured duration passed the same fixture. Resolve this before release and add the no-B-frame fixture to the automated export checks. Hardware applicability still needs testing.
+The prior independent review reproduced overlapping timestamps when nominal segment durations were used for H.264/AAC without B-frames. Export now uses the durations in FFmpeg's completed segment index. The automated 29 FPS fixture covers the previously failing packet layout. Hardware encoders still need machine testing.
 
 Run formatting, compilation, Clippy, and tests in CI. Use this checklist in the maintainer's Wayland session and record the compositor, portal backend, PipeWire and FFmpeg versions, and GPU and driver where applicable.
 
 - [ ] Launch Lith, deny or cancel screen sharing, then retry and approve. Try closing Lith with the chooser open.
 - [ ] Select Software and start a buffer. Check the recording state and try saving immediately. After warm-up, save twice in quick succession and verify that Lith reports each outcome and keeps existing clips intact.
+- [ ] Check that Home shows usable replay only after segments finish and that new saves appear in Clips. Search, sort, preview, open, rename, and delete a disposable clip. Verify the delete confirmation can be cancelled.
+- [ ] Change settings, restart Lith, and verify the saved preferences. Resize the window and check keyboard access and contrast in both themes.
 - [ ] Play a software clip and check the requested resolution, frame rate, and approximate replay length. Record past the replay duration and confirm that the buffer stops growing.
 - [ ] Enable desktop audio and play a video with a visible and audible sync cue. Save a clip and check synchronization near its start and end. Repeat with a named monitor source, audio disabled, an invalid source, and a source disconnected mid-recording. Check the reported error or fallback.
 - [ ] Save via the approved portal shortcut and by running `lith-client save` in the same desktop session. On a system without GlobalShortcuts, check the GUI and CLI fallback. Confirm the CLI returns an error while the buffer is stopped.

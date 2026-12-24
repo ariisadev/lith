@@ -1,25 +1,77 @@
-use crate::recorder::Settings;
+mod library;
+mod preferences;
+
+use crate::recorder::{BUFFER_BYTES, Settings};
 use crate::{Command, Status};
-use iced::widget::{button, checkbox, column, row, scrollable, text, text_input};
-use iced::{Element, Subscription, Task};
+use iced::keyboard::{self, Key, key::Named};
+use iced::widget::{
+    button, checkbox, column, container, image, pick_list, responsive, row, scrollable, text,
+    text_input,
+};
+use iced::{Border, Element, Length, Subscription, Task, Theme, theme};
+use library::{Clip, Preview};
+use preferences::Preferences;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 pub fn run(sender: mpsc::UnboundedSender<Command>, status: Arc<Mutex<Status>>) -> iced::Result {
     iced::application(
-        move || (App::new(sender.clone(), status.clone()), Task::none()),
+        move || {
+            (
+                App::new(sender.clone(), status.clone()),
+                Task::batch([
+                    blocking(preferences::load, Message::Loaded),
+                    iced::system::theme().map(Message::SystemTheme),
+                ]),
+            )
+        },
         App::update,
         App::view,
     )
     .subscription(App::subscription)
+    .theme(|app: &App| app.prefs.theme(app.system_dark))
     .title("Lith")
     .run()
 }
 
-struct App {
-    sender: mpsc::UnboundedSender<Command>,
-    status: Arc<Mutex<Status>>,
-    shown: Status,
+fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    message: impl FnOnce(Result<T, String>) -> Message + Send + 'static,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(work)
+                .await
+                .map_err(|e| e.to_string())?
+        },
+        message,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Home,
+    Clips,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Field {
+    Duration,
+    Fps,
+    Bitrate,
+    Resolution,
+    Output,
+    Encoder,
+    Shortcut,
+    AudioSource,
+    Prefix,
+}
+
+#[derive(Debug, Clone)]
+struct Form {
     duration: String,
     fps: String,
     bitrate: String,
@@ -29,150 +81,1092 @@ struct App {
     shortcut: String,
     audio: bool,
     audio_source: String,
+    prefix: String,
+    mode: String,
+    accent: String,
 }
 
-#[derive(Debug, Clone)]
-enum Message {
-    Tick,
-    Start,
-    Stop,
-    Save,
-    Duration(String),
-    Fps(String),
-    Bitrate(String),
-    Resolution(String),
-    Output(String),
-    Encoder(String),
-    Shortcut(String),
-    Audio(bool),
-    AudioSource(String),
-}
-
-impl App {
-    fn new(sender: mpsc::UnboundedSender<Command>, status: Arc<Mutex<Status>>) -> Self {
-        let settings = Settings::default();
+impl From<&Preferences> for Form {
+    fn from(prefs: &Preferences) -> Self {
+        let s = &prefs.settings;
         Self {
-            sender,
-            status,
-            shown: Status {
-                state: "Stopped".into(),
-                notice: String::new(),
-            },
-            duration: settings.duration.to_string(),
-            fps: settings.fps.to_string(),
-            bitrate: settings.bitrate.to_string(),
-            resolution: "Source".into(),
-            output: settings.output.display().to_string(),
-            encoder: settings.encoder,
-            shortcut: settings.shortcut,
-            audio: settings.audio,
-            audio_source: settings.audio_source,
+            duration: s.duration.to_string(),
+            fps: s.fps.to_string(),
+            bitrate: s.bitrate.to_string(),
+            resolution: s
+                .width
+                .zip(s.height)
+                .map_or_else(|| "Source".into(), |(w, h)| format!("{w}x{h}")),
+            output: s.output.display().to_string(),
+            encoder: s.encoder.clone(),
+            shortcut: s.shortcut.clone(),
+            audio: s.audio,
+            audio_source: s.audio_source.clone(),
+            prefix: s.filename_prefix.clone(),
+            mode: prefs.mode.clone(),
+            accent: prefs.accent.clone(),
         }
     }
+}
 
-    fn settings(&self) -> Result<Settings, String> {
+impl Form {
+    fn preferences(&self) -> Result<Preferences, String> {
         let (width, height) = if self.resolution.eq_ignore_ascii_case("source") {
             (None, None)
         } else {
             let (w, h) = self
                 .resolution
                 .split_once('x')
-                .ok_or("Resolution must be Source or WIDTHxHEIGHT")?;
+                .ok_or("Use Source or WIDTHxHEIGHT")?;
             (
                 Some(w.parse().map_err(|_| "Invalid width")?),
                 Some(h.parse().map_err(|_| "Invalid height")?),
             )
         };
-        let settings = Settings {
-            output: self.output.clone().into(),
-            duration: self.duration.parse().map_err(|_| "Invalid duration")?,
-            fps: self.fps.parse().map_err(|_| "Invalid FPS")?,
-            bitrate: self.bitrate.parse().map_err(|_| "Invalid bitrate")?,
-            width,
-            height,
-            encoder: self.encoder.clone(),
-            shortcut: self.shortcut.clone(),
-            audio: self.audio,
-            audio_source: self.audio_source.clone(),
+        let prefs = Preferences {
+            settings: Settings {
+                output: self.output.clone().into(),
+                duration: self.duration.parse().map_err(|_| "Invalid duration")?,
+                fps: self.fps.parse().map_err(|_| "Invalid FPS")?,
+                bitrate: self.bitrate.parse().map_err(|_| "Invalid bitrate")?,
+                width,
+                height,
+                encoder: self.encoder.clone(),
+                shortcut: self.shortcut.clone(),
+                audio: self.audio,
+                audio_source: self.audio_source.clone(),
+                filename_prefix: self.prefix.clone(),
+            },
+            mode: self.mode.clone(),
+            accent: self.accent.clone(),
         };
-        settings.validate().map_err(|e| e.to_string())?;
-        Ok(settings)
+        prefs.validate()?;
+        Ok(prefs)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Tick,
+    Key(keyboard::Event),
+    Loaded(Result<Preferences, String>),
+    SystemTheme(theme::Mode),
+    Navigate(Tab),
+    Start,
+    Stop,
+    Save,
+    Field(Field, String),
+    Audio(bool),
+    Mode(String),
+    Accent(String),
+    Apply,
+    Applied(Result<Preferences, String>),
+    Scanned(u64, Result<Vec<Clip>, String>),
+    Previewed(u64, PathBuf, Result<Preview, String>),
+    Select(PathBuf),
+    Search(String),
+    Sort(String),
+    MoreClips,
+    RenameText(String),
+    Rename,
+    ConfirmDelete,
+    CancelDelete,
+    Delete,
+    Open(PathBuf),
+    Opened(Result<(), String>),
+    ActionDone(Result<(), String>),
+}
+
+struct App {
+    sender: mpsc::UnboundedSender<Command>,
+    status: Arc<Mutex<Status>>,
+    shown: Status,
+    prefs: Preferences,
+    form: Form,
+    system_dark: bool,
+    ready: bool,
+    saving: bool,
+    acting: bool,
+    scanning: bool,
+    rescan: bool,
+    preview_busy: bool,
+    tab: Tab,
+    notice: String,
+    clips: Vec<Clip>,
+    previews: HashMap<PathBuf, Result<Preview, String>>,
+    selected: Option<PathBuf>,
+    search: String,
+    sort: String,
+    visible_clips: usize,
+    rename: String,
+    confirm_delete: bool,
+    loading: bool,
+    generation: u64,
+    revision: u64,
+}
+
+impl App {
+    fn new(sender: mpsc::UnboundedSender<Command>, status: Arc<Mutex<Status>>) -> Self {
+        let prefs = Preferences::default();
+        Self {
+            sender,
+            status,
+            shown: Status::default(),
+            form: Form::from(&prefs),
+            prefs,
+            system_dark: true,
+            ready: false,
+            saving: false,
+            acting: false,
+            scanning: false,
+            rescan: false,
+            preview_busy: false,
+            tab: Tab::Home,
+            notice: String::new(),
+            clips: Vec::new(),
+            previews: HashMap::new(),
+            selected: None,
+            search: String::new(),
+            sort: "Newest".into(),
+            visible_clips: 50,
+            rename: String::new(),
+            confirm_delete: false,
+            loading: true,
+            generation: 0,
+            revision: 0,
+        }
+    }
+
+    fn scan(&mut self) -> Task<Message> {
+        self.selected = None;
+        self.confirm_delete = false;
+        if self.scanning {
+            self.rescan = true;
+            return Task::none();
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        let dir = self.prefs.settings.output.clone();
+        self.loading = true;
+        self.scanning = true;
+        self.previews.clear();
+        blocking(
+            move || library::scan(&dir),
+            move |r| Message::Scanned(generation, r),
+        )
+    }
+
+    fn preview_next(&mut self) -> Task<Message> {
+        let mut paths: Vec<_> = self.clips.iter().take(3).map(|c| c.path.clone()).collect();
+        if let Some(path) = &self.selected {
+            paths.retain(|p| p != path);
+            paths.insert(0, path.clone());
+        }
+        self.previews.retain(|path, _| paths.contains(path));
+        if self.preview_busy || self.loading {
+            return Task::none();
+        }
+        let Some(path) = paths.into_iter().find(|p| !self.previews.contains_key(p)) else {
+            return Task::none();
+        };
+        self.preview_busy = true;
+        let generation = self.generation;
+        let target = path.clone();
+        blocking(
+            move || library::preview(&target),
+            move |r| Message::Previewed(generation, path, r),
+        )
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Tick => self.shown = self.status.lock().unwrap().clone(),
-            Message::Start => match self.settings() {
-                Ok(settings) => {
-                    let _ = self.sender.send(Command::Start(settings));
+            Message::Key(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat: false,
+                ..
+            }) => {
+                if key == Key::Named(Named::Tab) && !modifiers.control() {
+                    return if modifiers.shift() {
+                        iced::widget::operation::focus_previous()
+                    } else {
+                        iced::widget::operation::focus_next()
+                    };
                 }
-                Err(e) => {
-                    self.shown.notice = e.clone();
-                    self.status.lock().unwrap().notice = e;
+                if modifiers.control()
+                    && let Key::Character(key) = &key
+                {
+                    let message = match key.as_str() {
+                        "1" => Some(Message::Navigate(Tab::Home)),
+                        "2" => Some(Message::Navigate(Tab::Clips)),
+                        "3" => Some(Message::Navigate(Tab::Settings)),
+                        "s" if self.tab == Tab::Settings => Some(Message::Apply),
+                        "s" if self.shown.available_seconds > 0.0 && !self.shown.exporting => {
+                            Some(Message::Save)
+                        }
+                        "r" if self.tab == Tab::Home
+                            && self.ready
+                            && self.shown.state == "Stopped" =>
+                        {
+                            Some(Message::Start)
+                        }
+                        "r" if self.tab == Tab::Home && self.shown.state == "Recording" => {
+                            Some(Message::Stop)
+                        }
+                        "f" if self.tab == Tab::Clips => {
+                            return iced::widget::operation::focus("clip-search");
+                        }
+                        _ => None,
+                    };
+                    if let Some(message) = message {
+                        return self.update(message);
+                    }
                 }
-            },
+                if self.tab == Tab::Clips {
+                    if key == Key::Named(Named::Delete)
+                        && self.selected.is_some()
+                        && !self.confirm_delete
+                    {
+                        return self.update(Message::ConfirmDelete);
+                    }
+                    if key == Key::Named(Named::Escape) && self.confirm_delete {
+                        return self.update(Message::CancelDelete);
+                    }
+                    if key == Key::Named(Named::Enter) && self.confirm_delete {
+                        return self.update(Message::Delete);
+                    }
+                    if let Key::Named(Named::ArrowUp | Named::ArrowDown) = key
+                        && let Some(path) = self.adjacent_clip(key == Key::Named(Named::ArrowDown))
+                    {
+                        return self.update(Message::Select(path));
+                    }
+                    if key == Key::Named(Named::Enter)
+                        && !self.confirm_delete
+                        && let Some(path) = self.selected.clone()
+                    {
+                        return self.update(Message::Open(path));
+                    }
+                }
+            }
+            Message::Tick => {
+                let shown = self.status.lock().unwrap().clone();
+                if shown.notice != self.shown.notice {
+                    self.notice.clear();
+                }
+                self.shown = shown;
+                if self.shown.export_revision != self.revision {
+                    self.revision = self.shown.export_revision;
+                    return self.scan();
+                }
+            }
+            Message::Loaded(result) => {
+                self.ready = true;
+                match result {
+                    Ok(prefs) => {
+                        self.form = Form::from(&prefs);
+                        self.prefs = prefs;
+                    }
+                    Err(e) => self.notice = format!("Could not load preferences: {e}"),
+                }
+                return self.scan();
+            }
+            Message::SystemTheme(mode) => self.system_dark = mode != theme::Mode::Light,
+            Message::Navigate(tab) => {
+                self.tab = tab;
+                self.notice.clear();
+                self.confirm_delete = false;
+                if tab == Tab::Clips && self.ready {
+                    return self.scan();
+                }
+            }
+            Message::Start => {
+                let _ = self
+                    .sender
+                    .send(Command::Start(self.prefs.settings.clone()));
+            }
             Message::Stop => {
                 let _ = self.sender.send(Command::Stop);
             }
             Message::Save => {
                 let _ = self.sender.send(Command::Save(None));
             }
-            Message::Duration(v) => self.duration = v,
-            Message::Fps(v) => self.fps = v,
-            Message::Bitrate(v) => self.bitrate = v,
-            Message::Resolution(v) => self.resolution = v,
-            Message::Output(v) => self.output = v,
-            Message::Encoder(v) => self.encoder = v,
-            Message::Shortcut(v) => self.shortcut = v,
-            Message::Audio(v) => self.audio = v,
-            Message::AudioSource(v) => self.audio_source = v,
+            Message::Field(field, value) => match field {
+                Field::Duration => self.form.duration = value,
+                Field::Fps => self.form.fps = value,
+                Field::Bitrate => self.form.bitrate = value,
+                Field::Resolution => self.form.resolution = value,
+                Field::Output => self.form.output = value,
+                Field::Encoder => self.form.encoder = value,
+                Field::Shortcut => self.form.shortcut = value,
+                Field::AudioSource => self.form.audio_source = value,
+                Field::Prefix => self.form.prefix = value,
+            },
+            Message::Audio(v) => self.form.audio = v,
+            Message::Mode(v) => self.form.mode = v,
+            Message::Accent(v) => self.form.accent = v,
+            Message::Apply if self.ready => match self.form.preferences() {
+                Ok(prefs) if !self.saving => {
+                    self.saving = true;
+                    return blocking(
+                        move || {
+                            preferences::save(&prefs)?;
+                            Ok(prefs)
+                        },
+                        Message::Applied,
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => self.notice = e,
+            },
+            Message::Applied(result) => {
+                self.saving = false;
+                match result {
+                    Ok(prefs) => {
+                        let changed = self.prefs.settings.output != prefs.settings.output;
+                        self.prefs = prefs;
+                        self.notice =
+                            "Settings saved. Recording changes apply on next start.".into();
+                        if changed {
+                            self.selected = None;
+                            return self.scan();
+                        }
+                    }
+                    Err(e) => self.notice = format!("Could not save settings: {e}"),
+                }
+            }
+            Message::Scanned(generation, result) if generation == self.generation => {
+                self.scanning = false;
+                if self.rescan {
+                    self.rescan = false;
+                    return self.scan();
+                }
+                self.loading = false;
+                match result {
+                    Ok(clips) => {
+                        self.clips = clips;
+                        if self
+                            .selected
+                            .as_ref()
+                            .is_some_and(|p| !self.clips.iter().any(|c| &c.path == p))
+                        {
+                            self.selected = None;
+                        }
+                        return self.preview_next();
+                    }
+                    Err(e) => {
+                        self.clips.clear();
+                        self.notice = format!("Could not read clips: {e}");
+                    }
+                }
+            }
+            Message::Previewed(generation, path, result) => {
+                self.preview_busy = false;
+                if generation == self.generation && !self.loading {
+                    self.previews.insert(path, result);
+                }
+                return self.preview_next();
+            }
+            Message::Select(path) => {
+                if self.loading || !self.clips.iter().any(|c| c.path == path) {
+                    return Task::none();
+                }
+                self.tab = Tab::Clips;
+                self.rename = path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into();
+                self.selected = Some(path.clone());
+                self.confirm_delete = false;
+                return self.preview_next();
+            }
+            Message::Search(s) => {
+                self.search = s;
+                self.visible_clips = 50;
+            }
+            Message::Sort(s) => {
+                self.sort = s;
+                self.visible_clips = 50;
+            }
+            Message::MoreClips => self.visible_clips = self.visible_clips.saturating_add(50),
+            Message::RenameText(s) => self.rename = s,
+            Message::Rename if !self.acting && !self.loading => {
+                if let Some(clip) = self
+                    .clips
+                    .iter()
+                    .find(|c| Some(&c.path) == self.selected.as_ref())
+                    .cloned()
+                {
+                    self.acting = true;
+                    self.confirm_delete = false;
+                    let dir = self.prefs.settings.output.clone();
+                    let name = self.rename.clone();
+                    return blocking(
+                        move || library::rename(&dir, &clip, &name),
+                        Message::ActionDone,
+                    );
+                }
+            }
+            Message::ConfirmDelete if !self.acting && !self.loading => self.confirm_delete = true,
+            Message::CancelDelete => self.confirm_delete = false,
+            Message::Delete if self.confirm_delete && !self.acting && !self.loading => {
+                if let Some(clip) = self
+                    .clips
+                    .iter()
+                    .find(|c| Some(&c.path) == self.selected.as_ref())
+                    .cloned()
+                {
+                    self.acting = true;
+                    self.confirm_delete = false;
+                    let dir = self.prefs.settings.output.clone();
+                    return blocking(move || library::delete(&dir, &clip), Message::ActionDone);
+                }
+            }
+            Message::Open(path) => return Task::perform(library::open(path), Message::Opened),
+            Message::Opened(Err(e)) => self.notice = e,
+            Message::Opened(Ok(())) => {}
+            Message::ActionDone(result) => {
+                self.acting = false;
+                match result {
+                    Ok(()) => self.notice.clear(),
+                    Err(e) => self.notice = e,
+                }
+                return self.scan();
+            }
+            _ => {}
         }
         Task::none()
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::Tick)
+        Subscription::batch([
+            iced::time::every(std::time::Duration::from_millis(250)).map(|_| Message::Tick),
+            iced::system::theme_changes().map(Message::SystemTheme),
+            keyboard::listen().map(Message::Key),
+        ])
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let failed = self.shown.state == "Recording failed";
-        let stopped = self.shown.state == "Stopped";
-        scrollable(
+        responsive(move |size| {
+            let body = match self.tab {
+                Tab::Home => self.home(size.width),
+                Tab::Clips => self.clips_view(size.width),
+                Tab::Settings if !self.ready => text("Loading settings…").into(),
+                Tab::Settings => self.settings_view(size.width),
+            };
+            let nav = row![
+                self.nav_button("Home", Tab::Home),
+                self.nav_button("Clips", Tab::Clips),
+                self.nav_button("Settings", Tab::Settings),
+            ]
+            .spacing(6);
             column![
-                text("Lith replay buffer").size(28),
-                text(format!("Status: {}", self.shown.state)),
-                row![
-                    button("Start").on_press_maybe((stopped || failed).then_some(Message::Start)),
-                    button("Stop").on_press_maybe((!stopped).then_some(Message::Stop)),
-                    button("Save clip").on_press_maybe(
-                        (self.shown.state == "Recording" || failed).then_some(Message::Save)
+                scrollable(container(body).max_width(1080).center_x(Length::Fill))
+                    .height(Length::Fill),
+                container(container(nav).padding(5).style(surface))
+                    .center_x(Length::Fill)
+                    .padding(12),
+            ]
+            .height(Length::Fill)
+            .into()
+        })
+        .into()
+    }
+
+    fn nav_button(&self, label: &'static str, tab: Tab) -> Element<'_, Message> {
+        let b = button(text(label).size(15))
+            .padding([10, 19])
+            .style(if self.tab == tab { primary } else { quiet })
+            .on_press(Message::Navigate(tab));
+        b.into()
+    }
+
+    fn home(&self, width: f32) -> Element<'_, Message> {
+        let ready = self.shown.available_seconds > 0.0;
+        let running = self.shown.state == "Recording";
+        let stopped = self.shown.state == "Stopped";
+        let failed = self.shown.state == "Recording failed";
+        let duration = self.shown.target_seconds;
+        let status = column![
+            text("Replay buffer").size(14),
+            text(if running && ready {
+                "Ready to save"
+            } else {
+                &self.shown.state
+            })
+            .size(34),
+            text(if duration > 0 {
+                format!(
+                    "{:.1}s / {}s available",
+                    self.shown.available_seconds, duration
+                )
+            } else {
+                "Start a buffer to capture your desktop.".into()
+            })
+            .size(16),
+            iced::widget::progress_bar(
+                0.0..=f32::from(duration.max(1) as u16),
+                self.shown.available_seconds as f32
+            )
+            .girth(7),
+            row![
+                button(if self.shown.exporting {
+                    "Saving…"
+                } else {
+                    "Save clip"
+                })
+                .padding([9, 14])
+                .style(if ready { primary } else { quiet })
+                .on_press_maybe((ready && !self.shown.exporting).then_some(Message::Save)),
+                if stopped {
+                    button("Start buffer")
+                        .padding([9, 14])
+                        .style(if ready { quiet } else { primary })
+                        .on_press_maybe(self.ready.then_some(Message::Start))
+                } else {
+                    button(if failed {
+                        "Discard buffer"
+                    } else {
+                        "Stop buffer"
+                    })
+                    .padding([9, 14])
+                    .style(quiet)
+                    .on_press(Message::Stop)
+                },
+            ]
+            .spacing(8),
+        ]
+        .spacing(12);
+        let details = card(
+            column![
+                text("Capture details").size(20),
+                text(format!(
+                    "Encoder  ·  {}",
+                    if self.shown.encoder.is_empty() {
+                        "—"
+                    } else {
+                        &self.shown.encoder
+                    }
+                )),
+                text(format!(
+                    "Audio  ·  {}",
+                    if self.shown.audio.is_empty() {
+                        "—"
+                    } else {
+                        &self.shown.audio
+                    }
+                )),
+                text(format!(
+                    "Save shortcut  ·  {}",
+                    if self.shown.shortcut_hint.is_empty() {
+                        "Unbound"
+                    } else {
+                        &self.shown.shortcut_hint
+                    }
+                )),
+                text(format!(
+                    "Buffer storage  ·  {:.1} MiB",
+                    self.shown.buffer_bytes as f64 / 1048576.0
+                )),
+            ]
+            .spacing(7),
+        );
+        let recent: Element<'_, Message> = if self.loading {
+            column![text("Loading recent clips…")].into()
+        } else if self.clips.is_empty() {
+            column![
+                text("No saved clips yet."),
+                button("Browse clips")
+                    .style(button::secondary)
+                    .on_press(Message::Navigate(Tab::Clips))
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            let tiles: Vec<Element<'_, Message>> = self
+                .clips
+                .iter()
+                .take(3)
+                .map(|clip| {
+                    let mut tile = column![].spacing(6);
+                    if let Some(Ok(preview)) = self.previews.get(&clip.path) {
+                        tile = tile.push(image(preview.image.clone()).width(160).height(90));
+                    } else {
+                        tile = tile.push(
+                            container(text("Preview unavailable").size(12))
+                                .width(160)
+                                .height(90)
+                                .center_x(160)
+                                .center_y(90)
+                                .style(container::rounded_box),
+                        );
+                    }
+                    tile.push(
+                        button(text(clip_name(&clip.path)).size(14))
+                            .style(button::text)
+                            .on_press(Message::Select(clip.path.clone())),
                     )
+                    .into()
+                })
+                .collect();
+            if width < 600.0 {
+                column(tiles).spacing(10).into()
+            } else {
+                row(tiles).spacing(12).into()
+            }
+        };
+        let replay: Element<'_, Message> = if width >= 760.0 {
+            row![
+                container(card(status)).width(Length::FillPortion(2)),
+                container(details).width(Length::FillPortion(1))
+            ]
+            .spacing(14)
+            .into()
+        } else {
+            column![card(status), details].spacing(12).into()
+        };
+        column![
+            heading("Lith", "Instant replay"),
+            replay,
+            self.feedback(),
+            if let Some(path) = &self.shown.last_export {
+                row![
+                    text(format!("Last saved · {}", clip_name(path))).size(14),
+                    button("Open")
+                        .style(quiet)
+                        .on_press(Message::Open(path.clone())),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center)
+            } else {
+                row![]
+            },
+            text("Recent clips").size(22),
+            recent,
+        ]
+        .spacing(16)
+        .padding(20)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn filtered_clips(&self) -> Vec<&Clip> {
+        let query = self.search.to_lowercase();
+        let mut clips: Vec<_> = self
+            .clips
+            .iter()
+            .filter(|c| clip_name(&c.path).to_lowercase().contains(&query))
+            .collect();
+        match self.sort.as_str() {
+            "Name" => clips.sort_by_key(|c| clip_name(&c.path).to_lowercase()),
+            "Largest" => clips.sort_by_key(|c| std::cmp::Reverse(c.size)),
+            _ => {}
+        }
+        clips
+    }
+
+    fn adjacent_clip(&self, forward: bool) -> Option<PathBuf> {
+        let clips = self.filtered_clips();
+        let next = match clips
+            .iter()
+            .position(|clip| self.selected.as_ref() == Some(&clip.path))
+        {
+            Some(index) if forward => index.saturating_add(1).min(clips.len().saturating_sub(1)),
+            Some(index) => index.saturating_sub(1),
+            None => 0,
+        };
+        clips.get(next).map(|clip| clip.path.clone())
+    }
+
+    fn clips_view(&self, width: f32) -> Element<'_, Message> {
+        let clips = self.filtered_clips();
+        let mut list = column![].spacing(6);
+        for clip in clips.iter().take(self.visible_clips) {
+            let selected = self.selected.as_ref() == Some(&clip.path);
+            let thumbnail: Element<'_, Message> = match self.previews.get(&clip.path) {
+                Some(Ok(preview)) => image(preview.image.clone()).width(72).height(41).into(),
+                _ => container(text("Video").size(11))
+                    .center_x(72)
+                    .center_y(41)
+                    .style(surface)
+                    .into(),
+            };
+            list = list.push(
+                button(
+                    row![
+                        thumbnail,
+                        column![
+                            text(clip_name(&clip.path)).size(15),
+                            text(format!(
+                                "{:.1} MiB · {}",
+                                clip.size as f64 / 1048576.0,
+                                clip_date(clip)
+                            ))
+                            .size(12)
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(12)
+                    .align_y(iced::Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(10)
+                .style(if selected { primary } else { quiet })
+                .on_press(Message::Select(clip.path.clone())),
+            );
+        }
+        if clips.len() > self.visible_clips {
+            list = list.push(
+                button("Show more clips")
+                    .style(quiet)
+                    .on_press(Message::MoreClips),
+            );
+        }
+        let detail = if let Some(path) = &self.selected {
+            let mut pane = column![text(clip_name(path)).size(21)].spacing(10);
+            if let Some(clip) = self.clips.iter().find(|c| &c.path == path) {
+                pane = pane.push(text(clip_date(clip)).size(13));
+            }
+            match self.previews.get(path) {
+                Some(Ok(preview)) => {
+                    pane = pane
+                        .push(image(preview.image.clone()).width(320).height(180))
+                        .push(text(&preview.info).size(14));
+                }
+                Some(Err(e)) => pane = pane.push(text(format!("Preview unavailable: {e}"))),
+                None => pane = pane.push(text("Loading preview…")),
+            }
+            pane = pane.push(
+                row![
+                    button("Open").on_press(Message::Open(path.clone())),
+                    button("Folder")
+                        .style(button::secondary)
+                        .on_press(Message::Open(self.prefs.settings.output.clone())),
                 ]
                 .spacing(8),
-                text("Replay duration (seconds)"),
-                text_input("30", &self.duration).on_input(Message::Duration),
-                text("FPS"),
-                text_input("30", &self.fps).on_input(Message::Fps),
-                text("Bitrate (kbps)"),
-                text_input("6000", &self.bitrate).on_input(Message::Bitrate),
-                text("Resolution (Source or WIDTHxHEIGHT)"),
-                text_input("Source", &self.resolution).on_input(Message::Resolution),
-                text("Encoder (Auto, Software, VAAPI, NVENC)"),
-                text_input("Auto", &self.encoder).on_input(Message::Encoder),
-                checkbox(self.audio)
-                    .label("Record desktop audio")
-                    .on_toggle(Message::Audio),
-                text("PulseAudio monitor source"),
-                text_input("@DEFAULT_MONITOR@", &self.audio_source).on_input(Message::AudioSource),
-                text("Output directory"),
-                text_input("Output directory", &self.output).on_input(Message::Output),
-                text("Shortcut trigger"),
-                text_input("F9", &self.shortcut).on_input(Message::Shortcut),
-                text(&self.shown.notice),
+            );
+            pane = pane
+                .push(text("Rename clip").size(14))
+                .push(
+                    text_input("Clip name", &self.rename)
+                        .on_input(Message::RenameText)
+                        .on_submit_maybe(
+                            (!self.confirm_delete
+                                && !self.acting
+                                && !self.loading
+                                && library::valid_name(&self.rename))
+                            .then_some(Message::Rename),
+                        ),
+                )
+                .push(
+                    button("Rename").style(button::secondary).on_press_maybe(
+                        (!self.acting && !self.loading && library::valid_name(&self.rename))
+                            .then_some(Message::Rename),
+                    ),
+                );
+            if self.confirm_delete {
+                pane = pane.push(text("Permanently delete this clip?")).push(
+                    row![
+                        button("Delete permanently")
+                            .style(button::danger)
+                            .on_press(Message::Delete),
+                        button("Cancel")
+                            .style(button::secondary)
+                            .on_press(Message::CancelDelete)
+                    ]
+                    .spacing(8),
+                );
+            } else {
+                pane = pane.push(button("Delete clip").style(button::danger).on_press_maybe(
+                    (!self.acting && !self.loading).then_some(Message::ConfirmDelete),
+                ));
+            }
+            card(pane)
+        } else {
+            card(
+                column![
+                    text("Clip details").size(20),
+                    text("Select a clip to inspect it.")
+                ]
+                .spacing(8),
+            )
+        };
+        let library = if self.loading {
+            column![text("Loading clips…")].into()
+        } else if self.clips.is_empty() {
+            card(
+                column![
+                    text("No clips found"),
+                    text("Saved MP4 clips appear in your output folder.")
+                ]
+                .spacing(6),
+            )
+        } else if clips.is_empty() {
+            card(column![text("No matching clips.")].spacing(6))
+        } else {
+            list.into()
+        };
+        let panes: Element<'_, Message> = if width >= 800.0 {
+            row![
+                container(library).width(Length::FillPortion(3)),
+                container(detail).width(Length::FillPortion(2))
             ]
-            .padding(20)
+            .spacing(16)
+            .into()
+        } else if self.selected.is_some() {
+            column![detail, library].spacing(12).into()
+        } else {
+            library
+        };
+        column![
+            heading("Clips", "Local recording library"),
+            row![
+                text_input("Search clips", &self.search)
+                    .id("clip-search")
+                    .on_input(Message::Search)
+                    .width(Length::Fill),
+                pick_list(
+                    ["Newest", "Name", "Largest"],
+                    Some(self.sort.as_str()),
+                    |s| Message::Sort(s.into())
+                ),
+                button("Folder")
+                    .style(button::secondary)
+                    .on_press(Message::Open(self.prefs.settings.output.clone())),
+            ]
             .spacing(8),
-        )
+            panes,
+            self.feedback(),
+        ]
+        .spacing(16)
+        .padding(20)
+        .width(Length::Fill)
         .into()
+    }
+
+    fn settings_view(&self, width: f32) -> Element<'_, Message> {
+        let field = |label: &'static str, value: &str, key: Field| -> Element<'_, Message> {
+            column![
+                text(label).size(14),
+                text_input(label, value).on_input(move |v| Message::Field(key, v))
+            ]
+            .spacing(5)
+            .width(Length::Fill)
+            .into()
+        };
+        let recording = card(
+            column![
+                text("Recording").size(22),
+                text("Quality preset").size(14),
+                row![
+                    button("Balanced")
+                        .style(button::secondary)
+                        .on_press(Message::Field(Field::Bitrate, "6000".into())),
+                    button("High")
+                        .style(button::secondary)
+                        .on_press(Message::Field(Field::Bitrate, "12000".into())),
+                    button("Compact")
+                        .style(button::secondary)
+                        .on_press(Message::Field(Field::Bitrate, "3000".into())),
+                ]
+                .spacing(6),
+                pair(
+                    field("Duration (seconds)", &self.form.duration, Field::Duration),
+                    field("FPS", &self.form.fps, Field::Fps),
+                    width
+                ),
+                pair(
+                    field("Bitrate (kbps)", &self.form.bitrate, Field::Bitrate),
+                    field(
+                        "Resolution (Source or WIDTHxHEIGHT)",
+                        &self.form.resolution,
+                        Field::Resolution
+                    ),
+                    width
+                ),
+                text("Encoder").size(14),
+                pick_list(
+                    ["Auto", "Software", "VAAPI", "NVENC"],
+                    Some(self.form.encoder.as_str()),
+                    |v| Message::Field(Field::Encoder, v.into())
+                ),
+            ]
+            .spacing(10),
+        );
+        let audio = card(column![
+            text("Audio").size(22),
+            checkbox(self.form.audio).label("Record desktop audio").on_toggle(Message::Audio),
+            field("PulseAudio playback monitor source", &self.form.audio_source, Field::AudioSource),
+            text("Use the monitor of your playback device. Routing is controlled by the audio server.").size(13),
+        ].spacing(10));
+        let shortcuts = card(
+            column![
+                text("Shortcuts").size(22),
+                text(format!(
+                    "Portal binding  ·  {}",
+                    if self.shown.shortcut_hint.is_empty() {
+                        "Unbound"
+                    } else {
+                        &self.shown.shortcut_hint
+                    }
+                )),
+                text(&self.shown.shortcut).size(14),
+                field("Requested shortcut", &self.form.shortcut, Field::Shortcut),
+                text("CLI fallback: lith-client save").size(14),
+            text("In Lith: Ctrl+1–3 switches pages. Ctrl+R toggles capture on Home. Ctrl+S saves a clip or settings.").size(13),
+            ]
+            .spacing(10),
+        );
+        let storage = card(
+            column![
+                text("Storage").size(22),
+                field("Output folder", &self.form.output, Field::Output),
+                field("Clip filename prefix", &self.form.prefix, Field::Prefix),
+                text(format!(
+                    "Live buffer  ·  {:.1} / {} MiB",
+                    self.shown.buffer_bytes as f64 / 1048576.0,
+                    BUFFER_BYTES / 1048576
+                ))
+                .size(14),
+                text("Exports and active snapshots use additional storage.").size(13),
+            ]
+            .spacing(10),
+        );
+        let appearance = card(
+            column![
+                text("Appearance").size(22),
+                text("Theme").size(14),
+                pick_list(
+                    ["System", "Dark", "Light"],
+                    Some(self.form.mode.as_str()),
+                    |s| Message::Mode(s.into())
+                ),
+                text("Accent").size(14),
+                pick_list(
+                    ["Lavender", "Blue", "Teal"],
+                    Some(self.form.accent.as_str()),
+                    |s| Message::Accent(s.into())
+                ),
+            ]
+            .spacing(10),
+        );
+        let save = button(if self.saving {
+            "Saving…"
+        } else {
+            "Save settings"
+        })
+        .padding([9, 14])
+        .style(primary)
+        .on_press_maybe((!self.saving).then_some(Message::Apply));
+        column![
+            row![
+                container(heading("Settings", "Configure the next recording session"))
+                    .width(Length::Fill),
+                save,
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center),
+            self.feedback(),
+            recording,
+            pair(audio, shortcuts, width),
+            pair(storage, appearance, width),
+        ]
+        .spacing(16)
+        .padding(20)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn feedback(&self) -> Element<'_, Message> {
+        let notice = if self.notice.is_empty() {
+            &self.shown.notice
+        } else {
+            &self.notice
+        };
+        if notice.is_empty() {
+            iced::widget::Space::new().height(0).into()
+        } else {
+            card(text(notice).size(14))
+        }
+    }
+}
+
+fn clip_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into()
+}
+
+fn clip_date(clip: &Clip) -> String {
+    let age = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        .saturating_sub(clip.date);
+    let elapsed = if clip.date == 0 {
+        "unknown date".into()
+    } else if age < 60 {
+        "just now".into()
+    } else if age < 3600 {
+        format!("{}m ago", age / 60)
+    } else if age < 86400 {
+        format!("{}h ago", age / 3600)
+    } else {
+        format!("{}d ago", age / 86400)
+    };
+    format!(
+        "{} · {elapsed}",
+        if clip.created { "Created" } else { "Modified" }
+    )
+}
+
+fn heading<'a>(title: &'static str, subtitle: &'static str) -> Element<'a, Message> {
+    column![text(title).size(32), text(subtitle).size(15)]
+        .spacing(3)
+        .into()
+}
+
+fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .width(Length::Fill)
+        .padding(18)
+        .style(surface)
+        .into()
+}
+
+fn surface(theme: &Theme) -> container::Style {
+    let palette = theme.extended_palette();
+    container::Style {
+        background: Some(palette.background.weak.color.into()),
+        border: Border {
+            radius: 11.0.into(),
+            width: 1.0,
+            color: palette.background.neutral.color,
+        },
+        ..container::Style::default()
+    }
+}
+
+fn primary(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::primary(theme, status);
+    style.border.radius = 7.0.into();
+    style
+}
+
+fn quiet(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = button::text(theme, status);
+    style.border.radius = 7.0.into();
+    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        style.background = Some(theme.extended_palette().background.neutral.color.into());
+    }
+    style
+}
+
+fn pair<'a>(a: Element<'a, Message>, b: Element<'a, Message>, width: f32) -> Element<'a, Message> {
+    if width < 600.0 {
+        column![a, b].spacing(10).into()
+    } else {
+        row![a, b].spacing(10).into()
     }
 }
