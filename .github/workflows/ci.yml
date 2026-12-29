@@ -91,14 +91,16 @@ jobs:
           merge-multiple: true
       - name: Attach source archives
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git archive --format=tar.gz --prefix="lith-$GITHUB_REF_NAME/" "$GITHUB_SHA" > "dist/lith-source-$GITHUB_REF_NAME.tar.gz"
-          sources=$(find packaging/ffmpeg-source -type f ! -name README.txt -print -quit)
-          if [ -z "$sources" ]; then
-            echo 'Add the matching FFmpeg source bundle and build files under packaging/ffmpeg-source before making a release.' >&2
-            exit 1
-          fi
-          tar -czf "dist/ffmpeg-corresponding-source-$GITHUB_REF_NAME.tar.gz" -C packaging ffmpeg-source
+          # Kept in this repository, because the builder deletes old builds.
+          . packaging/ffmpeg.env
+          gh release download "$SOURCE_RELEASE" --dir dist --pattern "$NAME-source.tar.*"
+          sums=$PWD/packaging/ffmpeg-source/SHA256SUMS
+          grep -qF "$NAME-source.tar.00" "$sums"
+          (cd dist && sha256sum --check --strict "$sums")
       - name: Create draft prerelease
         env:
           GH_TOKEN: ${{ github.token }}
