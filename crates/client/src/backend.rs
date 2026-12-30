@@ -48,6 +48,10 @@ pub enum Command {
 
 type SharedRecorder = Arc<Mutex<FfmpegRecorder>>;
 
+fn recorded(settings: &Settings) -> bool {
+    settings.microphone.enabled && !settings.microphone.muted
+}
+
 /// Footage of a replay that was turned off, until it is saved, continued or too old.
 struct Kept {
     recorder: SharedRecorder,
@@ -74,6 +78,8 @@ struct Backend {
     starting: Option<Starting>,
     recording: Option<Recording>,
     finishing: Option<JoinHandle<()>>,
+    /// The latest problem the recorder reported while a continuous recording ran.
+    recording_warning: Option<String>,
     export: Option<JoinHandle<()>>,
     #[cfg(unix)]
     screencast: Option<PortalTask>,
@@ -107,6 +113,7 @@ impl Backend {
             starting: None,
             recording: None,
             finishing: None,
+            recording_warning: None,
             export: None,
             #[cfg(unix)]
             screencast: None,
@@ -129,16 +136,19 @@ impl Backend {
     }
 
     fn show_microphone(&self) {
-        let recorded =
-            |settings: &Settings| settings.microphone.enabled && !settings.microphone.muted;
         let mut status = self.board.lock();
         status.microphone = recorded(&self.current());
         status.microphone_for_now = status.microphone != recorded(&self.settings);
     }
 
+    /// Whether replay is on or about to be.
+    fn running(&self) -> bool {
+        self.starting.is_some() || (self.recorder.is_some() && !self.failed)
+    }
+
     /// Record the microphone, or not, until replay is turned off. The settings stay as they are.
     async fn set_microphone(&mut self, on: bool) {
-        let running = self.starting.is_some() || (self.recorder.is_some() && !self.failed);
+        let running = self.running();
         if running && self.starting.is_none() && self.listening {
             self.microphone = Some(on);
             self.mute(!on);
@@ -185,7 +195,13 @@ impl Backend {
             self.microphone = None;
         }
         self.settings = preferences.settings;
-        self.show_microphone();
+        if self.running() {
+            // The recorder keeps its microphone until it starts again, so keep saying what it does.
+            let mut status = self.board.lock();
+            status.microphone_for_now = status.microphone != recorded(&self.settings);
+        } else {
+            self.show_microphone();
+        }
         self.auto_game_detection = preferences.auto_game_detection;
         self.behavior = preferences.behavior;
         self.never_replay_for = preferences.never_replay_for;
@@ -247,8 +263,23 @@ impl Backend {
         let kept = self.kept.as_ref().map(|kept| kept.recorder.clone());
         let settings = self.current();
         self.listening = settings.microphone.enabled;
+        self.show_microphone();
         let task = tokio::spawn(start_capture(settings, kept, stop));
         self.starting = Some(Starting { cancel, task });
+    }
+
+    /// Turn replay on as Lith opens, without erasing what it has to say about its settings.
+    fn start_unasked(&mut self) {
+        let told = {
+            let status = self.board.lock();
+            status.warning.then(|| status.notice.clone())
+        };
+        self.start();
+        if let Some(notice) = told {
+            let mut status = self.board.lock();
+            status.notice = notice;
+            status.warning = true;
+        }
     }
 
     /// Stop capturing at once. The footage stays for a while, in case this was a slip.
@@ -341,7 +372,7 @@ impl Backend {
 
     /// Turn replay on or off because a game started or ended, and say so.
     async fn games_seen(&mut self, games: Vec<game_detection::Game>) {
-        let on = self.starting.is_some() || (self.recorder.is_some() && !self.failed);
+        let on = self.running();
         // A recording that was started by hand is not ended by a game.
         let stop = self.behavior.stop_with_games && self.recording.is_none();
         let turn = self
@@ -382,7 +413,10 @@ impl Backend {
         }
         let active = self.recorder.as_ref().filter(|_| !self.failed);
         match active.map(|recorder| recorder.lock().unwrap().start_recording()) {
-            Some(Ok(started)) => self.recording = Some(started),
+            Some(Ok(started)) => {
+                self.recording_warning = None;
+                self.recording = Some(started);
+            }
             Some(Err(error)) => self
                 .board
                 .lock()
@@ -537,12 +571,24 @@ impl Backend {
     }
 
     fn finish(&mut self, recording: Recording, recorder: Option<SharedRecorder>) {
+        self.finish_ended(recording, recorder, None);
+    }
+
+    /// `early` says that nobody asked for the end, and why it came if that is known.
+    fn finish_ended(
+        &mut self,
+        recording: Recording,
+        recorder: Option<SharedRecorder>,
+        early: Option<Option<String>>,
+    ) {
         let earlier = self.finishing.take();
         self.finishing = Some(finish_recording(
             recording,
             recorder,
             earlier,
             self.board.clone(),
+            self.behavior,
+            early,
         ));
     }
 
@@ -550,7 +596,15 @@ impl Backend {
     async fn tick(&mut self) -> bool {
         // A full disk or a failed recorder ends the recording by itself.
         if let Some(ended) = self.recording.take_if(|recording| recording.is_finished()) {
-            self.finish(ended, None);
+            // A failed replay is reported by itself.
+            let early = (!self.failed).then(|| {
+                let pending = self
+                    .recorder
+                    .as_ref()
+                    .and_then(|recorder| recorder.try_lock().ok()?.take_warning());
+                pending.or(self.recording_warning.take())
+            });
+            self.finish_ended(ended, None, early);
         }
         let recording_seconds = self
             .recording
@@ -641,6 +695,9 @@ impl Backend {
         // More than one frame in fifty, once there are enough to judge.
         status.struggling = captured > 600 && report.dropped * 50 > captured;
         if let Some(warning) = warning {
+            if self.recording.is_some() {
+                self.recording_warning = Some(warning.clone());
+            }
             status.warn(warning);
         }
         if active && !live {
@@ -744,7 +801,7 @@ pub async fn run(
     // After a crash people open Lith to look for their recording, before they turn replay on.
     recover_recordings(&backend.settings, board.clone());
     if start {
-        backend.start();
+        backend.start_unasked();
     }
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -905,12 +962,43 @@ fn store_screen_token(token: &str) -> io::Result<()> {
     result
 }
 
+/// What to say about a continuous recording that is over: the notice, and a title and text for
+/// someone who cannot see the window, if they have to know.
+fn recording_over(
+    result: Result<&[PathBuf], String>,
+    early: Option<Option<String>>,
+) -> (String, Option<(&'static str, String)>) {
+    let clips = match result {
+        Ok(clips) => clips,
+        Err(error) => {
+            return (
+                format!("Recording failed: {error}"),
+                Some(("Recording not saved", error)),
+            );
+        }
+    };
+    let names: Vec<_> = clips.iter().map(|c| c.display().to_string()).collect();
+    let saved = format!("Saved {}", names.join(", "));
+    let Some(reason) = early else {
+        return (saved, None);
+    };
+    let reason = reason.map_or_else(String::new, |reason| format!(" {reason}"));
+    let name = clips.last().and_then(|clip| clip.file_name());
+    let name = name.unwrap_or_default().to_string_lossy();
+    (
+        format!("Recording ended early. {saved}.{reason}"),
+        Some(("Recording ended early", format!("Saved {name}.{reason}"))),
+    )
+}
+
 /// Join a continuous recording in the background. The recorder's segments stay until then.
 fn finish_recording(
     recording: Recording,
     recorder: Option<Arc<Mutex<FfmpegRecorder>>>,
     earlier: Option<tokio::task::JoinHandle<()>>,
     board: Arc<Board>,
+    behavior: Behavior,
+    early: Option<Option<String>>,
 ) -> tokio::task::JoinHandle<()> {
     recording.request_stop();
     {
@@ -922,24 +1010,33 @@ fn finish_recording(
         let result = recording.finish();
         drop(recorder);
         let mut status = board.lock();
-        match result {
+        let (notice, alert) = match &result {
             Ok(clips) => {
-                let names = clips
-                    .iter()
-                    .map(|clip| clip.display().to_string())
-                    .collect::<Vec<_>>();
-                status.note(format!("Saved {}", names.join(", ")));
                 status.last_export = clips.last().cloned();
                 status.export_revision = status.export_revision.wrapping_add(1);
+                recording_over(Ok(clips), early)
             }
-            Err(error) => status.warn(format!("Recording failed: {error}")),
+            Err(error) => recording_over(Err(error.to_string()), early),
+        };
+        match alert {
+            Some(_) => status.warn(notice),
+            None => status.note(notice),
         }
+        alert
     };
     tokio::spawn(async move {
         if let Some(earlier) = earlier {
             let _ = earlier.await;
         }
-        let _ = tokio::task::spawn_blocking(finish).await;
+        if let Ok(Some((title, body))) = tokio::task::spawn_blocking(finish).await {
+            if behavior.sound {
+                desktop::sound(false);
+            }
+            // Awaited, so that closing Lith does not cut it off.
+            if behavior.notify {
+                desktop::notify(title, &body).await;
+            }
+        }
     })
 }
 
@@ -1222,5 +1319,124 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A backend whose replay is about to run, without a screen to capture.
+    fn starting(board: &Arc<Board>, preferences: &Preferences) -> Backend {
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let mut backend = Backend::new(board.clone(), sender, preferences);
+        backend.hotkeys = Some((oneshot::channel().0, tokio::spawn(async {})));
+        let (cancel, cancelled) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = cancelled.await;
+            Ok(None)
+        });
+        backend.starting = Some(Starting { cancel, task });
+        backend
+    }
+
+    #[tokio::test]
+    async fn new_microphone_settings_do_not_change_what_is_said_about_a_running_replay() {
+        let board = Arc::new(Board::default());
+        let mut preferences = Preferences::default();
+        preferences.settings.microphone.enabled = true;
+        let shown = || {
+            let status = board.lock();
+            (status.microphone, status.microphone_for_now)
+        };
+        let mut backend = starting(&board, &preferences);
+        backend.show_microphone();
+        preferences.settings.microphone.enabled = false;
+        backend.apply(preferences.clone()).await;
+        assert_eq!(shown(), (true, true), "the voice is still recorded");
+        preferences.behavior.sound = false;
+        backend.apply(preferences.clone()).await;
+        assert_eq!(shown(), (true, true));
+        backend.stop().await;
+        assert_eq!(shown(), (false, false));
+
+        // Muted for now, then another volume: it stays muted and says so.
+        preferences.settings.microphone.enabled = true;
+        let mut backend = starting(&board, &preferences);
+        backend.microphone = Some(false);
+        backend.show_microphone();
+        preferences.settings.microphone.volume = 40;
+        backend.apply(preferences).await;
+        assert_eq!(shown(), (false, true));
+    }
+
+    #[tokio::test]
+    async fn starting_by_itself_keeps_the_warning_about_settings() {
+        let dir = std::env::temp_dir().join(format!("lith-warning-{}", std::process::id()));
+        let board = Arc::new(Board::default());
+        let mut preferences = Preferences::default();
+        preferences.settings.output = dir;
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let mut backend = Backend::new(board.clone(), sender, &preferences);
+        board.lock().warn("Some settings could not be read");
+        backend.start_unasked();
+        // Before it gets to ask for a screen.
+        backend.starting.take().unwrap().task.abort();
+        let status = board.lock();
+        assert_eq!(status.notice, "Some settings could not be read");
+        assert!(status.warning && status.state.contains("capture"));
+        assert_eq!(status.log.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_recording_that_ends_by_itself_is_announced_with_its_reason() {
+        let dir = std::env::temp_dir().join(format!("lith-ended-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("clips")).unwrap();
+        let board = Arc::new(Board::default());
+        let mut preferences = Preferences::default();
+        preferences.settings.output = dir.join("clips");
+        (preferences.behavior.notify, preferences.behavior.sound) = (false, false);
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let mut backend = Backend::new(board.clone(), sender, &preferences);
+        backend.recorder = Some(Arc::new(Mutex::new(recorder::tests::synthetic(&dir))));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let wait = async |backend: &mut Backend, seconds: f64| {
+            while board.lock().available_seconds < seconds {
+                backend.tick().await;
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        wait(&mut backend, 0.5).await;
+        backend.set_recording(true);
+        let ready = board.lock().available_seconds;
+        wait(&mut backend, ready + 2.0).await;
+        backend.recording_warning = Some("The clip folder is almost full.".into());
+        // The recorder ends, and the recording with it, without being asked.
+        backend.recorder.as_ref().unwrap().lock().unwrap().halt();
+        while backend.recording.is_some() {
+            backend.tick().await;
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        backend.finishing.take().unwrap().await.unwrap();
+        let status = board.lock().clone();
+        assert!(status.warning, "{}", status.notice);
+        assert!(
+            status.notice.starts_with("Recording ended early. Saved ")
+                && status.notice.ends_with("The clip folder is almost full."),
+            "{}",
+            status.notice
+        );
+        drop(backend);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_a_recording_that_went_wrong_asks_for_attention() {
+        let clips = [PathBuf::from("/clips/a.mp4")];
+        assert_eq!(recording_over(Ok(&clips), None).1, None);
+        assert_eq!(
+            recording_over(Ok(&clips), Some(None)).1,
+            Some(("Recording ended early", "Saved a.mp4.".into()))
+        );
+        let (notice, alert) = recording_over(Err("disk gone".into()), None);
+        assert_eq!(notice, "Recording failed: disk gone");
+        assert_eq!(alert, Some(("Recording not saved", "disk gone".into())));
     }
 }

@@ -30,6 +30,9 @@
 - On Linux, taskbars could not tell which program Lith's window belongs to.
 - Lith no longer stalls for most of a second when thousands of clips are selected.
 - Exported pictures did not have the size and shape that Studio showed.
+- A continuous recording that ends early or fails is announced with a notification and a sound, and the reason stays in the window.
+- Changing the microphone settings while replay runs no longer makes the tray claim the opposite of what is recorded.
+- A warning about damaged settings stays when instant replay turns on by itself.
 
 ## 0.1.0-alpha.1 (not released yet)
 
