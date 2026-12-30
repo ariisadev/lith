@@ -45,8 +45,6 @@ misses a picture or music.
   testing.
 - The Windows version even more so. For a first test choose **Processor** under
   **Recording → Advanced → Record with**.
-- On Linux the sample clips all count as made on the day you first started the demo, so **Today**
-  and **This week** show all of them.
 - Global shortcuts need a desktop that offers them. Otherwise use the buttons.
 
 ## Remove it
