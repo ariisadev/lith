@@ -19,7 +19,7 @@ use crate::smart_export;
 use crate::status::{Board, Request, Status};
 use crate::studio::{Extra, edit::Draft};
 use crate::updates;
-use clips::GameFilter;
+use clips::{GameFilter, When};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use iced::widget::{column, container, row, space, stack, text};
@@ -361,6 +361,7 @@ enum Message {
     Game(GameFilter),
     OpenGame(GameFilter),
     FavoritesOnly(bool),
+    When(When),
     Favorite(bool),
     FavoriteClip(PathBuf, bool),
     ShowAll,
@@ -520,6 +521,8 @@ struct App {
     /// Several clips are being chosen.
     selecting: bool,
     marked: BTreeSet<PathBuf>,
+    /// The clip that the keys are on while several are being chosen.
+    cursor: Option<PathBuf>,
     notice: String,
     clips: Vec<Clip>,
     previews: HashMap<PathBuf, Result<Preview, String>>,
@@ -530,6 +533,7 @@ struct App {
     sort: String,
     game: GameFilter,
     favorites_only: bool,
+    when: When,
     visible_clips: usize,
     rename: String,
     category: String,
@@ -588,6 +592,7 @@ impl App {
             advanced: false,
             selecting: false,
             marked: BTreeSet::new(),
+            cursor: None,
             notice: String::new(),
             clips: Vec::new(),
             previews: HashMap::new(),
@@ -597,6 +602,7 @@ impl App {
             sort: "Newest".into(),
             game: GameFilter::All,
             favorites_only: false,
+            when: When::Any,
             visible_clips: 50,
             rename: String::new(),
             category: String::new(),
@@ -986,7 +992,13 @@ impl App {
                     };
                     if let Some((index, path)) = step.and_then(|step| self.adjacent_clip(step)) {
                         self.visible_clips = self.visible_clips.max(index + 1);
-                        let select = self.update(Message::Select(path));
+                        // While choosing, the arrows only move; Space marks.
+                        let select = if self.selecting {
+                            self.cursor = Some(path);
+                            Task::none()
+                        } else {
+                            self.update(Message::Select(path))
+                        };
                         // Selecting can narrow the grid, so locate the row afterwards.
                         let offset = AbsoluteOffset {
                             x: None,
@@ -996,6 +1008,12 @@ impl App {
                             select,
                             iced::widget::operation::scroll_to("clip-grid", offset),
                         ]);
+                    }
+                    if key == Key::Named(Named::Space)
+                        && self.selecting
+                        && let Some(path) = self.cursor.clone()
+                    {
+                        return self.update(Message::Select(path));
                     }
                     if key == Key::Named(Named::Enter)
                         && !self.confirm_delete
@@ -1318,17 +1336,21 @@ impl App {
                 self.loading = false;
                 match result {
                     Ok(clips) => {
+                        // By path, because thousands of clips can be marked.
+                        let by_path = |clips: &'_ [Clip]| -> HashMap<PathBuf, Clip> {
+                            clips
+                                .iter()
+                                .map(|clip| (clip.path.clone(), clip.clone()))
+                                .collect()
+                        };
+                        let (old, new) = (by_path(&self.clips), by_path(&clips));
                         self.previews.retain(|path, _| {
-                            let find = |clips: &[Clip]| {
-                                clips.iter().find(|clip| &clip.path == path).cloned()
-                            };
-                            find(&self.clips)
-                                .zip(find(&clips))
-                                .is_some_and(|(old, new)| old.same_file(&new))
+                            old.get(path)
+                                .zip(new.get(path))
+                                .is_some_and(|(old, new)| old.same_file(new))
                         });
                         self.clips = clips;
-                        self.thumbnails
-                            .retain(|path| self.clips.iter().any(|clip| &clip.path == path));
+                        self.thumbnails.retain(|path| new.contains_key(path));
                         if !self
                             .clips
                             .iter()
@@ -1339,12 +1361,11 @@ impl App {
                         if self
                             .selected
                             .as_ref()
-                            .is_some_and(|p| !self.clips.iter().any(|c| &c.path == p))
+                            .is_some_and(|path| !new.contains_key(path))
                         {
                             self.selected = None;
                         }
-                        self.marked
-                            .retain(|path| self.clips.iter().any(|clip| &clip.path == path));
+                        self.marked.retain(|path| new.contains_key(path));
                         return self.preview_next();
                     }
                     Err(e) => {
@@ -1381,7 +1402,9 @@ impl App {
                 self.selecting = on;
                 self.confirm_delete = false;
                 self.marked.clear();
+                self.cursor = None;
                 if let Some(open) = self.selected.take().filter(|_| on) {
+                    self.cursor = Some(open.clone());
                     self.marked.insert(open);
                 }
             }
@@ -1399,6 +1422,11 @@ impl App {
                 self.search.clear();
                 self.game = GameFilter::All;
                 self.favorites_only = false;
+                self.when = When::Any;
+            }
+            Message::When(when) => {
+                self.when = when;
+                self.visible_clips = 50;
             }
             Message::Game(game) => {
                 self.game = game;
@@ -1407,6 +1435,7 @@ impl App {
             Message::OpenGame(game) => {
                 self.search.clear();
                 self.favorites_only = false;
+                self.when = When::Any;
                 self.selected = None;
                 return Task::batch([
                     self.update(Message::Game(game)),
@@ -1430,6 +1459,7 @@ impl App {
                         let _ = self.update(Message::Selecting(true));
                     }
                     self.confirm_delete = false;
+                    self.cursor = Some(path.clone());
                     if !self.marked.remove(&path) {
                         self.marked.insert(path);
                     }
@@ -2009,7 +2039,14 @@ impl App {
         let clips = self.filtered_clips();
         let index = clips
             .iter()
-            .position(|clip| self.selected.as_ref() == Some(&clip.path))
+            .position(|clip| {
+                let from = if self.selecting {
+                    &self.cursor
+                } else {
+                    &self.selected
+                };
+                from.as_ref() == Some(&clip.path)
+            })
             .map_or(0, |index| {
                 index
                     .checked_add_signed(step)
@@ -2145,6 +2182,18 @@ mod tests {
         assert_eq!(app.chosen_clips().len(), 1);
         let _ = app.update(Message::Selecting(false));
         assert!(app.marked.is_empty());
+
+        // The keyboard alone: arrows move without marking, Space marks.
+        let _ = app.update(Message::Selecting(true));
+        key(&mut app, Named::ArrowRight);
+        key(&mut app, Named::ArrowRight);
+        assert!(app.marked.is_empty() && app.cursor.as_ref() == Some(&paths[1]));
+        key(&mut app, Named::Space);
+        key(&mut app, Named::ArrowRight);
+        key(&mut app, Named::Space);
+        assert_eq!(app.chosen_clips().len(), 2);
+        key(&mut app, Named::Space);
+        assert_eq!(app.chosen_clips().len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

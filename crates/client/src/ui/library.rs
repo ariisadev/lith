@@ -11,11 +11,27 @@ pub struct Clip {
     pub date: u64,
     identity: (u64, u64),
     modified_ns: u128,
+    /// The year, month and day it was made, where this computer is.
+    pub day: (i32, u32, u32),
     pub category: Option<String>,
     pub favorite: bool,
 }
 
 impl Clip {
+    #[cfg(test)]
+    pub fn at(path: &str) -> Self {
+        Self {
+            path: path.into(),
+            size: 0,
+            date: 0,
+            identity: (0, 0),
+            modified_ns: 0,
+            day: (1970, 1, 1),
+            category: None,
+            favorite: false,
+        }
+    }
+
     pub fn same_file(&self, other: &Self) -> bool {
         self.path == other.path
             && self.identity == other.identity
@@ -66,6 +82,7 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
             path: entry.path(),
             size: metadata.len(),
             date: date.map_or(0, |d| d.as_secs()),
+            day: local_day(date.map_or(0, |d| d.as_secs())),
             identity: file_identity(&entry.path(), &metadata).map_err(|e| e.to_string())?,
             modified_ns: metadata
                 .modified()
@@ -81,8 +98,163 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
     Ok(clips)
 }
 
+const THUMBNAIL: (u32, u32) = (480, 270);
+/// About 650 thumbnails.
+const THUMBNAILS_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// A clip's thumbnail, from the cache on disk if it was made before.
 pub fn preview(path: &Path) -> Result<Preview, String> {
-    preview_frame(path, 0, 480, 270)
+    let entry = thumbnails_folder().zip(fs::symlink_metadata(path).ok().and_then(|metadata| {
+        let identity = file_identity(path, &metadata).ok()?;
+        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some(cache_name(identity, metadata.len(), modified.as_nanos()))
+    }));
+    let entry = entry.map(|(folder, name)| folder.join(name));
+    if let Some(preview) = entry.as_deref().and_then(cached) {
+        return Ok(preview);
+    }
+    let preview = preview_frame(path, 0, THUMBNAIL.0, THUMBNAIL.1)?;
+    if let Some(entry) = entry
+        && let Err(error) = keep(&entry, &preview, THUMBNAILS_LIMIT)
+    {
+        eprintln!("Lith: could not keep a thumbnail: {error}");
+    }
+    Ok(preview)
+}
+
+fn thumbnails_folder() -> Option<PathBuf> {
+    #[cfg(unix)]
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?
+        .join("lith");
+    #[cfg(windows)]
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Lith");
+    Some(base.join("thumbnails"))
+}
+
+/// A file that was changed or replaced gets another name, and a renamed one keeps its own.
+fn cache_name(identity: (u64, u64), size: u64, modified_ns: u128) -> String {
+    let (device, file) = identity;
+    format!("{device:x}-{file:x}-{size:x}-{modified_ns:x}.v1")
+}
+
+/// Three lines of what is known about the video, then its pixels without their opacity.
+fn keep(entry: &Path, preview: &Preview, limit: u64) -> io::Result<()> {
+    let Handle::Rgba { pixels, .. } = &preview.image else {
+        return Ok(());
+    };
+    let folder = entry
+        .parent()
+        .ok_or_else(|| io::Error::other("no folder"))?;
+    let mut builder = crate::platform::private_dir_builder();
+    builder.recursive(true).create(folder)?;
+    let number = |value: Option<f64>| value.map_or_else(String::new, |value| value.to_string());
+    let size = preview
+        .size
+        .map_or_else(String::new, |(width, height)| format!("{width}x{height}"));
+    let mut data = format!("{}\n{size}\n{}\n", number(preview.seconds), preview.info).into_bytes();
+    data.extend(
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|pixel| &pixel[..3]),
+    );
+    let temporary = entry.with_extension(format!("{}.tmp", std::process::id()));
+    let written = fs::write(&temporary, data).and_then(|()| fs::rename(&temporary, entry));
+    let _ = fs::remove_file(&temporary);
+    written?;
+
+    let mut kept: Vec<_> = fs::read_dir(folder)?
+        .filter_map(|file| {
+            let file = file.ok()?;
+            let metadata = file.metadata().ok()?;
+            Some((metadata.modified().ok()?, metadata.len(), file.path()))
+        })
+        .collect();
+    let mut total: u64 = kept.iter().map(|(_, size, _)| size).sum();
+    kept.sort();
+    for (_, size, path) in kept {
+        if total <= limit {
+            break;
+        }
+        fs::remove_file(path)?;
+        total -= size;
+    }
+    Ok(())
+}
+
+fn cached(entry: &Path) -> Option<Preview> {
+    let data = fs::read(entry).ok()?;
+    let mut parts = data.splitn(4, |byte| *byte == b'\n');
+    let mut line = || std::str::from_utf8(parts.next()?).ok();
+    let seconds = line()?.parse().ok();
+    let size = line()?
+        .split_once('x')
+        .and_then(|(width, height)| width.parse().ok().zip(height.parse().ok()));
+    let info = line()?.to_owned();
+    let pixels = parts.next()?;
+    let (width, height) = THUMBNAIL;
+    if pixels.len() != width as usize * height as usize * 3 {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(pixels.len() / 3 * 4);
+    for pixel in pixels.as_chunks::<3>().0 {
+        rgba.extend_from_slice(pixel);
+        rgba.push(255);
+    }
+    // The ones that are still looked at are the last to be removed.
+    if let Ok(file) = fs::File::options().write(true).open(entry) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+    Some(Preview {
+        image: Handle::from_rgba(width, height, rgba),
+        info,
+        seconds,
+        size,
+    })
+}
+
+#[cfg(unix)]
+pub(super) fn local_day(unix_seconds: u64) -> (i32, u32, u32) {
+    let time = libc::time_t::try_from(unix_seconds).unwrap_or(0);
+    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut parts) }.is_null() {
+        return (1970, 1, 1);
+    }
+    (
+        parts.tm_year + 1900,
+        parts.tm_mon as u32 + 1,
+        parts.tm_mday as u32,
+    )
+}
+
+#[cfg(windows)]
+pub(super) fn local_day(unix_seconds: u64) -> (i32, u32, u32) {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // Windows counts 100 ns steps from 1601.
+    let ticks = unix_seconds
+        .saturating_add(11_644_473_600)
+        .saturating_mul(10_000_000);
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    if unsafe { FileTimeToSystemTime(&file, &mut utc) } == 0
+        || unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } == 0
+    {
+        return (1970, 1, 1);
+    }
+    (
+        i32::from(local.wYear),
+        u32::from(local.wMonth),
+        u32::from(local.wDay),
+    )
 }
 
 pub fn duration_ns(path: &Path) -> Result<u64, String> {
@@ -386,6 +558,11 @@ pub fn trash(
     check_file(dir, clip).map_err(|e| e.to_string())?;
     remove(&clip.path)
         .map_err(|e| format!("The clip was kept, moving it to the trash failed: {e}"))?;
+    // A trashed clip should not leave its picture behind.
+    if let Some(folder) = thumbnails_folder() {
+        let name = cache_name(clip.identity, clip.size, clip.modified_ns);
+        let _ = fs::remove_file(folder.join(name));
+    }
     let project = crate::studio::project_path(&clip.path);
     if project.exists() {
         // Left behind, the edits would apply to a later clip with the same name.
@@ -494,6 +671,41 @@ mod tests {
         assert_eq!(fs::read(dir.join("taken.mp4")).unwrap(), b"keep");
         fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn thumbnails_are_kept_up_to_a_limit() {
+        let folder = std::env::temp_dir().join(format!("lith-thumbs-test-{}", std::process::id()));
+        let (width, height) = THUMBNAIL;
+        let preview = Preview {
+            image: Handle::from_rgba(
+                width,
+                height,
+                [1, 2, 3, 255].repeat((width * height) as usize),
+            ),
+            info: "0:15, 1920×1080, H264".into(),
+            seconds: Some(15.5),
+            size: Some((1920, 1080)),
+        };
+        let [first, second] = ["a.v1", "b.v1"].map(|name| folder.join(name));
+        keep(&first, &preview, u64::MAX).unwrap();
+        let read = cached(&first).unwrap();
+        assert_eq!((read.seconds, read.size), (preview.seconds, preview.size));
+        assert_eq!(read.info, preview.info);
+        assert!(matches!((&read.image, &preview.image),
+            (Handle::Rgba { pixels: a, .. }, Handle::Rgba { pixels: b, .. }) if a == b));
+
+        // Room for one: the older one goes.
+        let one = fs::metadata(&first).unwrap().len();
+        let past = std::time::SystemTime::now() - Duration::from_secs(60);
+        let file = fs::File::options().write(true).open(&first).unwrap();
+        file.set_modified(past).unwrap();
+        keep(&second, &preview, one).unwrap();
+        assert!(!first.exists() && second.exists());
+
+        fs::write(&second, b"cut off").unwrap();
+        assert!(cached(&second).is_none());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn names_reject_paths_and_extensions() {
         assert!(valid_name("clip_01-test"));

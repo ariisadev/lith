@@ -7,14 +7,18 @@
 - Tray icon on Windows: closing the window keeps instant replay running, starting Lith again brings the window back, and the menu saves, records and quits.
 - Notifications on Windows when a replay is saved, and when recording stops while the window is closed.
 - Settings show Lith's version and can look for a newer stable or alpha version. Lith asks GitHub only when you press the button, and you download it yourself.
+- Search the library by name, game and date words such as "yesterday", "march" or "2026-12-30", and show only clips of today, this week or this month.
+- While choosing several clips, the arrow keys move between them and Space marks one.
 
 ### Changed
 
 - The tray says when Lith is closing and still finishes your recordings.
+- Thumbnails are kept on disk, up to 256 MB, so they show at once after a restart.
 
 ### Fixed
 
 - On Linux, taskbars could not tell which program Lith's window belongs to.
+- Lith no longer stalls for most of a second when thousands of clips are selected.
 
 ## 0.1.0-alpha.1 (not released yet)
 
