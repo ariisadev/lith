@@ -4,7 +4,7 @@ use super::{Shared, all_segments, export_segments, segment_number};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -16,6 +16,8 @@ const DONE: &str = "done.csv";
 /// The index of a folder whose good part is a clip already.
 const DAMAGED: &str = "damaged.csv";
 const TRACKS: &str = "tracks.txt";
+/// Ends the name of a segment that is still being copied.
+const PART: &str = ".part";
 /// Held while a Lith process owns the folder; the system releases it if the process dies.
 const LOCK: &str = "lock";
 /// Poll before the spare segments are usually needed by the replay buffer.
@@ -27,6 +29,8 @@ pub struct Recording {
     pub started: Instant,
     /// When the recording was asked to end.
     stop: Arc<OnceLock<Instant>>,
+    /// The last moments before the stop did not arrive in time.
+    pub short: Arc<AtomicBool>,
     worker: Option<JoinHandle<io::Result<Vec<PathBuf>>>>,
 }
 
@@ -44,12 +48,19 @@ impl Recording {
             .and_then(|(_, run, name, _)| Some((run, segment_number(&name)?)));
         let stop = Arc::new(OnceLock::new());
         let stopping = stop.clone();
+        let short = Arc::new(AtomicBool::new(false));
+        let shortened = short.clone();
         let worker = thread::Builder::new()
             .name("lith-recording".into())
-            .spawn(move || collect(&buffer, &output, &prefix, &shared, &stopping, last))?;
+            .spawn(move || {
+                collect(
+                    &buffer, &output, &prefix, &shared, &stopping, &shortened, last,
+                )
+            })?;
         Ok(Self {
             started: Instant::now(),
             stop,
+            short,
             worker: Some(worker),
         })
     }
@@ -88,6 +99,7 @@ fn collect(
     prefix: &str,
     shared: &Shared,
     stop: &OnceLock<Instant>,
+    short: &AtomicBool,
     mut last: Option<(PathBuf, u32)>,
 ) -> io::Result<Vec<PathBuf>> {
     let mut folders: Vec<Folder> = Vec::new();
@@ -175,8 +187,10 @@ fn collect(
                 folders.push(create_folder(output, series, &tracks.unwrap_or_default())?);
             }
             if let Some(folder) = folders.last() {
-                let mut target = File::create_new(folder.path.join(&name))?;
-                io::copy(&mut source, &mut target)?;
+                // Recovery trusts a file with the name of a segment.
+                let part = folder.path.join(format!("{name}{PART}"));
+                io::copy(&mut source, &mut File::create_new(&part)?)?;
+                fs::rename(&part, folder.path.join(&name))?;
                 staged += size;
                 // Listed only once complete, so recovery never sees a partial segment.
                 writeln!(
@@ -189,9 +203,7 @@ fn collect(
             }
         }
         if expired && !ended && !covered {
-            *shared.warning.lock().unwrap() = Some(
-                "The last moments of the recording may be missing: the encoder is too slow.".into(),
-            );
+            short.store(true, Ordering::Relaxed);
         }
         if ended || expired || covered {
             break;
@@ -367,6 +379,17 @@ fn clean(folder: &Path, lock: File) {
     };
     for (path, _) in &segments {
         let _ = fs::remove_file(path);
+    }
+    // What was being copied when the last Lith ended is listed nowhere.
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_suffix(PART))
+            .is_some_and(super::is_segment_name)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
     }
     for name in [TRACKS, DONE] {
         let _ = fs::remove_file(folder.join(name));

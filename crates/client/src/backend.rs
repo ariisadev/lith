@@ -1026,10 +1026,11 @@ fn finish_recording(
         status.note("Finishing recording…");
     }
     let finish = move || {
+        let short = recording.short.clone();
         let result = recording.finish();
         drop(recorder);
         let mut status = board.lock();
-        let (notice, alert) = match &result {
+        let (mut notice, alert) = match &result {
             Ok(clips) => {
                 status.last_export = clips.last().cloned();
                 status.export_revision = status.export_revision.wrapping_add(1);
@@ -1037,9 +1038,14 @@ fn finish_recording(
             }
             Err(error) => recording_over(Err(error.to_string()), early),
         };
-        match alert {
-            Some(_) => status.warn(notice),
-            None => status.note(notice),
+        let short = result.is_ok() && short.load(std::sync::atomic::Ordering::Relaxed);
+        if short {
+            notice += ", but the last moments may be missing because the encoder was too slow";
+        }
+        if short || alert.is_some() {
+            status.warn(notice);
+        } else {
+            status.note(notice);
         }
         alert
     };
@@ -1204,7 +1210,7 @@ async fn start_capture(
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e: io::Error| e.to_string())
+    .map_err(|e: std::io::Error| e.to_string())
 }
 
 /// Notice when screen sharing is ended from outside, such as in the desktop's panel.
