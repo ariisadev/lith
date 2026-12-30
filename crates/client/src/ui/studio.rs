@@ -1734,10 +1734,7 @@ impl App {
             // Only the name and the note give way when the window is narrow.
             container(
                 row![
-                    text(title)
-                        .size(style::SECTION)
-                        .font(style::STRONG)
-                        .wrapping(text::Wrapping::None),
+                    crate::ui::ellipsis::line(title, style::SECTION, style::STRONG),
                     saved.wrapping(text::Wrapping::None),
                 ]
                 .spacing(10)

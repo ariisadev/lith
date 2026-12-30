@@ -1,3 +1,4 @@
+use super::ellipsis;
 use super::motion::slide;
 use super::{App, Message, clip_name, library, library::Clip, style};
 use crate::desktop::Behavior;
@@ -291,16 +292,13 @@ impl App {
         if let Some(game) = clip.category.as_ref().filter(|game| **game != name) {
             words = format!("{game}, {words}");
         }
-        about = about.push(
-            text(words)
-                .size(if large { style::SMALL } else { style::TINY })
-                .wrapping(text::Wrapping::None),
-        );
+        about = about.push(ellipsis::line(
+            words,
+            if large { style::SMALL } else { style::TINY },
+            style::FONT,
+        ));
         let caption = column![
-            text(name)
-                .size(if large { 25.0 } else { 16.0 })
-                .font(style::STRONG)
-                .wrapping(text::Wrapping::None),
+            ellipsis::line(name, if large { 25.0 } else { 16.0 }, style::STRONG),
             about,
         ]
         .spacing(if large { 7 } else { 4 });
@@ -1022,10 +1020,7 @@ impl App {
                 let height = (card * 9.0 / 16.0).round();
                 let name = game.filter.to_string();
                 let about = column![
-                    text(name.clone())
-                        .size(22)
-                        .font(style::STRONG)
-                        .wrapping(text::Wrapping::None),
+                    ellipsis::line(name.clone(), 22.0, style::STRONG),
                     text(format!(
                         "{}, {}",
                         clip_count(game.count),

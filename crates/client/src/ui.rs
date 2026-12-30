@@ -1,6 +1,7 @@
 mod clips;
 mod controls;
 mod diagnostics;
+mod ellipsis;
 #[cfg(test)]
 mod harness;
 mod library;
@@ -2418,6 +2419,26 @@ mod tests {
         app.form = Form::from(&app.prefs);
         // A save from a settings page must not lose the excluded games.
         assert_eq!(app.form.preferences().unwrap().never_replay_for, ["570"]);
+    }
+
+    #[test]
+    fn a_long_name_ends_with_dots_inside_its_card() {
+        let mut app = app();
+        app.tab = Tab::Clips;
+        let name = "a very long name ".repeat(4);
+        app.clips = vec![Clip::at(&format!("/clips/{name}.mp4"))];
+        for (width, height) in [(640.0, 480.0), (1200.0, 760.0)] {
+            app.window = Size::new(width, height);
+            let view = app.view(window::Id::unique());
+            let seen = harness::Screen::new(view, width, height).seen();
+            let (shown, bounds) = seen
+                .texts
+                .iter()
+                .find(|(text, _)| text.starts_with("a very"))
+                .expect("the card's title");
+            assert!(shown.ends_with('…'), "{shown}");
+            assert!(bounds.x + bounds.width <= width, "{bounds:?}");
+        }
     }
 
     #[test]
