@@ -4,6 +4,7 @@ use super::motion::{Glide, SMOOTH};
 use super::{Message, style};
 use crate::studio::creative::Overlay;
 use crate::studio::edit::{self, Draft, Edge, Grip, Rules, span};
+use crate::studio::framing::{Framing, Layout};
 use crate::studio::{Project, TimelineClip};
 use iced::advanced::text::Paragraph as _;
 use iced::alignment::Vertical;
@@ -12,7 +13,7 @@ use iced::mouse;
 use iced::widget::canvas::{self, Event, Frame, Geometry, Image, Path, Stroke, Text};
 use iced::widget::image::Handle;
 use iced::widget::text::Alignment;
-use iced::widget::{column, stack};
+use iced::widget::{column, container, image as picture, responsive, space, stack};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, Vector, window};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1028,8 +1029,10 @@ pub struct Placement<'a> {
     pub project: &'a Project,
     pub playhead: u64,
     pub selected: Selected,
-    /// Width and height of the source video.
+    /// Width and height of the finished video.
     pub video: (u32, u32),
+    /// The video in another shape, where it can be dragged to the side that should be seen.
+    pub framing: Option<(Layout, Framing)>,
     /// Pictures that were loaded for overlays, with their width and height.
     pub pictures: &'a std::collections::HashMap<std::path::PathBuf, (Handle, u32, u32)>,
     /// Whether the video underneath already shows the overlays.
@@ -1044,6 +1047,8 @@ pub struct Placement<'a> {
 enum Grasp {
     /// An overlay, and where in it the pointer holds.
     Whole(usize, Vector),
+    /// The video itself, where the pointer took it and how it was framed then.
+    Picture { from: Point, x: u16, y: u16 },
     /// A corner of an overlay that had this size and place when it was picked up. The opposite
     /// corner stays where it is.
     Corner {
@@ -1103,12 +1108,24 @@ impl<'a> Placement<'a> {
         picture_area(size, self.video)
     }
 
+    /// How large one pixel of the finished video's text is shown.
+    fn text_scale(&self, video: Rectangle) -> f32 {
+        video.width.min(video.height) / self.video.0.min(self.video.1).max(1) as f32
+    }
+
+    /// The framing, if there is a side of the picture that dragging could bring into view.
+    fn pannable(&self) -> Option<(Layout, Framing)> {
+        self.framing.filter(|(layout, _)| {
+            self.editable
+                && (layout.from.width < layout.source.0 || layout.from.height < layout.source.1)
+        })
+    }
+
     /// Where an overlay lies, if it is shown at the playhead.
     fn area(&self, index: usize, video: Rectangle) -> Option<Rectangle> {
         let (start, end, x, y, size) = match self.project.creative.overlays.get(index)? {
             Overlay::Text(title) => {
-                let scale = video.height / self.video.1.max(1) as f32;
-                let font = f32::from(title.font_size) * scale;
+                let font = f32::from(title.font_size) * self.text_scale(video);
                 let size = measure(&title.text, font);
                 (title.start_ns, title.end_ns, title.x, title.y, size)
             }
@@ -1139,6 +1156,122 @@ impl<'a> Placement<'a> {
                 size,
             )
         })
+    }
+}
+
+/// Where the framing goes when the picture is dragged by `moved` on a video shown `width` wide.
+fn panned(layout: Layout, (x, y): (u16, u16), moved: Vector, width: f32) -> (u16, u16) {
+    let shown = width / layout.size.0.max(1) as f32;
+    let along = |part: u16, moved: f32, source: u32, from: u32, to: u32| {
+        let spare = source.saturating_sub(from);
+        if spare == 0 {
+            return part;
+        }
+        // Pulling the picture to the right brings what is on its left into view.
+        let pixels = moved / (shown * to as f32 / from.max(1) as f32);
+        let part = f32::from(part) - pixels / spare as f32 * 10_000.0;
+        part.clamp(0.0, 10_000.0).round() as u16
+    };
+    let Layout {
+        source, from, to, ..
+    } = layout;
+    (
+        along(x, moved.x, source.0, from.width, to.width),
+        along(y, moved.y, source.1, from.height, to.height),
+    )
+}
+
+/// The video as it lies in another shape, under the titles and pictures.
+pub struct Backdrop {
+    pub layout: Layout,
+    pub image: Handle,
+    /// Width and height of the video that the image shows, if it has black borders around it.
+    pub content: Option<(u32, u32)>,
+}
+
+impl Backdrop {
+    /// Laid out with widgets, because not every renderer clips a picture drawn on a canvas.
+    pub fn view<'a>(self) -> Element<'a, Message> {
+        responsive(move |stage| {
+            let (video, window, image) = self.places(stage);
+            let at = |area: Rectangle, content: Element<'a, Message>| {
+                container(container(content).width(area.width).height(area.height))
+                    .padding(iced::Padding::ZERO.top(area.y).left(area.x))
+            };
+            let black = container(space().width(Length::Fill).height(Length::Fill))
+                .style(|_| container::Style::default().background(Color::BLACK));
+            let mut layers = stack![at(video, black.into())]
+                .width(Length::Fill)
+                .height(Length::Fill);
+            if let (Some(seen), Handle::Rgba { width, .. }) =
+                (window.intersection(&image), &self.image)
+            {
+                // The part of the image that falls into the window, in its own pixels.
+                let pixel = image.width / (*width).max(1) as f32;
+                let region = Rectangle {
+                    x: ((seen.x - image.x) / pixel).round() as u32,
+                    y: ((seen.y - image.y) / pixel).round() as u32,
+                    width: (seen.width / pixel).round().max(1.0) as u32,
+                    height: (seen.height / pixel).round().max(1.0) as u32,
+                };
+                let picture = picture(self.image.clone())
+                    .crop(region)
+                    .content_fit(iced::ContentFit::Fill)
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+                // The software renderer clips a picture only to its layer, which a stack
+                // opens for all but its first child.
+                let clipped =
+                    stack![space().width(Length::Fill).height(Length::Fill), picture].clip(true);
+                layers = layers.push(at(seen, clipped.into()));
+            }
+            layers.into()
+        })
+        .into()
+    }
+
+    /// Where the finished video's black lies on a stage of this size, the part of it that shows
+    /// the source, and where the whole image goes so that just that part is seen.
+    fn places(&self, stage: Size) -> (Rectangle, Rectangle, Rectangle) {
+        let Layout {
+            source,
+            size,
+            from,
+            to,
+        } = self.layout;
+        let video = picture_area(stage, size);
+        let shown = video.width / size.0.max(1) as f32;
+        let window = Rectangle::new(
+            Point::new(video.x + to.x as f32 * shown, video.y + to.y as f32 * shown),
+            Size::new(to.width as f32 * shown, to.height as f32 * shown),
+        );
+        let across = window.width / from.width.max(1) as f32;
+        let down = window.height / from.height.max(1) as f32;
+        let whole = Rectangle::new(
+            Point::new(
+                window.x - from.x as f32 * across,
+                window.y - from.y as f32 * down,
+            ),
+            Size::new(source.0 as f32 * across, source.1 as f32 * down),
+        );
+        let Handle::Rgba { width, height, .. } = self.image else {
+            return (video, window, whole);
+        };
+        let Some(content) = self.content else {
+            return (video, window, whole);
+        };
+        // The video lies inside the source's shape, and inside the image, with borders in both.
+        let seen = picture_area(whole.size(), content);
+        let inside = picture_area(Size::new(width as f32, height as f32), content);
+        let scale = seen.width / inside.width.max(1.0);
+        let image = Rectangle::new(
+            Point::new(
+                whole.x + seen.x - inside.x * scale,
+                whole.y + seen.y - inside.y * scale,
+            ),
+            Size::new(width as f32 * scale, height as f32 * scale),
+        );
+        (video, window, image)
     }
 }
 
@@ -1234,10 +1367,16 @@ impl canvas::Program<Message> for Placement<'_> {
                     return Some(canvas::Action::capture());
                 }
                 // The overlay drawn last is on top.
-                let (index, area) = (0..self.project.creative.overlays.len())
+                let overlay = (0..self.project.creative.overlays.len())
                     .rev()
                     .filter_map(|index| Some((index, self.area(index, video)?)))
-                    .find(|(_, area)| area.expand(6.0).contains(at))?;
+                    .find(|(_, area)| area.expand(6.0).contains(at));
+                let Some((index, area)) = overlay else {
+                    let (_, framing) = self.pannable().filter(|_| video.contains(at))?;
+                    let (x, y) = (framing.x, framing.y);
+                    hold.grasp = Some(Grasp::Picture { from: at, x, y });
+                    return Some(canvas::Action::capture());
+                };
                 if self.editable {
                     hold.grasp = Some(Grasp::Whole(index, at - area.position()));
                 }
@@ -1247,6 +1386,11 @@ impl canvas::Program<Message> for Placement<'_> {
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let at = cursor.position()? - Vector::new(bounds.x, bounds.y);
                 let message = match hold.grasp? {
+                    Grasp::Picture { from, x, y } => {
+                        let (layout, _) = self.pannable()?;
+                        let (x, y) = panned(layout, (x, y), at - from, video.width);
+                        Message::StudioPan(x, y)
+                    }
                     Grasp::Whole(index, grip) => {
                         let mut to = at - grip;
                         hold.guides = (None, None);
@@ -1300,6 +1444,15 @@ impl canvas::Program<Message> for Placement<'_> {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let video = self.picture(bounds.size());
+        // The edge of the finished video, which black bars would hide on the black stage.
+        if self.framing.is_some() {
+            frame.stroke(
+                &Path::rectangle(video.position(), video.size()),
+                Stroke::default()
+                    .with_width(1.0)
+                    .with_color(style::on_picture(theme).scale_alpha(0.25)),
+            );
+        }
         frame.with_clip(video, |frame| {
             for (index, overlay) in self.project.creative.overlays.iter().enumerate() {
                 let Some(area) = self.area(index, video) else {
@@ -1311,9 +1464,7 @@ impl canvas::Program<Message> for Placement<'_> {
                         content: title.text.clone(),
                         position: area.position(),
                         color: Color::WHITE,
-                        size: (f32::from(title.font_size) * video.height
-                            / self.video.1.max(1) as f32)
-                            .into(),
+                        size: (f32::from(title.font_size) * self.text_scale(video)).into(),
                         font: style::FONT,
                         ..Text::default()
                     }),
@@ -1379,7 +1530,9 @@ impl canvas::Program<Message> for Placement<'_> {
             .position_in(bounds)
             .and_then(|at| self.corner(at, video));
         match hold.grasp.or(corner) {
-            Some(Grasp::Whole(..)) => return mouse::Interaction::Grabbing,
+            Some(Grasp::Whole(..) | Grasp::Picture { .. }) => {
+                return mouse::Interaction::Grabbing;
+            }
             Some(Grasp::Corner { right, bottom, .. }) => return resizing(right, bottom),
             None => {}
         }
@@ -1388,7 +1541,12 @@ impl canvas::Program<Message> for Placement<'_> {
                 .filter_map(|index| self.area(index, video))
                 .any(|area| area.expand(6.0).contains(at))
         });
-        if over {
+        if over
+            || (self.pannable().is_some()
+                && cursor
+                    .position_in(bounds)
+                    .is_some_and(|at| video.contains(at)))
+        {
             mouse::Interaction::Grab
         } else {
             mouse::Interaction::default()
@@ -1424,7 +1582,7 @@ pub fn heads<'a>(
     let mut names = column![iced::widget::space().height(RULER - LANE_GAP)].spacing(LANE_GAP);
     for lane in lanes(project) {
         names = names.push(
-            iced::widget::container(head(lane.kind))
+            container(head(lane.kind))
                 .width(Length::Fill)
                 .center_y(lane.height),
         );
@@ -1467,6 +1625,7 @@ mod tests {
                 })],
                 background_audio: None,
             },
+            framing: None,
         }
     }
 
@@ -1755,7 +1914,9 @@ mod tests {
             y: 2000,
             font_size: 60,
         })];
-        let exported = crate::studio::render(&project, &Default::default(), &|_| {}).unwrap();
+        let exported =
+            crate::studio::render(&project, Default::default(), &Default::default(), &|_| {})
+                .unwrap();
         let frame = |at: &str| {
             let path = exported.to_string_lossy();
             let args = ["-ss", at, "-i", &path, "-frames:v", "1", "-f", "rawvideo"];
@@ -1808,6 +1969,7 @@ mod tests {
             playhead: 2 * S,
             selected: Selected::Part(0),
             video: (1000, 1000),
+            framing: None,
             pictures: &Default::default(),
             rendered: false,
             editable: true,
@@ -1821,6 +1983,34 @@ mod tests {
             ..placement
         };
         assert!(hidden.area(0, video).is_none());
+    }
+
+    #[test]
+    fn dragging_and_the_backdrop_follow_the_framing() {
+        use crate::studio::framing::{Aspect, layout};
+        let framing = Framing::new(Aspect::Tall);
+        let tall = layout((1920, 1080), Some(framing), None);
+        // Shown at half size, a drag to the right shows more of the left, up to the end.
+        let (x, y) = panned(tall, (5000, 5000), Vector::new(100.0, 40.0), 540.0);
+        assert!(x < 5000 && y == 5000, "{x} {y}");
+        assert_eq!(
+            panned(tall, (5000, 5000), Vector::new(900.0, 0.0), 540.0).0,
+            0
+        );
+        // The preview shows exactly the part that FFmpeg crops.
+        let backdrop = Backdrop {
+            layout: tall,
+            image: Handle::from_rgba(1280, 720, vec![0; 1280 * 720 * 4]),
+            content: Some((1920, 1080)),
+        };
+        let (video, window, image) = backdrop.places(Size::new(1080.0, 960.0));
+        assert_eq!((video.x, video.width, video.height), (270.0, 540.0, 960.0));
+        assert_eq!(window, video);
+        let seen = |at: f32| (at - image.x) / image.width * 1920.0;
+        assert!((seen(window.x) - tall.from.x as f32).abs() < 0.5);
+        assert!(
+            (seen(window.x + window.width) - (tall.from.x + tall.from.width) as f32).abs() < 0.5
+        );
     }
 
     #[test]

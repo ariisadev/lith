@@ -4,6 +4,7 @@
 
 ### Added
 
+- Studio exports in other shapes: 9:16, 1:1 and 16:9, filled with zoom and position or fitted between black bars, in a chosen size and quality. A project that uses a shape cannot be opened by an older Lith.
 - A running Studio export can be cancelled, and a failed one says what FFmpeg reported.
 - Tray icon on Windows: closing the window keeps instant replay running, starting Lith again brings the window back, and the menu saves, records and quits.
 - Notifications on Windows when a replay is saved, and when recording stops while the window is closed.

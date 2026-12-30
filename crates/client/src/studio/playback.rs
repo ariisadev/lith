@@ -586,7 +586,7 @@ fn probe(file: &Path) -> Result<(u32, u32, bool, Duration), String> {
     if width == 0
         || height == 0
         || width > 640
-        || height > 360
+        || height > 640
         || !duration.is_finite()
         || duration <= 0.0
     {

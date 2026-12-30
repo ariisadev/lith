@@ -605,6 +605,7 @@ mod tests {
                     fade_out_ns: 0,
                 }),
             },
+            framing: None,
         }
     }
 

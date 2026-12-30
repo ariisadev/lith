@@ -2,11 +2,14 @@
 
 use super::controls::button;
 use super::motion::slide;
-use super::timeline::{self, LAST_FRAME, LaneKind, Placement, Selected, Timeline, precise};
+use super::timeline::{
+    self, Backdrop, LAST_FRAME, LaneKind, Placement, Selected, Timeline, precise,
+};
 use super::{App, Message, Tab, blocking, clips, library, style};
 use crate::desktop::{self, FileKind};
 use crate::studio::creative::{BackgroundAudio, ImageOverlay, Overlay, TextOverlay};
 use crate::studio::edit::{Draft, History};
+use crate::studio::framing::{self, Aspect, Export, Framing, Layout, Quality};
 use crate::studio::playback::{PreviewPlayer, PreviewState};
 use crate::studio::{Extra, Project, TimelineClip, WAVEFORM_HEIGHT, WAVEFORM_WIDTH};
 use iced::advanced::widget::operation::{Outcome, Scrollable};
@@ -103,6 +106,10 @@ pub(super) enum Change {
     Volume(u8),
     FadeIn(u64),
     FadeOut(u64),
+    /// Zoom and position of the picture in another shape.
+    Zoom(u16),
+    Across(u16),
+    Down(u16),
 }
 
 /// Film frames, the loudness of each sound track, and why a loudness is missing.
@@ -188,6 +195,9 @@ pub(super) struct Studio {
     exported: Option<PathBuf>,
     /// Stops the running export.
     cancel: Arc<AtomicBool>,
+    export: Export,
+    /// Whether the inspector shows the shape and size instead of what is selected.
+    pub format_open: bool,
 }
 
 impl Default for Studio {
@@ -235,6 +245,8 @@ impl Default for Studio {
             progress: None,
             exported: None,
             cancel: Arc::default(),
+            export: Export::default(),
+            format_open: false,
         }
     }
 }
@@ -318,6 +330,12 @@ impl Studio {
     /// Width and height of the video itself.
     fn video(&self) -> (u32, u32) {
         self.size.unwrap_or((1920, 1080))
+    }
+
+    /// The finished video at its full size: how it is cut out of the clip.
+    fn frame(&self) -> Layout {
+        let framing = self.shown().and_then(|project| project.framing);
+        framing::layout(self.video(), framing, None)
     }
 
     pub fn stop(&mut self) {
@@ -716,6 +734,7 @@ impl App {
                         opened: app.studio.opened + 1,
                         generation: app.studio.generation + 1,
                         player_generation: app.studio.player_generation,
+                        export: app.studio.export,
                         ..Studio::default()
                     };
                     app.show_tab(Tab::Studio);
@@ -793,17 +812,20 @@ impl App {
                 self.studio.playhead = time.min(last);
                 self.studio.seeking = true;
                 if let Some(selected) = select {
+                    self.studio.format_open = false;
                     self.studio.also.clear();
                     self.studio.selected = selected;
                 }
             }
             Message::StudioSelect(selected) => {
+                self.studio.format_open = false;
                 self.studio.also.clear();
                 self.studio.typed = None;
                 self.studio.selected = selected;
             }
             Message::StudioAlso(target) => {
                 let studio = &mut self.studio;
+                studio.format_open = false;
                 if let Some(index) = studio.also.iter().position(|other| *other == target) {
                     studio.also.remove(index);
                 } else if studio.selected != target {
@@ -817,6 +839,7 @@ impl App {
                 }
             }
             Message::StudioClick(selected, time) => {
+                self.studio.format_open = false;
                 self.studio.also.clear();
                 self.studio.typed = None;
                 self.studio.selected = selected;
@@ -929,7 +952,7 @@ impl App {
                 } else if let Some(bounds) = places.stage
                     && bounds.contains(point)
                 {
-                    let video = timeline::picture_area(bounds.size(), self.studio.video());
+                    let video = timeline::picture_area(bounds.size(), self.studio.frame().size);
                     let part = |at: f32, length: f32| {
                         // The pointer holds the middle of a picture, a quarter of the video wide.
                         ((at / length - 0.125).clamp(0.0, 0.75) * 10_000.0) as u16
@@ -1321,6 +1344,26 @@ impl App {
                 });
             }
             Message::StudioPlaced => self.studio.history.settle(),
+            Message::StudioFormat => self.studio.format_open = !self.studio.format_open,
+            Message::StudioFraming(framing) => {
+                let selected = self.studio.selected;
+                return self.edit_project(|project| {
+                    project.framing = framing;
+                    Ok(selected)
+                });
+            }
+            Message::StudioPan(x, y) if self.studio.progress.is_none() => {
+                // One drag is one step to undo.
+                let moving = std::mem::discriminant(&Change::Across(0));
+                let selected = self.studio.selected;
+                return self.change(selected, moving, |project| {
+                    if let Some(framing) = &mut project.framing {
+                        (framing.x, framing.y) = (x, y);
+                    }
+                });
+            }
+            Message::StudioExport(export) => self.studio.export = export,
+            Message::StudioCancel => self.studio.cancel.store(true, Ordering::Relaxed),
             Message::StudioChange(change) if self.studio.progress.is_none() => {
                 let selected = self.studio.selected;
                 let height = self.studio.video().1;
@@ -1339,10 +1382,11 @@ impl App {
                 });
             }
             Message::StudioAdd(Adding::Text) => {
-                let (width, height) = self.studio.video();
+                self.studio.format_open = false;
+                let (width, height) = self.studio.frame().size;
                 let (now, words) = (self.studio.playhead, "Your text");
                 return self.edit_project(|project| {
-                    let font_size = (height * 9 / 100).clamp(12, 512) as u16;
+                    let font_size = (height.min(width) * 9 / 100).clamp(12, 512) as u16;
                     let length = timeline::measure(words, f32::from(font_size)).width;
                     let left = (1.0 - length / width as f32).max(0.0) / 2.0;
                     let end = project.timeline_duration_ns();
@@ -1361,6 +1405,7 @@ impl App {
                 });
             }
             Message::StudioAdd(adding) => {
+                self.studio.format_open = false;
                 let kind = match adding {
                     Adding::Video => FileKind::Video,
                     Adding::Picture => FileKind::Picture,
@@ -1442,7 +1487,6 @@ impl App {
                 }
                 return self.update(Message::ActionDone(result));
             }
-            Message::StudioCancel => self.studio.cancel.store(true, Ordering::Relaxed),
             Message::StudioRender if self.studio.progress.is_none() => {
                 let Some(project) = self.studio.project.clone() else {
                     return Task::none();
@@ -1452,9 +1496,10 @@ impl App {
                 self.studio.progress = Some(progress.clone());
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.studio.cancel = cancel.clone();
+                let export = self.studio.export;
                 return blocking(
                     move || {
-                        crate::studio::render(&project, &cancel, &|percent| {
+                        crate::studio::render(&project, export, &cancel, &|percent| {
                             *progress.lock().unwrap() = percent
                         })
                     },
@@ -1545,6 +1590,7 @@ impl App {
             .style(style::stage);
         // What it shows slides in whenever something else is selected.
         let kind = match self.studio.selected() {
+            _ if self.studio.format_open => 3,
             Selected::Part(_) => 0,
             Selected::Sound(_) => 1,
             Selected::Overlay(index) => 8 + index as u64,
@@ -1636,6 +1682,17 @@ impl App {
                     .on_press(Message::Open(path.clone())),
             );
         }
+        header = header.push(
+            style::action(
+                "Format",
+                if self.studio.format_open {
+                    style::chosen
+                } else {
+                    style::secondary
+                },
+            )
+            .on_press(Message::StudioFormat),
+        );
         header
             .push(if let Some(progress) = &self.studio.progress {
                 let percent = *progress.lock().unwrap();
@@ -1697,11 +1754,22 @@ impl App {
             (None, None) if studio.part().is_none() => space().into(),
             (None, None) => message("Loading picture…".into()),
         };
+        // The prepared video is framed already, so only the plain frame is cut here.
+        let picture: Element<'_, Message> = match (project.framing, &studio.preview) {
+            (Some(_), Some(Ok(preview))) if frame.is_none() => Backdrop {
+                layout: studio.frame(),
+                image: preview.image.clone(),
+                content: preview.size,
+            }
+            .view(),
+            _ => picture,
+        };
         let placement = Placement {
             project,
             playhead: studio.playhead,
             selected: studio.selected(),
-            video: studio.video(),
+            video: studio.frame().size,
+            framing: project.framing.map(|framing| (studio.frame(), framing)),
             pictures: &studio.pictures,
             rendered: frame.is_some(),
             editable: studio.progress.is_none(),
@@ -2110,6 +2178,102 @@ impl App {
                 .on_press_maybe(idle.then_some(Message::StudioDelete))
         };
         let seconds = |ns: u64| ns as f64 / 1e9;
+        if self.studio.format_open {
+            let export = self.studio.export;
+            let framing = project.framing;
+            let (width, height) = framing::layout(self.studio.video(), framing, export.size).size;
+            let mut panel = column![
+                heading("Format".into(), "For the whole video.".into()),
+                style::segments(
+                    [
+                        ("Original", None),
+                        ("9:16", Some(Aspect::Tall)),
+                        ("1:1", Some(Aspect::Square)),
+                        ("16:9", Some(Aspect::Wide)),
+                    ],
+                    &framing.map(|framing| framing.aspect),
+                    move |aspect: Option<Aspect>| {
+                        Message::StudioFraming(aspect.map(|aspect| Framing {
+                            aspect,
+                            ..framing.unwrap_or_else(|| Framing::new(aspect))
+                        }))
+                    },
+                ),
+            ]
+            .spacing(18);
+            if let Some(framing) = framing {
+                panel = panel.push(style::segments(
+                    [("Fill", false), ("Fit", true)],
+                    &framing.fit,
+                    move |fit| Message::StudioFraming(Some(Framing { fit, ..framing })),
+                ));
+                if !framing.fit {
+                    let layout = self.studio.frame();
+                    panel = panel.push(slider(
+                        "Zoom",
+                        format!("{:.1}\u{d7}", f32::from(framing.zoom) / 100.0),
+                        100.0..=f32::from(framing::MAX_ZOOM),
+                        f32::from(framing.zoom),
+                        |value| Change::Zoom(value as u16),
+                    ));
+                    if layout.from.width < layout.source.0 {
+                        panel = panel.push(slider(
+                            "Left to right",
+                            format!("{}%", framing.x / 100),
+                            0.0..=100.0,
+                            f32::from(framing.x) / 100.0,
+                            |value| Change::Across((value * 100.0) as u16),
+                        ));
+                    }
+                    if layout.from.height < layout.source.1 {
+                        panel = panel.push(slider(
+                            "Top to bottom",
+                            format!("{}%", framing.y / 100),
+                            0.0..=100.0,
+                            f32::from(framing.y) / 100.0,
+                            |value| Change::Down((value * 100.0) as u16),
+                        ));
+                    }
+                    panel = panel.push(style::note("You can also drag the picture."));
+                }
+            }
+            let label = |words| text(words).size(style::SMALL);
+            return panel
+                .push(style::line())
+                .push(
+                    column![
+                        label("Export size"),
+                        style::segments(
+                            [
+                                ("Original", None),
+                                ("1080p", Some(1080)),
+                                ("720p", Some(720)),
+                            ],
+                            &export.size,
+                            move |size| Message::StudioExport(Export { size, ..export }),
+                        ),
+                        style::note(format!("{width} \u{d7} {height} pixels")),
+                    ]
+                    .spacing(6),
+                )
+                .push(
+                    column![
+                        label("Quality"),
+                        style::segments(
+                            [
+                                ("Small", Quality::Small),
+                                ("Good", Quality::Good),
+                                ("Best", Quality::Best),
+                            ],
+                            &export.quality,
+                            move |quality| Message::StudioExport(Export { quality, ..export }),
+                        ),
+                        style::note("Better quality makes a larger file."),
+                    ]
+                    .spacing(6),
+                )
+                .into();
+        }
         if !self.studio.also.is_empty() {
             return column![
                 heading(
@@ -2330,6 +2494,14 @@ impl App {
 }
 
 fn apply(project: &mut Project, selected: Selected, change: Change, video_height: u32) {
+    if let Some(framing) = &mut project.framing {
+        match change {
+            Change::Zoom(zoom) => framing.zoom = zoom.clamp(100, framing::MAX_ZOOM),
+            Change::Across(x) => framing.x = x.min(10_000),
+            Change::Down(y) => framing.y = y.min(10_000),
+            _ => {}
+        }
+    }
     let creative = &mut project.creative;
     match selected {
         Selected::Sound(stream) => {
