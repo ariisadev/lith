@@ -2082,6 +2082,7 @@ dependencies = [
  "unicode-segmentation",
  "wayland-client",
  "wayland-server",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "winresource",
 ]

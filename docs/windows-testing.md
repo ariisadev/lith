@@ -26,7 +26,7 @@ Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
 
 - [ ] In PowerShell run `Get-Command ffmpeg`. **Expected:** "not recognized". If FFmpeg is found, note it; the next step must still name Lith's own copy.
 - [ ] In the `Lith` folder run `./lith-client.exe --check | Out-String`. **Expected:** both `ffmpeg` and `ffprobe` paths are inside `Lith\ffmpeg`, and a line says `Encoders: Software works, Automatic uses Software`. Below it, `AMF` should work on your Radeon.
-- [ ] Double-click `lith-client.exe`. Windows may warn about an unknown publisher. **Expected:** the Lith window opens, with no console window.
+- [ ] Double-click `lith-client.exe`. Windows may warn about an unknown publisher. **Expected:** the Lith window opens, with no console window. Its logo, two dark parts beside a grey band on an ivory tile, is on `lith-client.exe`, in the title bar, on the taskbar and in Alt+Tab, and Lith is in the Start menu.
 
 ### Instant replay
 

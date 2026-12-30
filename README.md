@@ -33,7 +33,7 @@
 <p align="center"><sub>The real interface. The footage and games in these pictures are made up.</sub></p>
 
 > [!WARNING]
-> **Lith is an alpha and has no release yet.** You build it yourself. It passes its automated tests, but real desktops, games and Windows PCs still need testing. See [what has been tested](#what-has-been-tested).
+> **Lith is an alpha.** Expect bugs, and do not rely on it for footage you cannot lose. It passes its automated tests, but real desktops, games and Windows PCs still need testing. See [what has been tested](#what-has-been-tested).
 
 ## How it works
 
@@ -45,11 +45,18 @@ Lith aims to be a local alternative to Medal and NVIDIA ShadowPlay. It does not 
 
 ## Install
 
-There are no downloads yet. Both versions are built from source with a current stable [Rust toolchain](https://rustup.rs).
+Download the newest version from the [releases page](https://github.com/ariisadev/lith/releases), and compare it with its `SHA256SUMS` file.
+
+- **Linux:** extract `lith-linux-x86_64.tar.gz` and run `./lith/packaging/install.sh`. See below for what Lith needs.
+- **Windows (experimental):** extract the whole `lith-windows-x64.zip` and run `lith-client.exe`. FFmpeg is included. Windows may warn that the publisher is unknown. Nobody has tested it with a real game yet.
+
+Lith adds itself to your application menu, or to the Start menu, when it first runs. If you delete that entry, it stays away.
+
+You can also build both versions yourself with a current stable [Rust toolchain](https://rustup.rs):
 
 ### Linux
 
-You need a Wayland desktop with screen sharing support, PipeWire, and FFmpeg with `libx264`.
+Lith needs a Wayland desktop with screen sharing support, PipeWire, and FFmpeg with `libx264`. To build it:
 
 ```sh
 git clone https://github.com/ariisadev/lith.git

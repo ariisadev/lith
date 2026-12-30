@@ -129,4 +129,9 @@ elif [ "$(cat "$data/seeded")" != "$demo" ]; then
     printf '%s\n' "$demo" > "$data/seeded"
 fi
 
+# Lith adds itself to the application menu once, and again if the program in this note is gone.
+# The demo leaves your menu alone, so the note names something that never is.
+mkdir -p "$data/state/lith"
+printf / > "$data/state/lith/in-menu"
+
 exec "$demo/lith-client" "$@"

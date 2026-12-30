@@ -8,6 +8,7 @@ mod drops;
 mod encoder;
 mod game_detection;
 mod hotkey;
+mod menu;
 mod platform;
 mod recorder;
 mod smart_export;
@@ -70,6 +71,7 @@ fn main() -> iced::Result {
     let Some(lock) = claim_instance() else {
         return Ok(());
     };
+    menu::add();
     let (sender, receiver) = mpsc::unbounded_channel();
     let board = Arc::new(Board::new(Status {
         state: "Stopped".into(),

@@ -7,20 +7,23 @@ This is a first alpha. Expect bugs, and do not rely on it for footage you cannot
 ## What it does
 
 - Instant replay of the last 2 seconds to 10 minutes (high quality settings can shorten long ones), and continuous recording.
+- Footage survives a full disk, and a recording that a crash or a power cut interrupted becomes a clip on the next start.
 - Desktop sound and microphone.
 - A clip library with favorites and games, and smaller copies for sites with size limits.
 - Studio: cut clips and add text, pictures and music.
 
 ## Downloads
 
-- **Linux:** needs a Wayland desktop with screen sharing, PipeWire, and FFmpeg with `libx264`. Built on Ubuntu 24.04, so older systems may not run it. Extract it and run `./lith/packaging/install.sh`.
-- **Windows:** extract the whole ZIP and run `lith-client.exe`. FFmpeg is included. Windows may warn that the publisher is unknown.
+- **Linux:** needs a Wayland desktop with screen sharing, PipeWire, and FFmpeg with `libx264`. Built on Ubuntu 24.04, so older systems may not run it. Extract it and run `./lith/packaging/install.sh`, or start `./lith/target/release/lith-client` without installing it.
+- **Windows (experimental):** extract the whole ZIP and run `lith-client.exe`. FFmpeg is included. Windows may warn that the publisher is unknown.
+
+Lith adds itself to your application menu, or to the Start menu, when it first runs. If you delete that entry, it stays away.
 
 Compare each download with its `SHA256SUMS` file.
 
 ## Known limits
 
-- The Windows version is early and has no tray: closing the window quits Lith.
+- **The Windows version is experimental.** It starts and passes its tests on Windows, but nobody has recorded a real game with it yet. Sound may crackle while a replay is saved; please report it if it does. It has no tray: closing the window quits Lith.
 - On Windows, AMD and Intel graphics cannot encode, so the processor does. NVIDIA encoding has not been tested on a real card.
 - Lith records one screen at a time. On Windows it is the main one.
 - Clip lengths are approximate, because footage is stored in pieces of about two seconds.

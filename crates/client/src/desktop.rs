@@ -498,12 +498,13 @@ fn set_login_program(name: &str, enabled: bool) -> Result<(), String> {
     }
 }
 
+/// A program's path as it stands between quotes in the Exec line of a desktop entry.
 #[cfg(target_os = "linux")]
-fn login_entry(program: &Path) -> std::io::Result<String> {
+pub fn quoted(program: &Path) -> std::io::Result<String> {
     let program = program
         .to_str()
         .filter(|path| !path.contains(['\n', '\r']))
-        .ok_or_else(|| std::io::Error::other("Lith's path cannot be written to a login entry"))?;
+        .ok_or_else(|| std::io::Error::other("Lith's path cannot be written to a desktop entry"))?;
     let mut quoted = String::new();
     for character in program.chars() {
         match character {
@@ -517,6 +518,12 @@ fn login_entry(program: &Path) -> std::io::Result<String> {
             _ => quoted.push(character),
         }
     }
+    Ok(quoted)
+}
+
+#[cfg(target_os = "linux")]
+fn login_entry(program: &Path) -> std::io::Result<String> {
+    let quoted = quoted(program)?;
     Ok(format!(
         "[Desktop Entry]\nType=Application\nName=Lith\nComment=Save instant replay clips\nExec=\"{quoted}\" --background\nIcon=org.lith.Client\nTerminal=false\n"
     ))

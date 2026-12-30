@@ -170,13 +170,18 @@ impl ksni::Tray for Tray {
         } else {
             "org.lith.Client-live-symbolic"
         };
-        let installed = std::env::current_exe().is_ok_and(|program| {
-            let prefix = program.parent().and_then(std::path::Path::parent);
-            prefix.is_some_and(|prefix| {
-                let icons = prefix.join("share/icons/hicolor/symbolic/apps");
+        let program = std::env::current_exe().ok();
+        let prefix = program
+            .as_deref()
+            .and_then(|program| program.parent()?.parent());
+        let installed = prefix
+            .map(|prefix| prefix.join("share"))
+            .into_iter()
+            .chain(crate::menu::place())
+            .any(|share| {
+                let icons = share.join("icons/hicolor/symbolic/apps");
                 icons.join(format!("{name}.svg")).exists()
-            })
-        });
+            });
         // Without one, desktops take the picture below.
         if installed {
             name.into()
