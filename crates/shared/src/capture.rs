@@ -131,6 +131,14 @@ impl FrameGate {
         }
     }
 
+    /// Give the memory of spare pictures back once recording has ended.
+    pub fn free_spares(&self) {
+        self.spare
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     /// Whether the screen is larger than what is delivered.
     pub fn halved(&self) -> bool {
         self.halved.load(Ordering::Relaxed)
@@ -343,6 +351,8 @@ mod tests {
         let many: Vec<_> = (0..9).map(|_| packed(0, 8).unwrap()).collect();
         drop(many);
         assert_eq!(gate.spare.lock().unwrap().len(), SPARES);
+        gate.free_spares();
+        assert!(gate.spare.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -637,6 +637,9 @@ struct RecordingProcess {
     /// the next one has pushed it out, or until FFmpeg is gone.
     #[cfg(unix)]
     lent: Option<Arc<Frame>>,
+    /// The one before a picture that could not be written completely.
+    #[cfg(unix)]
+    failed: Option<Arc<Frame>>,
     #[cfg(windows)]
     input: Option<FrameInput>,
 }
@@ -655,6 +658,8 @@ impl RecordingProcess {
             child: EncoderProcess(child),
             #[cfg(unix)]
             lent: None,
+            #[cfg(unix)]
+            failed: None,
             #[cfg(windows)]
             input: Some(input),
         }
@@ -663,9 +668,13 @@ impl RecordingProcess {
     fn write(&mut self, frame: &Arc<Frame>, stop: &AtomicBool) -> io::Result<()> {
         #[cfg(unix)]
         {
-            write_frame(&mut self.child.0, frame, stop)?;
-            self.lent = Some(frame.clone());
-            Ok(())
+            // Kept from its first byte on: a write that fails can leave a part of it in the pipe.
+            let before = self.lent.replace(frame.clone());
+            let result = write_frame(&mut self.child.0, frame, stop);
+            if result.is_err() {
+                self.failed = before;
+            }
+            result
         }
         #[cfg(windows)]
         {
@@ -1467,6 +1476,7 @@ fn writer(
             let mut report = shared.report.lock().unwrap();
             report.encoder = describe_encoder(&selected, &plan, picture);
             report.plan = Some(plan.clone());
+            report.series = series;
             report.audio = inputs.describe(&settings);
             report.audio_tracks.insert(series, current.clone());
         }
@@ -1879,8 +1889,9 @@ pub struct BufferReport {
     /// Negotiated capture size and pixel format.
     pub source: String,
     format: Option<Format>,
-    /// How the last encoder run was encoded.
+    /// How the last encoder run was encoded, and its series. There may be no index for it yet.
     plan: Option<Plan>,
+    series: u32,
     pub written: u64,
     run_written: u64,
     pub dropped: u64,
@@ -1981,6 +1992,8 @@ impl FfmpegRecorder {
             )
         };
         let old = buffer.report.clone();
+        // A run that ended before its first picture left no index, but its settings are known.
+        let series = series.max(old.series);
         let resumed = if same(&settings) == same(&buffer.settings) {
             Resumed {
                 series,
@@ -2004,6 +2017,8 @@ impl FfmpegRecorder {
             bytes: old.bytes,
             source: old.source,
             format: old.format,
+            series: resumed.series,
+            plan: resumed.plan.clone(),
             ..BufferReport::default()
         };
         let gate = buffer.gate.clone();
