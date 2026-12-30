@@ -136,6 +136,25 @@ type AfterSave = (
     Box<dyn FnOnce(&mut App) -> Task<Message> + Send>,
 );
 
+/// A running export. It outlives the clip it came from, so the app keeps it.
+pub(super) struct ExportJob {
+    id: u64,
+    pub(super) media: PathBuf,
+    pub(super) progress: Arc<Mutex<u32>>,
+    /// Stops it.
+    cancel: Arc<AtomicBool>,
+}
+
+impl ExportJob {
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
 /// Everything Studio keeps while a clip is open.
 pub(super) struct Studio {
     pub project: Option<Project>,
@@ -193,9 +212,8 @@ pub(super) struct Studio {
     save_error: Option<String>,
     pub progress: Option<Arc<Mutex<u32>>>,
     exported: Option<PathBuf>,
-    /// Stops the running export.
-    cancel: Arc<AtomicBool>,
-    export: Export,
+    /// Stops the playback that is being prepared.
+    preview_cancel: Arc<AtomicBool>,
     /// Whether the inspector shows the shape and size instead of what is selected.
     pub format_open: bool,
 }
@@ -244,8 +262,7 @@ impl Default for Studio {
             save_error: None,
             progress: None,
             exported: None,
-            cancel: Arc::default(),
-            export: Export::default(),
+            preview_cancel: Arc::default(),
             format_open: false,
         }
     }
@@ -294,6 +311,12 @@ impl Studio {
 
     /// The nearest picture of the film strip, until the exact frame is decoded.
     fn rough(&self, clip: &TimelineClip, source_ns: u64) -> Option<library::Preview> {
+        // The strip is cut to 16:9. Of any other video it shows too little, and in another shape
+        // the picture would jump between two crops. The last exact frame stays instead.
+        let framed = self.shown()?.framing.is_some();
+        if !framing::is_wide(self.video()) || framed && clip.extra.is_some() {
+            return None;
+        }
         let film = match &clip.extra {
             None => &self.film,
             Some(extra) => &self.extras.get(&extra.path)?.0,
@@ -342,6 +365,8 @@ impl Studio {
         self.player_generation += 1;
         self.prepare_again = false;
         self.wanted = false;
+        // Nobody will watch what is being prepared.
+        self.preview_cancel.store(true, Ordering::Relaxed);
         if let Some(path) = self.ready.take() {
             let _ = std::fs::remove_file(path);
         }
@@ -360,6 +385,12 @@ impl Studio {
 
     pub(super) fn finishing_save(&self) -> bool {
         self.after_save.is_some() || self.quitting || self.trashing
+    }
+
+    /// Nothing new is started while the last work is being finished.
+    pub(super) fn quit_when_done(&mut self) {
+        self.after_save = None;
+        self.quitting = true;
     }
 
     pub(super) fn defer_quit(&mut self) -> bool {
@@ -706,6 +737,9 @@ impl App {
     /// Render the timeline with everything on it, so that it can be played.
     fn prepare_playback(&mut self) -> Task<Message> {
         let studio = &mut self.studio;
+        if studio.quitting {
+            return Task::none();
+        }
         if studio.preparing {
             studio.prepare_again = true;
             return Task::none();
@@ -715,10 +749,13 @@ impl App {
         };
         studio.prepare_again = false;
         studio.preparing = true;
+        self.preview_renders += 1;
         let generation = studio.player_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        studio.preview_cancel = cancel.clone();
         let cache_dir = std::env::temp_dir().join(format!("lith-preview-{}", std::process::id()));
         blocking(
-            move || crate::studio::render_preview(&project, &cache_dir),
+            move || crate::studio::render_preview(&project, &cache_dir, &cancel),
             move |result| Message::StudioPreviewRendered(generation, result),
         )
     }
@@ -734,7 +771,6 @@ impl App {
                         opened: app.studio.opened + 1,
                         generation: app.studio.generation + 1,
                         player_generation: app.studio.player_generation,
-                        export: app.studio.export,
                         ..Studio::default()
                     };
                     app.show_tab(Tab::Studio);
@@ -773,6 +809,10 @@ impl App {
                                 move |result| Message::StudioMusic(opened, None, result),
                             ));
                         }
+                        let exporting = self.export.as_ref();
+                        self.studio.progress = exporting
+                            .filter(|job| job.media == project.media)
+                            .map(|job| job.progress.clone());
                         self.studio.kept = Some(project.clone());
                         self.studio.project = Some(project);
                         self.studio.preview = preview;
@@ -1164,6 +1204,13 @@ impl App {
             }
             Message::StudioPreviewRendered(generation, result) => {
                 self.studio.preparing = false;
+                self.preview_renders = self.preview_renders.saturating_sub(1);
+                if self.studio.quitting {
+                    if let Ok(path) = result {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return self.quit();
+                }
                 if generation == self.studio.player_generation {
                     self.studio.prepare_again = false;
                     match result {
@@ -1362,8 +1409,16 @@ impl App {
                     }
                 });
             }
-            Message::StudioExport(export) => self.studio.export = export,
-            Message::StudioCancel => self.studio.cancel.store(true, Ordering::Relaxed),
+            Message::StudioExport(export) => {
+                if let Some(project) = &mut self.studio.project {
+                    project.export = export;
+                }
+            }
+            Message::StudioCancel => {
+                if let Some(job) = &self.export {
+                    job.cancel();
+                }
+            }
             Message::StudioChange(change) if self.studio.progress.is_none() => {
                 let selected = self.studio.selected;
                 let height = self.studio.video().1;
@@ -1487,7 +1542,7 @@ impl App {
                 }
                 return self.update(Message::ActionDone(result));
             }
-            Message::StudioRender if self.studio.progress.is_none() => {
+            Message::StudioRender if self.export.is_none() && !self.studio.finishing_save() => {
                 let Some(project) = self.studio.project.clone() else {
                     return Task::none();
                 };
@@ -1495,30 +1550,53 @@ impl App {
                 let progress = Arc::new(Mutex::new(0));
                 self.studio.progress = Some(progress.clone());
                 let cancel = Arc::new(AtomicBool::new(false));
-                self.studio.cancel = cancel.clone();
-                let export = self.studio.export;
+                self.exports += 1;
+                let id = self.exports;
+                self.export = Some(ExportJob {
+                    id,
+                    media: project.media.clone(),
+                    progress: progress.clone(),
+                    cancel: cancel.clone(),
+                });
+                let export = project.export;
                 return blocking(
                     move || {
                         crate::studio::render(&project, export, &cancel, &|percent| {
                             *progress.lock().unwrap() = percent
                         })
                     },
-                    Message::StudioRendered,
+                    move |result| Message::StudioRendered(id, result),
                 );
             }
-            Message::StudioRendered(result) => {
-                self.studio.progress = None;
+            Message::StudioRendered(id, result) => {
+                let Some(job) = self.export.take_if(|job| job.id == id) else {
+                    return Task::none();
+                };
+                // The clip that is open now may be another one.
+                let open = self.studio.project.as_ref();
+                let own = open.is_some_and(|project| project.media == job.media);
+                if own {
+                    self.studio.progress = None;
+                }
+                let mut scan = Task::none();
                 match result {
                     Ok(path) => {
                         self.notice = "Video exported to your clips.".into();
-                        self.studio.exported = Some(path);
-                        return self.scan();
+                        if own {
+                            self.studio.exported = Some(path);
+                        }
+                        scan = self.scan();
                     }
-                    Err(_) if self.studio.cancel.load(Ordering::Relaxed) => {
-                        self.notice = "Export cancelled.".into();
+                    Err(_) if job.cancelled() => self.notice = "Export cancelled.".into(),
+                    Err(error) => {
+                        let name = file_name(&job.media);
+                        self.notice = format!("Could not export {name}: {error}");
                     }
-                    Err(error) => self.notice = format!("Could not export the video: {error}"),
                 }
+                if self.studio.quitting {
+                    return self.quit();
+                }
+                return scan;
             }
             Message::StudioBack if !self.studio.loading => {
                 return self.after_project_write(SaveBarrier::Written, |app| {
@@ -1709,7 +1787,7 @@ impl App {
                 )
             } else {
                 style::icon_action(style::EXPORT, "Export", style::primary, style::on_accent)
-                    .on_press(Message::StudioRender)
+                    .on_press_maybe(self.export.is_none().then_some(Message::StudioRender))
                     .into()
             })
             .into()
@@ -1754,14 +1832,22 @@ impl App {
             (None, None) if studio.part().is_none() => space().into(),
             (None, None) => message("Loading picture…".into()),
         };
-        // The prepared video is framed already, so only the plain frame is cut here.
-        let picture: Element<'_, Message> = match (project.framing, &studio.preview) {
-            (Some(_), Some(Ok(preview))) if frame.is_none() => Backdrop {
-                layout: studio.frame(),
-                image: preview.image.clone(),
-                content: preview.size,
+        // Where the video has another shape than the decoded picture, or is to get one, it is
+        // placed here. The prepared video has its shape already.
+        let picture: Element<'_, Message> = match &studio.preview {
+            Some(Ok(preview))
+                if frame.is_none()
+                    && (project.framing.is_some()
+                        || !framing::is_wide(studio.video())
+                        || preview.size.is_some_and(|size| !framing::is_wide(size))) =>
+            {
+                Backdrop {
+                    layout: studio.frame(),
+                    image: preview.image.clone(),
+                    content: preview.size,
+                }
+                .view()
             }
-            .view(),
             _ => picture,
         };
         let placement = Placement {
@@ -2179,7 +2265,7 @@ impl App {
         };
         let seconds = |ns: u64| ns as f64 / 1e9;
         if self.studio.format_open {
-            let export = self.studio.export;
+            let export = project.export;
             let framing = project.framing;
             let (width, height) = framing::layout(self.studio.video(), framing, export.size).size;
             let mut panel = column![
@@ -2207,7 +2293,13 @@ impl App {
                     &framing.fit,
                     move |fit| Message::StudioFraming(Some(Framing { fit, ..framing })),
                 ));
-                if !framing.fit {
+                if framing.fit {
+                    panel = panel.push(style::segments(
+                        [("Black", false), ("Blurred", true)],
+                        &framing.blur,
+                        move |blur| Message::StudioFraming(Some(Framing { blur, ..framing })),
+                    ));
+                } else {
                     let layout = self.studio.frame();
                     panel = panel.push(slider(
                         "Zoom",
@@ -2612,6 +2704,43 @@ mod tests {
         assert!(app.studio.loading);
         assert!(app.studio.saving.is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_strip_picture_stands_in_only_where_it_shows_the_whole_video() {
+        let mut project = Project::of_track("clip.mp4".into(), 1_000_000_000, 0);
+        let clip = TimelineClip {
+            position_ns: 0,
+            source_in_ns: 0,
+            source_out_ns: 1_000_000_000,
+            extra: None,
+        };
+        let added = TimelineClip {
+            extra: Some(Extra {
+                path: "other.mp4".into(),
+                duration_ns: 1_000_000_000,
+                sound: None,
+            }),
+            ..clip.clone()
+        };
+        let picture = || vec![Handle::from_rgba(1, 1, vec![0; 4])];
+        let mut studio = Studio {
+            project: Some(project.clone()),
+            film: picture(),
+            size: Some((1920, 1080)),
+            ..Studio::default()
+        };
+        studio
+            .extras
+            .insert("other.mp4".into(), (picture(), Vec::new()));
+        assert!(studio.rough(&clip, 0).is_some() && studio.rough(&added, 0).is_some());
+        project.framing = Some(Framing::new(Aspect::Tall));
+        studio.project = Some(project);
+        assert!(studio.rough(&clip, 0).is_some());
+        // Nobody knows the added video's shape before its frame is decoded.
+        assert!(studio.rough(&added, 0).is_none());
+        studio.size = Some((1440, 1080));
+        assert!(studio.rough(&clip, 0).is_none());
     }
 
     #[test]

@@ -22,6 +22,9 @@ pub(crate) struct Framing {
     pub aspect: Aspect,
     /// Show the whole picture with black around it, instead of filling the shape.
     pub fit: bool,
+    /// Around a fitted picture: a soft, dim copy of it instead of black.
+    #[serde(default)]
+    pub blur: bool,
     /// Percent, from filling the shape exactly.
     pub zoom: u16,
     /// Which part is kept: 0 is the left or the top, 10 000 the right or the bottom.
@@ -34,6 +37,7 @@ impl Framing {
         Self {
             aspect,
             fit: false,
+            blur: false,
             zoom: 100,
             x: MIDDLE,
             y: MIDDLE,
@@ -45,15 +49,17 @@ impl Framing {
     }
 }
 
-/// How large and how good an export is. It belongs to the sitting, not to the project.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// How large and how good an export is.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub(crate) struct Export {
     /// The most pixels on the short side, or those of the video.
     pub size: Option<u32>,
     pub quality: Quality,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Quality {
     Small,
     #[default]
@@ -86,8 +92,27 @@ pub(crate) struct Layout {
     pub size: (u32, u32),
     /// The part of the source that is seen.
     pub from: Area,
-    /// Where it lies in the finished video. The rest is black.
+    /// Where it lies in the finished video. The rest is black, or what `soft` says.
     pub to: Area,
+    /// For a soft background: the part of the source that would fill the shape, and the few
+    /// pixels it is shrunk to before it is stretched over the whole video.
+    pub soft: Option<(Area, (u32, u32))>,
+}
+
+/// The short side of a soft background before it is stretched.
+const SOFT: f64 = 24.0;
+/// How bright a soft background is left.
+pub(crate) const DIM: f64 = 0.5;
+
+/// Whether FFmpeg, which turns a video as its file asks, swaps its width and height.
+pub(crate) fn turned(degrees: f64) -> bool {
+    (degrees.rem_euclid(180.0) - 90.0).abs() < 1.0
+}
+
+/// 16:9, the shape of the pictures that previews are decoded into.
+pub(crate) fn is_wide((width, height): (u32, u32)) -> bool {
+    let (across, down) = (u64::from(width) * 9, u64::from(height) * 16);
+    across.abs_diff(down) * 100 < down
 }
 
 /// Video encoders want even numbers.
@@ -124,6 +149,7 @@ pub(crate) fn layout(source: (u32, u32), framing: Option<Framing>, cap: Option<u
             size,
             from: whole((width, height)),
             to: whole(size),
+            soft: None,
         };
     };
     let short = even(f64::from(wanted));
@@ -135,6 +161,28 @@ pub(crate) fn layout(source: (u32, u32), framing: Option<Framing>, cap: Option<u
     };
     let across = f64::from(size.0) / f64::from(width);
     let down = f64::from(size.1) / f64::from(height);
+    // The part that fills the shape when scaled by this much, in the middle or where chosen.
+    let filling = |scale: f64, x: u16, y: u16| {
+        let seen = (
+            even(f64::from(size.0) / scale).min(width),
+            even(f64::from(size.1) / scale).min(height),
+        );
+        let place = |spare: u32, part: u16| (spare * u32::from(part) / 10_000) & !1;
+        Area {
+            x: place(width - seen.0, x),
+            y: place(height - seen.1, y),
+            width: seen.0,
+            height: seen.1,
+        }
+    };
+    let soft = (framing.fit && framing.blur).then(|| {
+        let shrink = SOFT / f64::from(size.0.min(size.1));
+        let few = (
+            even(f64::from(size.0) * shrink),
+            even(f64::from(size.1) * shrink),
+        );
+        (filling(across.max(down), MIDDLE, MIDDLE), few)
+    });
     let (from, to) = if framing.fit {
         let scale = across.min(down);
         let shown = (
@@ -150,17 +198,7 @@ pub(crate) fn layout(source: (u32, u32), framing: Option<Framing>, cap: Option<u
         (whole((width, height)), to)
     } else {
         let scale = across.max(down) * f64::from(framing.zoom) / 100.0;
-        let seen = (
-            even(f64::from(size.0) / scale).min(width),
-            even(f64::from(size.1) / scale).min(height),
-        );
-        let place = |spare: u32, part: u16| (spare * u32::from(part) / 10_000) & !1;
-        let from = Area {
-            x: place(width - seen.0, framing.x),
-            y: place(height - seen.1, framing.y),
-            width: seen.0,
-            height: seen.1,
-        };
+        let from = filling(scale, framing.x, framing.y);
         (from, whole(size))
     };
     Layout {
@@ -168,6 +206,7 @@ pub(crate) fn layout(source: (u32, u32), framing: Option<Framing>, cap: Option<u
         size,
         from,
         to,
+        soft,
     }
 }
 
@@ -175,19 +214,33 @@ impl Layout {
     /// The FFmpeg filter that makes this out of the source.
     pub fn filter(&self) -> String {
         let Self { size, from, to, .. } = self;
-        format!(
-            "crop={}:{}:{}:{},scale={}:{},pad={}:{}:{}:{},setsar=1",
-            from.width,
-            from.height,
-            from.x,
-            from.y,
-            to.width,
-            to.height,
-            size.0,
-            size.1,
-            to.x,
-            to.y
-        )
+        let cut = |area: &Area| {
+            let Area {
+                x,
+                y,
+                width,
+                height,
+            } = area;
+            format!("crop={width}:{height}:{x}:{y}")
+        };
+        let picture = format!("{},scale={}:{}", cut(from), to.width, to.height);
+        match self.soft {
+            None => format!(
+                "{picture},pad={}:{}:{}:{},setsar=1",
+                size.0, size.1, to.x, to.y
+            ),
+            // The window shrinks and stretches the same way.
+            Some((area, few)) => format!(
+                "split[whole][again];[whole]{},scale={}:{}:flags=area,format=rgb24,colorchannelmixer=rr={DIM}:gg={DIM}:bb={DIM},scale={}:{}:flags=bilinear[back];[again]{picture}[front];[back][front]overlay={}:{},setsar=1",
+                cut(&area),
+                few.0,
+                few.1,
+                size.0,
+                size.1,
+                to.x,
+                to.y
+            ),
+        }
     }
 }
 

@@ -82,8 +82,9 @@ impl<K: PartialEq> History<K> {
         current: &Project,
     ) -> Option<Project> {
         let mut project = from.pop()?;
-        // How the pointer snaps is no edit, so it stays as it is.
+        // How the pointer snaps and what to export are no edits, so they stay as they are.
         project.snap = current.snap;
+        project.export = current.export;
         to.push(current.clone());
         *last = None;
         Some(project)
@@ -606,6 +607,7 @@ mod tests {
                 }),
             },
             framing: None,
+            export: Default::default(),
         }
     }
 
