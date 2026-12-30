@@ -2357,6 +2357,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: Default::default(),
             framing: None,
+            export: Default::default(),
         };
         // Without an open clip there is nothing to drop on, and Lith says so.
         let _ = app.update(Message::FilesDropped(vec!["a.png".into()], None));
@@ -2439,6 +2440,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: Default::default(),
             framing: None,
+            export: Default::default(),
         });
         let old = PathBuf::from("/nowhere/old.mp4");
         let _ = app.update(Message::StudioExtra(old.clone(), Err("gone".into())));
@@ -2473,6 +2475,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: Default::default(),
             framing: None,
+            export: Default::default(),
         });
         let tall = Framing::new(Aspect::Tall);
         let framing = |app: &App| app.studio.project.as_ref().unwrap().framing;
@@ -2578,6 +2581,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: Default::default(),
             framing: None,
+            export: Default::default(),
         };
         let mut app = app();
         app.studio.project = Some(project.clone());
@@ -2652,6 +2656,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: Default::default(),
             framing: None,
+            export: Default::default(),
         });
         let spans = |app: &App| -> Vec<_> {
             let clips = &app.studio.project.as_ref().unwrap().clips;

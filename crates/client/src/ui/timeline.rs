@@ -1626,6 +1626,7 @@ mod tests {
                 background_audio: None,
             },
             framing: None,
+            export: Default::default(),
         }
     }
 

@@ -214,7 +214,6 @@ pub(super) struct Studio {
     exported: Option<PathBuf>,
     /// Stops the playback that is being prepared.
     preview_cancel: Arc<AtomicBool>,
-    export: Export,
     /// Whether the inspector shows the shape and size instead of what is selected.
     pub format_open: bool,
 }
@@ -264,7 +263,6 @@ impl Default for Studio {
             progress: None,
             exported: None,
             preview_cancel: Arc::default(),
-            export: Export::default(),
             format_open: false,
         }
     }
@@ -773,7 +771,6 @@ impl App {
                         opened: app.studio.opened + 1,
                         generation: app.studio.generation + 1,
                         player_generation: app.studio.player_generation,
-                        export: app.studio.export,
                         ..Studio::default()
                     };
                     app.show_tab(Tab::Studio);
@@ -1412,7 +1409,11 @@ impl App {
                     }
                 });
             }
-            Message::StudioExport(export) => self.studio.export = export,
+            Message::StudioExport(export) => {
+                if let Some(project) = &mut self.studio.project {
+                    project.export = export;
+                }
+            }
             Message::StudioCancel => {
                 if let Some(job) = &self.export {
                     job.cancel();
@@ -1557,7 +1558,7 @@ impl App {
                     progress: progress.clone(),
                     cancel: cancel.clone(),
                 });
-                let export = self.studio.export;
+                let export = project.export;
                 return blocking(
                     move || {
                         crate::studio::render(&project, export, &cancel, &|percent| {
@@ -2264,7 +2265,7 @@ impl App {
         };
         let seconds = |ns: u64| ns as f64 / 1e9;
         if self.studio.format_open {
-            let export = self.studio.export;
+            let export = project.export;
             let framing = project.framing;
             let (width, height) = framing::layout(self.studio.video(), framing, export.size).size;
             let mut panel = column![

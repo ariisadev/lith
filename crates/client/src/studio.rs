@@ -45,10 +45,17 @@ pub(crate) struct Project {
     /// Another shape for the finished video, or none for that of the clip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub framing: Option<framing::Framing>,
+    /// The last choice. It needs no newer version: an older Lith may forget it.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub export: Export,
 }
 
 fn default_master_volume() -> u8 {
     100
+}
+
+fn is_default(export: &Export) -> bool {
+    *export == Export::default()
 }
 
 fn on() -> bool {
@@ -165,6 +172,7 @@ impl Project {
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
             framing: None,
+            export: Default::default(),
         };
         let project = project.with_audio_tracks(&AtomicBool::new(false))?;
         project.validate()?;
@@ -299,6 +307,7 @@ impl Project {
             }],
             creative: creative::Creative::default(),
             framing: None,
+            export: Default::default(),
         }
     }
 
@@ -1348,6 +1357,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
             framing: None,
+            export: Default::default(),
         }
     }
 
@@ -1741,6 +1751,7 @@ mod tests {
             }],
             creative: creative::Creative::default(),
             framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 2_000_000_000,
                 source_in_ns: 1_000_000_000,
@@ -1768,6 +1779,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
             framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 4,
@@ -1845,6 +1857,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
             framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 2,
                 source_in_ns: 1,
@@ -1886,6 +1899,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
             framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 0,
@@ -1917,6 +1931,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
             framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 0,
@@ -1940,6 +1955,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
             framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 0,
@@ -1964,6 +1980,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
             framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 0,
@@ -2002,6 +2019,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
             framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 0,
@@ -2073,6 +2091,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
             framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 500_000_000,
@@ -2333,6 +2352,7 @@ mod tests {
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
             framing: None,
+            export: Default::default(),
         };
         let rendered = render_trim(&project).unwrap();
         let black = pixel_at(&rendered, 1.5);
@@ -2506,6 +2526,7 @@ mod tests {
                 }),
             },
             framing: None,
+            export: Default::default(),
         };
         let rendered = render_trim(&project).unwrap();
         let mixed_pixel = pixel_at(&rendered, 0.5);
@@ -2627,6 +2648,7 @@ mod tests {
                 background_audio: None,
             },
             framing: None,
+            export: Default::default(),
         };
         let rendered = render_trim(&project).unwrap();
         let before = frame_at(&rendered, 0.2);
@@ -2942,6 +2964,34 @@ mod tests {
             assert_eq!(result, Err(CANCELLED.into()));
         });
         assert!(started.elapsed() < Duration::from_secs(3));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_export_choice_is_remembered_without_a_newer_version() {
+        use framing::Quality;
+        let root = test_folder("choice");
+        let mut project = striped_project(&root);
+        let path = project_path(&project.media);
+        assert!(!fs::read_to_string(&path).unwrap().contains("export"));
+        project.export = Export {
+            size: Some(720),
+            quality: Quality::Small,
+        };
+        project.save().unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with("version = 1\n"), "{saved}");
+        let opened = Project::open_or_create(project.media.clone(), project.duration_ns)
+            .unwrap()
+            .0;
+        assert_eq!(opened.export, project.export);
+        // Going back over edits keeps the choice.
+        let mut history = edit::History::<()>::default();
+        history.remember(Project {
+            export: Export::default(),
+            ..opened.clone()
+        });
+        assert_eq!(history.undo(&opened).unwrap().export, project.export);
         fs::remove_dir_all(root).unwrap();
     }
 }

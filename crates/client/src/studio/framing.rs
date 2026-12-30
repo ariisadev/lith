@@ -45,15 +45,17 @@ impl Framing {
     }
 }
 
-/// How large and how good an export is. It belongs to the sitting, not to the project.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// How large and how good an export is.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub(crate) struct Export {
     /// The most pixels on the short side, or those of the video.
     pub size: Option<u32>,
     pub quality: Quality,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Quality {
     Small,
     #[default]
