@@ -70,8 +70,12 @@ pub async fn notify(title: &str, body: &str) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-pub async fn notify(_title: &str, _body: &str) {}
+#[cfg(windows)]
+pub async fn notify(title: &str, body: &str) {
+    if !crate::tray::windows::notify(title, body) {
+        eprintln!("Lith: could not show a notification: no tray icon");
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {

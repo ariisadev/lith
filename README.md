@@ -120,7 +120,7 @@ This downloads a fixed version of FFmpeg, checks its checksum, packs everything 
 1. Extract the whole ZIP file, and keep its `ffmpeg` folder beside `lith-client.exe`. You do not have to install FFmpeg or the Visual C++ runtime.
 2. Run `lith-client.exe`. Windows may warn that the publisher is unknown.
 3. For the first test, choose **Processor** under **Recording → Advanced → Record with**. Lith records the primary display.
-4. Keep the window open. There is no tray icon on Windows yet, so closing the window quits Lith.
+4. You can close the window. Lith keeps running in the tray, where Windows may hide its icon behind the **^** arrow. Right-click the icon and choose **Quit Lith** to stop it.
 
 Testing it? Follow the [Windows test checklist](docs/windows-testing.md).
 
@@ -175,7 +175,9 @@ Cut clips on a timeline, and drag in text, pictures or music. Edits save themsel
 
 ### Out of the way
 
-On Linux, Lith runs from the tray with its window closed, can open at login, and tells you when a replay is saved. It also has dark and light themes.
+Lith runs from the tray with its window closed and tells you when a replay is saved. On Linux it can also open at login. It also has dark and light themes.
+
+Lith does not go online by itself. Only **Settings → About → Look for updates** asks GitHub for the list of releases, without sending anything about you.
 
 ## Settings and controls
 
@@ -265,7 +267,7 @@ Some Linux desktops do not let applications register global shortcuts. Add short
 | Automated tests on Linux | Pass |
 | 1080p at 60 FPS for 60 seconds, generated video | Passes with VAAPI on an RX 9060 XT and with software encoding on a Ryzen 5 5600 |
 | Sound in time with video | Within 0.1 s in a test audio setup |
-| Tray icon, closing and reopening the window | Tested on KDE Plasma (Wayland) |
+| Tray icon, closing and reopening the window | Tested on KDE Plasma (Wayland). Not tested on a real Windows PC yet |
 | Real screen, game and microphone capture on Linux | Not tested yet |
 | GNOME, Sway, Hyprland | Not tested yet |
 | NVENC | Implemented, not tested on a real card |

@@ -399,9 +399,22 @@ pub async fn open(path: PathBuf) -> Result<(), String> {
     let path = tokio::fs::canonicalize(path)
         .await
         .map_err(|e| e.to_string())?;
+    launch(path.as_os_str()).await
+}
+
+/// Open a page of the project in the browser.
+pub async fn browse(address: String) -> Result<(), String> {
+    if !crate::updates::ours(&address) {
+        return Err("Lith only opens its own pages".into());
+    }
+    launch(address.as_ref()).await
+}
+
+#[cfg(unix)]
+async fn launch(target: &std::ffi::OsStr) -> Result<(), String> {
     // Some handlers wait until the player closes. The async waiter can be dropped on exit.
     let status = tokio::process::Command::new("xdg-open")
-        .arg(path)
+        .arg(target)
         .status()
         .await
         .map_err(|e| e.to_string())?;
@@ -414,11 +427,18 @@ pub async fn open(path: PathBuf) -> Result<(), String> {
 
 #[cfg(windows)]
 pub async fn open(path: PathBuf) -> Result<(), String> {
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    launch(path.as_os_str()).await
+}
+
+#[cfg(windows)]
+async fn launch(target: &std::ffi::OsStr) -> Result<(), String> {
+    let target = target.to_owned();
     tokio::task::spawn_blocking(move || {
         use std::ptr::null;
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let path = crate::platform::wide_path(&std::path::absolute(path)?)?;
+        let path = crate::platform::wide_path(target.as_ref())?;
         let result = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),

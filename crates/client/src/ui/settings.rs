@@ -1,11 +1,14 @@
-use super::{App, Bar, Field, Message, style};
+use super::{App, Bar, Checked, Field, Message, style};
 use crate::desktop::Behavior;
 use crate::hotkey;
 use crate::recorder::{AudioTrackMode, BUFFER_BYTES};
+use crate::updates::{Channel, Found};
 use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element, Length};
 
 const PRESETS: [(&str, &str); 3] = [("Compact", "3000"), ("Balanced", "6000"), ("High", "12000")];
+/// Characters of release notes that are shown before the link to all of them.
+const NOTES: usize = 1200;
 const LENGTHS: &[&str] = &["15", "30", "60", "120", "300", "600"];
 const RESOLUTIONS: &[&str] = &["Source", "2560x1440", "1920x1080", "1280x720"];
 
@@ -699,14 +702,12 @@ impl App {
             behavior.sound,
             with(|behavior, on| behavior.sound = on),
         ));
-        if cfg!(target_os = "linux") {
-            startup.push(style::switch(
-                "Show a notification when a replay is saved",
-                "",
-                behavior.notify,
-                with(|behavior, on| behavior.notify = on),
-            ));
-        }
+        startup.push(style::switch(
+            "Show a notification when a replay is saved",
+            "",
+            behavior.notify,
+            with(|behavior, on| behavior.notify = on),
+        ));
 
         let keep = |seconds| {
             Message::Behavior(Behavior {
@@ -768,9 +769,75 @@ impl App {
             style::group("Startup and alerts", startup),
             style::group("Studio", editor),
             style::group("Appearance", appearance),
+            style::group("About", self.about(wide)),
         ]
         .spacing(28)
         .into()
+    }
+
+    /// The version, and a search for newer ones.
+    fn about(&self, wide: bool) -> Vec<Element<'_, Message>> {
+        let updates = &self.updates;
+        let words = match &updates.state {
+            Checked::Not => "Asks GitHub for its list of releases when you press it.".into(),
+            Checked::Asking => "Asking GitHub…".into(),
+            Checked::Done(Ok(Found::Latest)) => "There is nothing newer.".into(),
+            Checked::Done(Ok(Found::Newer(release))) => {
+                format!("Lith {} is available.", release.version)
+            }
+            Checked::Done(Ok(Found::Elsewhere(version))) => {
+                format!("Lith {version} is out, but has no download for this system.")
+            }
+            Checked::Done(Err(problem)) => problem.clone(),
+        };
+        let asking = matches!(updates.state, Checked::Asking);
+        let mut about = vec![
+            style::fact("Lith", concat!("Version ", env!("CARGO_PKG_VERSION"))),
+            style::setting(
+                "Kind of updates",
+                "Alpha versions come sooner and are less tested.",
+                style::segments(
+                    [("Stable", Channel::Stable), ("Alpha", Channel::Alpha)],
+                    &updates.channel,
+                    Message::UpdateChannel,
+                ),
+                wide,
+            ),
+            style::setting(
+                "Updates",
+                words,
+                style::action("Look for updates", style::secondary)
+                    .on_press_maybe((!asking).then_some(Message::CheckUpdates)),
+                wide,
+            ),
+        ];
+        if let Checked::Done(Ok(Found::Newer(release))) = &updates.state {
+            let mut news = column![].spacing(style::NEAR);
+            let notes = release.notes.trim();
+            if !notes.is_empty() {
+                let mut start: String = notes.chars().take(NOTES).collect();
+                if start.len() < notes.len() {
+                    start.push('…');
+                }
+                news = news.push(style::note(start).width(Length::Fill));
+            }
+            about.push(
+                container(
+                    news.push(
+                        row![
+                            style::action("Download", style::primary)
+                                .on_press(Message::Browse(release.download.clone())),
+                            style::action("Read more on GitHub", style::secondary)
+                                .on_press(Message::Browse(release.page.clone())),
+                        ]
+                        .spacing(style::NEAR),
+                    ),
+                )
+                .padding([14, 0])
+                .into(),
+            );
+        }
+        about
     }
 }
 

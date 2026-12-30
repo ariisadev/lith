@@ -18,6 +18,7 @@ use crate::recorder::{AudioTrackMode, Settings};
 use crate::smart_export;
 use crate::status::{Board, Request, Status};
 use crate::studio::{Extra, edit::Draft};
+use crate::updates;
 use clips::GameFilter;
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
@@ -122,6 +123,19 @@ enum Tab {
     Settings,
     Diagnostics,
     Studio,
+}
+
+/// The search for a newer version, which only starts when asked for. The channel is not saved:
+/// it starts as the one that the running version came from.
+struct Search {
+    channel: updates::Channel,
+    state: Checked,
+}
+
+enum Checked {
+    Not,
+    Asking,
+    Done(Result<updates::Found, String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -351,6 +365,10 @@ enum Message {
     FavoriteClip(PathBuf, bool),
     ShowAll,
     CopyReport,
+    UpdateChannel(updates::Channel),
+    CheckUpdates,
+    UpdatesChecked(updates::Channel, Result<updates::Found, String>),
+    Browse(String),
     ContinuousRecording(bool),
     #[cfg(unix)]
     ForgetScreen,
@@ -530,6 +548,7 @@ struct App {
     /// Counts opened pages, so that each one moves into place.
     pages: u64,
     bar: Bar,
+    updates: Search,
     #[cfg(windows)]
     audio_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
     #[cfg(windows)]
@@ -594,6 +613,10 @@ impl App {
             hovered: None,
             pages: 0,
             bar: Bar::Hidden,
+            updates: Search {
+                channel: updates::Channel::installed(),
+                state: Checked::Not,
+            },
             #[cfg(windows)]
             audio_devices: None,
             #[cfg(windows)]
@@ -611,6 +634,12 @@ impl App {
             min_size: Some(Size::new(640.0, 480.0)),
             // Closing hides Lith in the tray, so `CloseRequested` decides.
             exit_on_close_request: false,
+            // The desktop finds the launcher of a window through this.
+            #[cfg(target_os = "linux")]
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "org.lith.Client".into(),
+                ..Default::default()
+            },
             ..Default::default()
         });
         self.window_id = Some(id);
@@ -648,6 +677,8 @@ impl App {
         {
             eprintln!("Lith: could not save Studio edits: {error}");
         }
+        // Another copy that starts from here on has to wait instead of asking for this window.
+        self.board.lock().closing = true;
         // The recorder starts finishing now, even if an export keeps this process open.
         let _ = self.sender.send(Command::Shutdown);
         self.studio.stop();
@@ -751,6 +782,10 @@ impl App {
     fn handle_request(&mut self, request: Request) -> Task<Message> {
         match request {
             Request::Reveal if self.window_id.is_some() => Task::none(),
+            #[cfg(windows)]
+            Request::Show if let Some(id) = self.window_id => {
+                window::minimize(id, false).chain(window::gain_focus(id))
+            }
             // Double-clicking the launcher asks for a window that is only just appearing.
             Request::Show
                 if self.window_id.is_some()
@@ -1586,6 +1621,27 @@ impl App {
                 return self.scan();
             }
             Message::Open(path) => return Task::perform(library::open(path), Message::Opened),
+            Message::UpdateChannel(channel) => {
+                self.updates = Search {
+                    channel,
+                    state: Checked::Not,
+                };
+            }
+            Message::CheckUpdates => {
+                let channel = self.updates.channel;
+                self.updates.state = Checked::Asking;
+                return Task::perform(updates::check(channel), move |result| {
+                    Message::UpdatesChecked(channel, result)
+                });
+            }
+            // The other channel may have been chosen in the meantime.
+            Message::UpdatesChecked(channel, result) if channel == self.updates.channel => {
+                self.updates.state = Checked::Done(result);
+            }
+            Message::UpdatesChecked(..) => {}
+            Message::Browse(address) => {
+                return Task::perform(library::browse(address), Message::Opened);
+            }
             Message::Opened(Err(e)) => self.notice = e,
             Message::Opened(Ok(())) => {}
             Message::ActionDone(result) => {
