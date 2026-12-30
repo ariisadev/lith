@@ -646,7 +646,10 @@ impl App {
         let idle = !self.acting && !self.loading && !marked.is_empty();
         let size: u64 = marked.iter().map(|clip| clip.size).sum();
         let words = if self.confirm_delete {
-            format!("Move {} to the trash?", clip_count(marked.len()))
+            format!(
+                "Move {} to the trash? Press Delete again to confirm.",
+                clip_count(marked.len())
+            )
         } else if marked.is_empty() {
             "Choose clips to change together.".into()
         } else {
@@ -837,7 +840,9 @@ impl App {
                 container(
                     column![
                         text("Move this clip to the trash?").size(style::SMALL),
-                        style::note("You can restore it from there."),
+                        style::note(
+                            "Press Delete again to confirm. You can restore it from there."
+                        ),
                         row![
                             style::action("Move to trash", style::destructive)
                                 .on_press_maybe(idle.then_some(Message::Delete)),

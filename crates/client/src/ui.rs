@@ -1026,11 +1026,13 @@ impl App {
                     return message.map_or_else(Task::none, |message| self.update(message));
                 }
                 if self.tab == Tab::Clips {
-                    if key == Key::Named(Named::Delete)
-                        && !self.chosen_clips().is_empty()
-                        && !self.confirm_delete
-                    {
-                        return self.update(Message::ConfirmDelete);
+                    // The first press asks and the second one answers.
+                    if key == Key::Named(Named::Delete) && !self.chosen_clips().is_empty() {
+                        return self.update(if self.confirm_delete {
+                            Message::Delete
+                        } else {
+                            Message::ConfirmDelete
+                        });
                     }
                     if key == Key::Named(Named::Escape) && self.confirm_delete {
                         return self.update(Message::CancelDelete);
@@ -2389,7 +2391,11 @@ mod tests {
     }
 
     fn key(app: &mut App, key: Named) {
-        let _ = app.update(Message::Key(keyboard::Event::KeyPressed {
+        let _ = app.update(Message::Key(pressed(key)));
+    }
+
+    fn pressed(key: Named) -> keyboard::Event {
+        keyboard::Event::KeyPressed {
             key: Key::Named(key),
             modified_key: Key::Named(key),
             physical_key: keyboard::key::Physical::Unidentified(
@@ -2399,7 +2405,7 @@ mod tests {
             modifiers: keyboard::Modifiers::default(),
             text: None,
             repeat: false,
-        }));
+        }
     }
 
     #[test]
@@ -2479,7 +2485,20 @@ mod tests {
         key(&mut app, Named::Enter);
         assert!(app.confirm_delete && !app.acting);
         key(&mut app, Named::Escape);
-        assert!(!app.confirm_delete);
+        assert!(!app.confirm_delete && !app.acting);
+        // Holding the key down answers nothing.
+        key(&mut app, Named::Delete);
+        let mut held = pressed(Named::Delete);
+        if let keyboard::Event::KeyPressed { repeat, .. } = &mut held {
+            *repeat = true;
+        }
+        let _ = app.update(Message::Key(held));
+        assert!(app.confirm_delete && !app.acting);
+        // The task that would move the file is dropped, so nothing is trashed.
+        key(&mut app, Named::Delete);
+        assert!(app.acting);
+        app.acting = false;
+        app.confirm_delete = false;
 
         let _ = app.update(Message::Selecting(true));
         let _ = app.update(Message::Select(paths[2].clone()));
