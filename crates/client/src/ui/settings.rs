@@ -689,33 +689,32 @@ impl App {
                 Message::Behavior(behavior)
             }
         };
-        let mut startup = Vec::new();
-        if cfg!(target_os = "linux") {
-            startup.push(style::switch(
+        let mut startup = vec![
+            style::switch(
                 "Open Lith at login",
                 "It starts in the tray, without a window.",
                 behavior.start_at_login,
                 with(|behavior, on| behavior.start_at_login = on),
-            ));
-        }
-        startup.push(style::switch(
-            "Turn on instant replay when Lith opens",
-            "",
-            behavior.start_buffer,
-            with(|behavior, on| behavior.start_buffer = on),
-        ));
-        startup.push(style::switch(
-            "Play a sound when a replay is saved",
-            "It can be heard in recordings of desktop sound.",
-            behavior.sound,
-            with(|behavior, on| behavior.sound = on),
-        ));
-        startup.push(style::switch(
-            "Show a notification when a replay is saved",
-            "",
-            behavior.notify,
-            with(|behavior, on| behavior.notify = on),
-        ));
+            ),
+            style::switch(
+                "Turn on instant replay when Lith opens",
+                "",
+                behavior.start_buffer,
+                with(|behavior, on| behavior.start_buffer = on),
+            ),
+            style::switch(
+                "Play a sound when a replay is saved",
+                "It can be heard in recordings of desktop sound.",
+                behavior.sound,
+                with(|behavior, on| behavior.sound = on),
+            ),
+            style::switch(
+                "Show a notification when a replay is saved",
+                "",
+                behavior.notify,
+                with(|behavior, on| behavior.notify = on),
+            ),
+        ];
 
         let keep = |seconds| {
             Message::Behavior(Behavior {

@@ -4,6 +4,7 @@
 
 ### Added
 
+- Windows can open Lith at login, in the tray and without a window. It is off until you turn it on in Settings.
 - Screens wider than 4096 pixels are recorded in full size, in HEVC, if the graphics card can do that. Otherwise the picture is made to fit, as before.
 - Experimental: AMD (AMF) and Intel (Quick Sync) graphics cards can be chosen on Windows. **Automatic** does not use them yet.
 - `lith-client --check` lists every encoder and the largest screen it takes.
@@ -23,6 +24,7 @@
 
 ### Fixed
 
+- On Windows, pressing a shortcut twice within a second did nothing the second time.
 - On Linux, taskbars could not tell which program Lith's window belongs to.
 - Lith no longer stalls for most of a second when thousands of clips are selected.
 

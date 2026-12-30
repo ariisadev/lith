@@ -20,11 +20,15 @@ pub struct Hotkey {
 struct Held(Option<Instant>);
 
 impl Held {
-    /// Whether this is a new press. Some desktops never report the release, so a pause counts too.
+    /// How long after a press another one is the same key still being held. Some desktops never
+    /// report the release. Windows does not repeat held keys, but letting go of a modifier can.
+    const PAUSE: Duration = Duration::from_millis(if cfg!(windows) { 150 } else { 900 });
+
+    /// Whether this is a new press.
     fn press(&mut self, now: Instant) -> bool {
         let repeated = self
             .0
-            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(900));
+            .is_some_and(|last| now.duration_since(last) < Self::PAUSE);
         self.0 = Some(now);
         !repeated
     }
@@ -328,6 +332,11 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         assert!(held.press(at(0)));
+        if cfg!(windows) {
+            assert!(!held.press(at(20)), "a second modifier was let go");
+            assert!(held.press(at(400)), "pressed again quickly");
+            return;
+        }
         // The first repeat comes later than the ones after it.
         for ms in (600..5000).step_by(40) {
             assert!(!held.press(at(ms)));
