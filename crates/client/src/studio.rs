@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod creative;
 pub(crate) mod edit;
@@ -661,16 +663,22 @@ pub(crate) fn waveform(project: &Project) -> Result<Option<Vec<u8>>, String> {
 
 #[cfg(test)]
 pub(crate) fn render_trim(project: &Project) -> Result<PathBuf, String> {
-    render_project(project, None, &|_| {})
+    render(project, &AtomicBool::new(false), &|_| {})
 }
 
-/// Render the timeline beside its source, reporting the percentage that is done.
-pub(crate) fn render(project: &Project, progress: &dyn Fn(u32)) -> Result<PathBuf, String> {
-    render_project(project, None, progress)
+/// Render the timeline beside its source, reporting the percentage that is done. Setting
+/// `cancel` stops it and leaves no file behind.
+pub(crate) fn render(
+    project: &Project,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u32),
+) -> Result<PathBuf, String> {
+    render_project(project, None, cancel, progress)
 }
 
 pub(crate) fn render_preview(project: &Project, cache_dir: &Path) -> Result<PathBuf, String> {
-    render_project(project, Some(cache_dir), &|_| {})
+    let never = AtomicBool::new(false);
+    render_project(project, Some(cache_dir), &never, &|_| {})
 }
 
 pub(crate) fn gif_picture(path: &Path) -> bool {
@@ -681,6 +689,7 @@ pub(crate) fn gif_picture(path: &Path) -> bool {
 fn render_project(
     project: &Project,
     preview_dir: Option<&Path>,
+    cancel: &AtomicBool,
     progress: &dyn Fn(u32),
 ) -> Result<PathBuf, String> {
     let preview = preview_dir.is_some();
@@ -1014,9 +1023,12 @@ fn render_project(
             .args(["-progress", "pipe:1", "-nostats"])
             .args(["-movflags", "+faststart", "-f", "mp4", "-y"])
             .arg(&temp);
-        let status = crate::platform::media_progress(
+        let log = scratch.join("ffmpeg.log");
+        run_ffmpeg(
             &mut command,
-            std::time::Duration::from_secs(30 * 60),
+            &log,
+            Duration::from_secs(30 * 60),
+            cancel,
             |line| {
                 if let Some(us) = line
                     .strip_prefix("out_time_us=")
@@ -1026,10 +1038,9 @@ fn render_project(
                     progress((us / 1e4 / expected_duration).clamp(0.0, 95.0) as u32);
                 }
             },
-        )
-        .map_err(|e| e.to_string())?;
-        if !status.success() || !fs::metadata(&temp).is_ok_and(|metadata| metadata.len() > 0) {
-            return Err("FFmpeg could not render the trimmed clip".into());
+        )?;
+        if !fs::metadata(&temp).is_ok_and(|metadata| metadata.len() > 0) {
+            return Err("FFmpeg made no video".into());
         }
         let mut probe = crate::platform::background_tool("ffprobe");
         probe
@@ -1065,13 +1076,11 @@ fn render_project(
         verify
             .args(["-v", "error", "-xerror", "-i"])
             .arg(&temp)
-            .args(["-f", "null", "-"]);
-        if !crate::platform::media_output(&mut verify, std::time::Duration::from_secs(120))
-            .map_err(|e| e.to_string())?
-            .status
-            .success()
-        {
-            return Err("Rendered clip could not be decoded".into());
+            .args(["-progress", "pipe:1", "-nostats", "-f", "null", "-"]);
+        run_ffmpeg(&mut verify, &log, Duration::from_secs(120), cancel, |_| {})
+            .map_err(|error| format!("The finished video could not be read back. {error}"))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
         }
         for suffix in 0..1000 {
             let destination = if preview {
@@ -1095,6 +1104,74 @@ fn render_project(
     })();
     let _ = fs::remove_dir_all(scratch);
     result
+}
+
+const CANCELLED: &str = "Cancelled";
+
+/// Run FFmpeg until it is done, takes too long or is cancelled, and say why it failed.
+fn run_ffmpeg(
+    command: &mut tokio::process::Command,
+    log: &Path,
+    limit: Duration,
+    cancel: &AtomicBool,
+    mut on_line: impl FnMut(&str),
+) -> Result<(), String> {
+    use tokio::io::AsyncBufReadExt;
+    let errors = fs::File::create(log).map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let status = runtime.block_on(async {
+        let mut child = command
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(errors)
+            .spawn()
+            .map_err(|error| format!("Could not start FFmpeg: {error}"))?;
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let started = Instant::now();
+        loop {
+            // Killed and waited for, so that its file can be removed on Windows too.
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill().await;
+                return Err(CANCELLED.to_owned());
+            }
+            if started.elapsed() > limit {
+                let _ = child.kill().await;
+                return Err("FFmpeg took too long and was stopped".to_owned());
+            }
+            match tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await {
+                Ok(Ok(Some(line))) => on_line(&line),
+                Ok(Ok(None)) => break,
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(_) => {}
+            }
+        }
+        child.wait().await.map_err(|e| e.to_string())
+    })?;
+    if status.success() {
+        return Ok(());
+    }
+    // The first complaint names the cause, the later ones what followed from it.
+    let errors = fs::read(log).unwrap_or_default();
+    let errors = String::from_utf8_lossy(&errors);
+    let cause: Vec<_> = errors
+        .lines()
+        // Without the name and address of the part of FFmpeg that speaks.
+        .map(|line| {
+            line.rsplit_once("] ")
+                .map_or(line, |(_, words)| words)
+                .trim()
+        })
+        .filter(|line| !line.is_empty())
+        .take(2)
+        .collect();
+    Err(if cause.is_empty() {
+        format!("FFmpeg stopped with {status}")
+    } else {
+        cause.join(" ").chars().take(200).collect()
+    })
 }
 
 /// A filter that gives any video the size and frame rate of this one, with black borders.
@@ -2493,5 +2570,64 @@ mod tests {
         let with_audio = render_trim(&audio_only).unwrap();
         assert!(mean_volume(&with_audio).is_finite());
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn run_tool(args: &str, path: &Path) {
+        let mut command = Command::new("ffmpeg");
+        command
+            .args(["-v", "error"])
+            .args(args.split(' '))
+            .arg(path);
+        let limit = std::time::Duration::from_secs(60);
+        let output = crate::platform::media_output(&mut command, limit).unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn test_folder(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("lith-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn a_cancelled_export_leaves_nothing_behind() {
+        let root = test_folder("cancel");
+        let media = root.join("clip.mp4");
+        run_tool(
+            "-f lavfi -i testsrc2=s=640x360:r=30:d=60 -c:v libx264 -preset ultrafast -pix_fmt yuv420p",
+            &media,
+        );
+        let project = Project::open_or_create(media, 60_000_000_000).unwrap().0;
+        let files = || {
+            let entries = fs::read_dir(&root).unwrap();
+            let mut names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let before = files();
+        let cancel = AtomicBool::new(false);
+        let most = std::cell::Cell::new(0);
+        let result = render(&project, &cancel, &|percent| {
+            most.set(percent);
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(result, Err(CANCELLED.into()));
+        assert!(most.get() < 95, "it ran to the end");
+        assert_eq!(files(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_ffmpeg_run_says_why() {
+        let root = test_folder("failure");
+        let mut command = crate::platform::background_tool("ffmpeg");
+        command.args(["-v", "error", "-i", "nowhere.mp4", "-f", "null", "-"]);
+        let limit = Duration::from_secs(20);
+        let never = AtomicBool::new(false);
+        let error = run_ffmpeg(&mut command, &root.join("log"), limit, &never, |_| {});
+        let error = error.unwrap_err();
+        assert!(error.contains("nowhere.mp4"), "{error}");
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -462,6 +462,7 @@ enum Message {
     StudioZoom(f32),
     StudioSaved(Result<(), String>),
     StudioRender,
+    StudioCancel,
     StudioRendered(Result<PathBuf, String>),
     StudioBack,
 }

@@ -18,6 +18,7 @@ use iced::widget::{column, container, image, row, space, stack, text};
 use iced::{Alignment, Element, Length, Point, Rectangle, Task, Vector};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -185,6 +186,8 @@ pub(super) struct Studio {
     save_error: Option<String>,
     pub progress: Option<Arc<Mutex<u32>>>,
     exported: Option<PathBuf>,
+    /// Stops the running export.
+    cancel: Arc<AtomicBool>,
 }
 
 impl Default for Studio {
@@ -231,6 +234,7 @@ impl Default for Studio {
             save_error: None,
             progress: None,
             exported: None,
+            cancel: Arc::default(),
         }
     }
 }
@@ -1438,6 +1442,7 @@ impl App {
                 }
                 return self.update(Message::ActionDone(result));
             }
+            Message::StudioCancel => self.studio.cancel.store(true, Ordering::Relaxed),
             Message::StudioRender if self.studio.progress.is_none() => {
                 let Some(project) = self.studio.project.clone() else {
                     return Task::none();
@@ -1445,9 +1450,11 @@ impl App {
                 self.studio.exported = None;
                 let progress = Arc::new(Mutex::new(0));
                 self.studio.progress = Some(progress.clone());
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.studio.cancel = cancel.clone();
                 return blocking(
                     move || {
-                        crate::studio::render(&project, &|percent| {
+                        crate::studio::render(&project, &cancel, &|percent| {
                             *progress.lock().unwrap() = percent
                         })
                     },
@@ -1461,6 +1468,9 @@ impl App {
                         self.notice = "Video exported to your clips.".into();
                         self.studio.exported = Some(path);
                         return self.scan();
+                    }
+                    Err(_) if self.studio.cancel.load(Ordering::Relaxed) => {
+                        self.notice = "Export cancelled.".into();
                     }
                     Err(error) => self.notice = format!("Could not export the video: {error}"),
                 }
@@ -1635,6 +1645,7 @@ impl App {
                         text(format!("Exporting {percent}%"))
                             .size(style::SMALL)
                             .width(104),
+                        style::action("Cancel", style::secondary).on_press(Message::StudioCancel),
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),

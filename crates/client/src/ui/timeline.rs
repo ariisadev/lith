@@ -1755,7 +1755,7 @@ mod tests {
             y: 2000,
             font_size: 60,
         })];
-        let exported = crate::studio::render(&project, &|_| {}).unwrap();
+        let exported = crate::studio::render(&project, &Default::default(), &|_| {}).unwrap();
         let frame = |at: &str| {
             let path = exported.to_string_lossy();
             let args = ["-ss", at, "-i", &path, "-frames:v", "1", "-f", "rawvideo"];
