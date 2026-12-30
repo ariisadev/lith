@@ -51,7 +51,10 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo check --locked --workspace --all-targets
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      # The sound tests run in real time. Beside tests that encode video, a small machine is too
+      # late for them, so they get it for themselves.
+      - run: cargo test --locked --workspace -- --skip windows_audio
+      - run: cargo test --locked -p lith-client windows_audio -- --test-threads=1
       - run: cargo install --locked --version 0.9.3 --features cli cargo-about
       - run: cargo about generate --fail --locked --manifest-path crates/client/Cargo.toml --config packaging/about.toml --output-file target/THIRD-PARTY-LICENSES.txt packaging/licenses.hbs
       - run: cargo build --locked --release -p lith-client
