@@ -23,6 +23,8 @@ pub struct View {
     microphone: bool,
     /// Quit was chosen and the last recordings are being finished.
     closing: bool,
+    /// The window crashed and cannot be opened again.
+    window_lost: bool,
 }
 
 impl From<&Status> for View {
@@ -53,6 +55,7 @@ impl From<&Status> for View {
             problem: failed || status.warning,
             microphone: status.microphone,
             closing: status.closing,
+            window_lost: status.window_lost,
         }
     }
 }
@@ -104,7 +107,15 @@ fn menu(view: &View) -> [Vec<Item>; 2] {
     };
     [
         vec![
-            item("Open Lith", true, Action::Open),
+            if view.window_lost {
+                item(
+                    "The window crashed. Quit Lith, then open it again",
+                    false,
+                    Action::Open,
+                )
+            } else {
+                item("Open Lith", true, Action::Open)
+            },
             item("Save replay", view.can_save, Action::Save),
             if view.stopped {
                 item("Turn on instant replay", true, Action::Start)
@@ -276,6 +287,13 @@ mod tests {
         assert!(live.contains(&("Turn off instant replay".into(), true)));
         assert!(live.contains(&("Save replay".into(), true)));
         assert!(live.contains(&("Stop recording".into(), true)));
+
+        status.window_lost = true;
+        let lost = labels(status.clone());
+        let crashed = "The window crashed. Quit Lith, then open it again";
+        assert!(lost.contains(&(crashed.into(), false)));
+        assert!(!lost.iter().any(|(label, _)| label == "Open Lith"));
+        assert!(lost.contains(&("Quit Lith".into(), true)));
 
         status.closing = true;
         assert!(labels(status).iter().all(|(_, enabled)| !enabled));

@@ -217,7 +217,9 @@ fn say_busy() {
     unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
-            windows_sys::w!("Lith is already open or still finishing a recording."),
+            windows_sys::w!(
+                "Lith cannot open its window yet. It is finishing a recording, or its window crashed. If this stays, choose Quit Lith in the tray and open it again."
+            ),
             windows_sys::w!("Lith"),
             MB_ICONINFORMATION,
         );
@@ -226,12 +228,11 @@ fn say_busy() {
 
 #[cfg(unix)]
 fn say_busy() {
-    eprintln!("Lith is still finishing a recording. Open it again in a moment.");
+    // Either may be why, and the copy that runs does not say which.
+    let why = "It is finishing a recording, or its window crashed. If this stays, choose Quit Lith in the tray and open it again.";
+    eprintln!("Lith cannot open its window yet. {why}");
     if let Ok(runtime) = tokio::runtime::Runtime::new() {
-        runtime.block_on(desktop::notify(
-            "Lith is still closing",
-            "It is finishing a recording. Open it again in a moment.",
-        ));
+        runtime.block_on(desktop::notify("Lith cannot open its window yet", why));
     }
 }
 
