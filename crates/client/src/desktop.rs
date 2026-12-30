@@ -518,7 +518,7 @@ fn login_entry(program: &Path) -> std::io::Result<String> {
         }
     }
     Ok(format!(
-        "[Desktop Entry]\nType=Application\nName=Lith\nComment=Save instant replay clips\nExec=\"{quoted}\" --background\nIcon=video-display\nTerminal=false\n"
+        "[Desktop Entry]\nType=Application\nName=Lith\nComment=Save instant replay clips\nExec=\"{quoted}\" --background\nIcon=org.lith.Client\nTerminal=false\n"
     ))
 }
 

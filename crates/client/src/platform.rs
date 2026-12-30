@@ -262,6 +262,32 @@ pub fn set_aside(path: &Path) -> io::Result<std::path::PathBuf> {
     Err(io::Error::from(io::ErrorKind::AlreadyExists))
 }
 
+/// Give a window the icon of the program, which Windows does not do by itself.
+#[cfg(windows)]
+pub fn set_window_icon(window: &dyn iced::window::Window) {
+    use iced::window::raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWLP_HINSTANCE, GetSystemMetrics, GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+        LR_SHARED, LoadImageW, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
+    };
+    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw())
+    else {
+        return;
+    };
+    let window = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    for (kind, size) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+        unsafe {
+            let program = GetWindowLongPtrW(window, GWLP_HINSTANCE) as _;
+            let size = GetSystemMetrics(size);
+            // The build script gives the icon the number 1.
+            let icon = LoadImageW(program, 1 as _, IMAGE_ICON, size, size, LR_SHARED);
+            if !icon.is_null() {
+                SendMessageW(window, WM_SETICON, kind as usize, icon as isize);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;

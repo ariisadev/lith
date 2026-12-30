@@ -30,6 +30,10 @@ function Invoke-Check([string]$Program) {
 }
 
 $program = Join-Path $folder 'lith-client.exe'
+# The version details and the icon are embedded together.
+if ((Get-Item -LiteralPath $program).VersionInfo.ProductName -ne 'Lith') {
+    throw 'lith-client.exe has no icon and version details'
+}
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $visualStudio = & $vswhere -latest -products '*' -property installationPath
 if ($LASTEXITCODE -ne 0 -or -not $visualStudio) { throw 'Could not locate Visual Studio tools.' }

@@ -69,11 +69,6 @@ macro_rules! icon {
     };
 }
 icon!(
-    LOGO,
-    "0 0 22 22",
-    r##"<rect x="3" y="7.500" width="12" height="12" rx="3.600" stroke-width="2.400"/><path stroke-width="2.400" d="M8 3h7.400A3.600 3.600 0 0 1 19 6.600V14"/>"##
-);
-icon!(
     OVERVIEW,
     "0 0 22 22",
     r##"<path d="M3.500 10.300L9.700 4.600a2 2 0 0 1 2.600 0l6.200 5.700M5.300 9.200v6.300a2.500 2.500 0 0 0 2.500 2.500h6.400a2.500 2.500 0 0 0 2.500-2.500V9.200"/>"##
@@ -275,6 +270,33 @@ pub fn icon<'a>(data: &'static [u8], size: f32, color: fn(&Theme) -> Color) -> S
         .style(move |theme, _| svg::Style {
             color: Some(color(theme)),
         })
+}
+
+/// Lith's logo, or its symbol alone, at the height of the symbol. Only the letters follow the theme.
+pub fn logo<'a>(height: f32, letters: bool) -> Element<'a, Message> {
+    let part = |data: &'static [u8], width: f32| {
+        svg(svg::Handle::from_memory(data))
+            .width(height * width / 80.0)
+            .height(height)
+    };
+    // The renderer darkens the soft edge of a picture, which shows on the light theme. So the tile
+    // is a shape like the others here.
+    let shapes = part(include_bytes!("../../assets/brand/lith-shapes.svg"), 80.0);
+    let symbol = container(shapes)
+        .style(move |_| filled_shape(iced::color!(0xefeadc), height * 23.0 / 80.0));
+    if !letters {
+        return symbol.into();
+    }
+    let letters = part(include_bytes!("../../assets/brand/lith-letters.svg"), 99.0).style(
+        |theme: &Theme, _| svg::Style {
+            color: Some(if theme.extended_palette().is_dark {
+                iced::color!(0xefeadc)
+            } else {
+                iced::color!(0x252320)
+            }),
+        },
+    );
+    iced::widget::row![symbol, letters].into()
 }
 
 pub fn accent(theme: &Theme) -> Color {

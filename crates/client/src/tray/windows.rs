@@ -11,6 +11,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME,
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT,
@@ -23,7 +24,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SM_CXSMICON, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
     SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WM_TIMER, WNDCLASSW,
+    TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW,
 };
 use windows_sys::w;
 
@@ -196,7 +198,8 @@ unsafe extern "system" fn receive(
             return unsafe { DefWindowProcW(window, message, wparam, lparam) };
         };
         match message {
-            UPDATE => state.show(window),
+            // The second one also comes when the taskbar turns dark or light.
+            UPDATE | WM_SETTINGCHANGE => state.show(window),
             // The taskbar can go away without a word, and may not be there yet.
             WM_TIMER => {
                 if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data(window)) } == 0 {
@@ -341,9 +344,31 @@ fn data(window: HWND) -> NOTIFYICONDATAW {
     }
 }
 
+/// The logo's own dark or light, whichever can be seen on the taskbar.
+fn ink() -> [u8; 3] {
+    let mut light = 0_u32;
+    let mut size = size_of::<u32>() as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut light).cast(),
+            &mut size,
+        );
+    }
+    if light == 0 {
+        [0xef, 0xea, 0xdc]
+    } else {
+        [0x25, 0x23, 0x20]
+    }
+}
+
 fn draw(view: &View) -> HICON {
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
-    let pixels: Vec<u8> = icon(size, view)
+    let pixels: Vec<u8> = icon(size, view, ink())
         .into_iter()
         .flat_map(|[alpha, red, green, blue]| [blue, green, red, alpha])
         .collect();

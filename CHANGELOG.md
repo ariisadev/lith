@@ -4,6 +4,7 @@
 
 ### Added
 
+- Lith has its logo: in the sidebar, as the icon of the program, its window and its entry in application menus on Linux and Windows, and in the tray. The tray icon follows the colour of the taskbar on Windows and KDE, with a dot while instant replay is on and a triangle for a problem.
 - Windows can open Lith at login, in the tray and without a window. It is off until you turn it on in Settings.
 - Screens wider than 4096 pixels are recorded in full size, in HEVC, if the graphics card can do that. Otherwise the picture is made to fit, as before.
 - Experimental: AMD (AMF) and Intel (Quick Sync) graphics cards can be chosen on Windows. **Automatic** does not use them yet.

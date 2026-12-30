@@ -8,5 +8,6 @@ binary=target/release/lith-client
 archive=target/lith-linux-$(uname -m).tar.gz
 tar -czf "$archive" --transform 's,^,lith/,' --owner=0 --group=0 \
     "$binary" packaging/lith.desktop packaging/install.sh packaging/uninstall.sh \
-    README.md CHANGELOG.md LICENSE target/THIRD-PARTY-LICENSES.txt crates/client/assets/fonts/OFL.txt
+    README.md CHANGELOG.md LICENSE target/THIRD-PARTY-LICENSES.txt crates/client/assets/fonts/OFL.txt \
+    crates/client/assets/brand
 echo "$archive"
