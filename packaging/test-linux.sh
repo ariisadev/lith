@@ -21,7 +21,16 @@ for file in bin/lith-client share/applications/org.lith.Client.desktop \
     share/licenses/lith/Rubik-OFL.txt; do
     [ -f "$tmp/dest/usr/$file" ] || { echo "Install is missing $file" >&2; exit 1; }
 done
-DESTDIR="$tmp/dest" PREFIX=/usr sh "$bundle/packaging/uninstall.sh"
+entry="$tmp/config/autostart/org.lith.Client.desktop"
+mkdir -p "$tmp/config/autostart"
+echo 'Comment=Save instant replay clips' >"$entry"
+XDG_CONFIG_HOME="$tmp/config" DESTDIR="$tmp/dest" PREFIX=/usr sh "$bundle/packaging/uninstall.sh"
+[ -f "$entry" ] || { echo "A staged uninstall removed the user's login entry" >&2; exit 1; }
+XDG_CONFIG_HOME="$tmp/config" DESTDIR= PREFIX="$tmp/prefix" sh "$bundle/packaging/uninstall.sh"
+[ ! -e "$entry" ] || { echo "Uninstall left the login entry behind" >&2; exit 1; }
+echo 'Comment=Someone else' >"$entry"
+XDG_CONFIG_HOME="$tmp/config" DESTDIR= PREFIX="$tmp/prefix" sh "$bundle/packaging/uninstall.sh"
+[ -f "$entry" ] || { echo "Uninstall removed a file that is not Lith's" >&2; exit 1; }
 [ -f "$tmp/dest/usr/share/lith/clips/keep" ]
 [ -f "$tmp/dest/usr/share/lith/settings/keep" ]
 [ ! -e "$tmp/dest/usr/bin/lith-client" ]
