@@ -638,7 +638,7 @@ impl App {
             .into()
     }
 
-    fn selection_bar(&self, split: bool) -> Element<'_, Message> {
+    fn selection_bar<'a>(&'a self, split: bool) -> Element<'a, Message> {
         let marked: Vec<_> = self
             .clips
             .iter()
@@ -660,30 +660,45 @@ impl App {
                 style::size(size)
             )
         };
+        // Iced hands a button's focus to whatever takes its place, so the question and the usual
+        // actions each have a place of their own.
+        let place = |actions: iced::widget::Row<'a, Message>| -> Element<'a, Message> {
+            let actions = actions.spacing(style::NEAR);
+            if split {
+                actions.into()
+            } else {
+                actions.wrap().vertical_spacing(style::NEAR).into()
+            }
+        };
         let actions = if self.confirm_delete {
             row![
-                style::action("Move to trash", style::destructive)
-                    .on_press_maybe(idle.then_some(Message::Delete)),
-                style::action("Cancel", style::secondary).on_press(Message::CancelDelete),
+                space(),
+                place(row![
+                    style::action("Move to trash", style::destructive)
+                        .on_press_maybe(idle.then_some(Message::Delete)),
+                    style::action("Cancel", style::secondary).on_press(Message::CancelDelete),
+                ])
             ]
         } else {
             let all_favorite = !marked.is_empty() && marked.iter().all(|clip| clip.favorite);
             row![
-                style::action("Select all", style::secondary).on_press(Message::MarkAll),
-                style::action(
-                    if all_favorite {
-                        "Remove from favorites"
-                    } else {
-                        "Add to favorites"
-                    },
-                    style::secondary
-                )
-                .on_press_maybe(idle.then_some(Message::Favorite(!all_favorite))),
-                style::action("Move to trash", style::danger)
-                    .on_press_maybe(idle.then_some(Message::ConfirmDelete)),
+                place(row![
+                    style::action("Select all", style::secondary).on_press(Message::MarkAll),
+                    style::action(
+                        if all_favorite {
+                            "Remove from favorites"
+                        } else {
+                            "Add to favorites"
+                        },
+                        style::secondary
+                    )
+                    .on_press_maybe(idle.then_some(Message::Favorite(!all_favorite))),
+                    style::action("Move to trash", style::danger)
+                        .on_press_maybe(idle.then_some(Message::ConfirmDelete)),
+                ]),
+                space()
             ]
-        }
-        .spacing(style::NEAR);
+        };
         if split {
             row![
                 container(text(words).size(style::SMALL)).width(Length::Fill),
@@ -695,7 +710,7 @@ impl App {
         } else {
             column![
                 container(text(words).size(style::SMALL)).center_y(style::CONTROL),
-                actions.wrap().vertical_spacing(style::NEAR)
+                actions
             ]
             .spacing(style::NEAR)
             .into()

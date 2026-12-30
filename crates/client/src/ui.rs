@@ -2473,6 +2473,35 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmation_takes_over_no_focus() {
+        let mut app = app();
+        app.tab = Tab::Clips;
+        app.clips = vec![Clip::at("/clips/a.mp4")];
+        app.selecting = true;
+        app.marked.insert(app.clips[0].path.clone());
+        for focused in ["Select all", "Add to favorites", "Move to trash"] {
+            app.confirm_delete = false;
+            let view = app.view(window::Id::unique());
+            let mut screen = harness::Screen::new(view, WINDOW.width, WINDOW.height);
+            let words = screen.seen().text(focused);
+            while !screen
+                .seen()
+                .focused
+                .is_some_and(|(button, _)| button.contains(words.center()))
+            {
+                screen.operate::<()>(Box::new(focusable::focus_next()));
+            }
+            let tree = screen.into_tree();
+            key(&mut app, Named::Delete);
+            assert!(app.confirm_delete);
+            let view = app.view(window::Id::unique());
+            let mut screen = harness::Screen::resume(view, WINDOW.width, WINDOW.height, tree);
+            let pressed = screen.press(Named::Enter).0;
+            assert!(pressed.is_empty(), "{focused}: {pressed:?}");
+        }
+    }
+
+    #[test]
     fn a_full_row_of_games_gets_a_scrollbar() {
         let mut app = app();
         app.tab = Tab::Clips;

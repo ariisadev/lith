@@ -93,6 +93,20 @@ impl Operation for Seen {
 
 impl<'a> Screen<'a> {
     pub fn new(element: impl Into<Element<'a, Message>>, width: f32, height: f32) -> Self {
+        Self::resume(element, width, height, Tree::empty())
+    }
+
+    /// What the widgets remember, to show the next view with, as the runtime does.
+    pub fn into_tree(self) -> Tree {
+        self.tree
+    }
+
+    pub fn resume(
+        element: impl Into<Element<'a, Message>>,
+        width: f32,
+        height: f32,
+        mut tree: Tree,
+    ) -> Self {
         static FONTS: std::sync::Once = std::sync::Once::new();
         FONTS.call_once(|| {
             let mut fonts = iced::advanced::graphics::text::font_system()
@@ -113,7 +127,7 @@ impl<'a> Screen<'a> {
             .expect("headless renderer");
         let mut element = element.into();
         let size = Size::new(width, height);
-        let mut tree = Tree::new(element.as_widget());
+        tree.diff(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,
             &renderer,
