@@ -276,9 +276,47 @@ pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
     result.map_err(|error| error.to_string())
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn set_start_at_login(_enabled: bool) -> Result<(), String> {
-    Ok(())
+/// Add Lith to the programs that Windows starts after login, or remove it. Only for this user, and
+/// people can also turn it off in the Task Manager.
+#[cfg(windows)]
+pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
+    set_login_program("Lith", enabled)
+}
+
+#[cfg(windows)]
+fn set_login_program(name: &str, enabled: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
+    };
+    let key = windows_sys::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let code = if enabled {
+        let program = std::env::current_exe().map_err(|error| error.to_string())?;
+        // Names of files cannot hold quotes on Windows.
+        let mut command: Vec<u16> = vec![u16::from(b'"')];
+        command.extend(std::os::windows::ffi::OsStrExt::encode_wide(
+            program.as_os_str(),
+        ));
+        command.extend("\" --background\0".encode_utf16());
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key,
+                name.as_ptr(),
+                REG_SZ,
+                command.as_ptr().cast(),
+                (command.len() * 2) as u32,
+            )
+        }
+    } else {
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name.as_ptr()) }
+    };
+    match code {
+        ERROR_SUCCESS => Ok(()),
+        ERROR_FILE_NOT_FOUND if !enabled => Ok(()),
+        code => Err(std::io::Error::from_raw_os_error(code as i32).to_string()),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -318,6 +356,36 @@ mod tests {
             "{entry}"
         );
         assert!(login_entry(Path::new("/opt/a\nExec=evil")).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_starts_lith_after_login_only_if_asked_to() {
+        // Another name, so that the test leaves a real entry alone.
+        let name = format!("Lith test {}", std::process::id());
+        let read = || {
+            let output = std::process::Command::new("reg")
+                .args([
+                    "query",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                ])
+                .arg(&name)
+                .output()
+                .unwrap();
+            let words = String::from_utf8_lossy(&output.stdout).into_owned();
+            output.status.success().then_some(words)
+        };
+        assert_eq!(read(), None);
+        set_login_program(&name, true).unwrap();
+        let entry = read().unwrap();
+        let program = std::env::current_exe().unwrap();
+        let expected = format!("\"{}\" --background", program.display());
+        assert!(entry.contains(&expected), "{entry}");
+        set_login_program(&name, false).unwrap();
+        assert_eq!(read(), None);
+        // Turning it off twice is no problem.
+        set_login_program(&name, false).unwrap();
     }
 
     #[test]

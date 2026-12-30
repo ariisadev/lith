@@ -54,6 +54,7 @@ Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
 - [ ] Press **F9** with the window closed. **Expected:** a sound, a "Replay saved" notification and a new clip.
 - [ ] Left-click the icon. **Expected:** the window comes back, with replay still on. Close it again and start `lith-client.exe`. **Expected:** the same.
 - [ ] Right-click the icon. **Expected:** a menu that closes when you click elsewhere. Try **Turn off instant replay**, **Turn on instant replay** and **Record everything**. The icon is an empty ring while replay is off.
+- [ ] Turn on **Open Lith at login** under **Settings → Startup and alerts**, then sign out and in. **Expected:** Lith is in the tray, without a window, and nothing is being recorded. Turn it off again.
 - [ ] In Task Manager, restart **Windows Explorer**. **Expected:** the icon comes back within a few seconds.
 - [ ] While **Record everything** runs, right-click the icon and choose **Quit Lith**. **Expected:** the long clip is saved, the icon goes away, and Task Manager shows no `lith-client.exe` or `ffmpeg.exe` after a few seconds.
 - [ ] Open Lith again. **Expected:** your settings and clips are still there, and **Turn on** works.

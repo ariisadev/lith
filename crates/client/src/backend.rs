@@ -727,12 +727,15 @@ pub async fn run(
         board.clone(),
         background,
     )));
-    #[cfg(not(target_os = "linux"))]
-    let _ = background;
     #[cfg(target_os = "linux")]
     let mut tray: Option<ksni::Handle<tray::Tray>> = None;
     #[cfg(windows)]
     let tray = tray::windows::Tray::start(sender.clone(), board.clone());
+    #[cfg(windows)]
+    if background && tray.is_none() {
+        // Without a tray icon the window is the only way to reach Lith.
+        board.lock().requests.push(Request::Reveal);
+    }
     let mut tray_view = tray::View::default();
 
     let start = preferences.behavior.start_buffer;

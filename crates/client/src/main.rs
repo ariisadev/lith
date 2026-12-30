@@ -38,8 +38,7 @@ use tokio::sync::oneshot;
 fn main() -> iced::Result {
     #[cfg(windows)]
     platform::install_panic_log();
-    let background =
-        cfg!(target_os = "linux") && std::env::args().nth(1).as_deref() == Some("--background");
+    let background = std::env::args().nth(1).as_deref() == Some("--background");
     if std::env::args().nth(1).as_deref() == Some("--check") {
         std::process::exit(check());
     }
@@ -63,7 +62,7 @@ fn main() -> iced::Result {
         return Ok(());
     }
     #[cfg(windows)]
-    if std::env::args_os().nth(1).is_some() {
+    if !background && std::env::args_os().nth(1).is_some() {
         eprintln!("Windows replay is controlled from Lith's window and its tray icon");
         std::process::exit(1);
     }
@@ -82,6 +81,13 @@ fn main() -> iced::Result {
         status.warn(problem);
         // Settings may have changed, so do not stay hidden.
         status.requests.push(Request::Reveal);
+    }
+    // The ZIP can be unpacked somewhere else at any time, which leaves the old place behind.
+    #[cfg(windows)]
+    if preferences.behavior.start_at_login
+        && let Err(error) = desktop::set_start_at_login(true)
+    {
+        eprintln!("Lith: could not renew the login entry: {error}");
     }
     let backend = {
         let (sender, board, preferences) = (sender.clone(), board.clone(), preferences.clone());
