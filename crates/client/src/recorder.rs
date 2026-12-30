@@ -984,6 +984,45 @@ fn remove_unlisted_segments(dir: &Path, before: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// What the indexes said last, for `keep_indexes`.
+type Known = std::collections::HashMap<PathBuf, String>;
+
+/// FFmpeg writes an index anew for each segment. On a full disk that leaves an empty one, although
+/// the segments are all there, and nothing would know them any more. Write back what it said.
+fn keep_indexes(dir: &Path, known: &mut Known) -> io::Result<()> {
+    let indexes = segment_indexes(dir)?;
+    known.retain(|index, _| indexes.iter().any(|(_, path)| path == index));
+    for (_, index) in indexes {
+        let text = fs::read_to_string(&index)?;
+        if text.contains('\n') {
+            known.insert(index, text);
+            continue;
+        }
+        let Some(text) = known.get(&index) else {
+            continue;
+        };
+        let mut rows: Vec<&str> = text.split_inclusive('\n').collect();
+        loop {
+            // Beside it first, so that a failure does not leave half of it.
+            let beside = index.with_extension("kept");
+            let result =
+                fs::write(&beside, rows.concat()).and_then(|()| fs::rename(&beside, &index));
+            match result {
+                Ok(()) => break,
+                Err(_) if !rows.is_empty() => {
+                    // The oldest piece makes room for the others.
+                    let _ = fs::remove_file(&beside);
+                    if let Some(name) = rows.remove(0).split(',').next() {
+                        let _ = fs::remove_file(dir.join(name));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The newest `count` finished segments of the newest series that has any.
 fn completed_segments(dir: &Path, count: usize) -> io::Result<(u32, Vec<(PathBuf, f64)>)> {
     let indexes = segment_indexes(dir)?;
@@ -1286,6 +1325,7 @@ impl AudioInputs {
 /// Recorder state shared with the capture thread and the interface.
 #[derive(Clone)]
 struct Shared {
+    fps: u32,
     gate: Arc<Mutex<()>>,
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -1299,6 +1339,28 @@ struct Shared {
     microphone_mute: Arc<MicrophoneMute>,
     sound: Arc<SoundHealth>,
     byte_limit: u64,
+}
+
+impl Shared {
+    /// Whether the finished segments in `dir` reach `moment`.
+    fn covers(&self, dir: &Path, moment: Instant) -> bool {
+        let timeline = self.report.lock().unwrap().timeline.clone();
+        let Some((index, origin)) = timeline else {
+            return false;
+        };
+        // The moment fell between two runs, so what is finished now is the closest footage.
+        if origin > moment {
+            return true;
+        }
+        // FFmpeg's index can end up to two frames after the segment's last picture.
+        let moment = moment + Duration::from_secs_f64(3.0 / f64::from(self.fps));
+        fs::read_to_string(dir.join(index))
+            .ok()
+            .and_then(|csv| csv.lines().last()?.rsplit(',').next()?.parse::<f64>().ok())
+            .is_some_and(|end| {
+                Duration::try_from_secs_f64(end).is_ok_and(|end| origin + end >= moment)
+            })
+    }
 }
 
 /// Where footage that was turned off continues.
@@ -1705,10 +1767,15 @@ fn record(
     Ok(end)
 }
 
+/// Less than a few seconds of footage need.
+const NEARLY_FULL: u64 = 16 * 1024 * 1024;
+
 /// Delete old footage and say what is ready, on a thread that recording never waits for.
 fn keep_house(dir: &Path, segment_count: usize, shared: &Shared) -> io::Result<()> {
     let mut failures = 0;
     let mut cleaned_before = 0;
+    let mut known = Known::new();
+    let mut told = false;
     loop {
         // Often enough that finished footage shows up soon after FFmpeg lists it.
         std::thread::sleep(Duration::from_millis(250));
@@ -1719,7 +1786,20 @@ fn keep_house(dir: &Path, segment_count: usize, shared: &Shared) -> io::Result<(
         } else {
             shared.run_start.load(Ordering::Acquire)
         };
-        if before > cleaned_before && remove_unlisted_segments(dir, before).is_ok() {
+        // FFmpeg only fails now and then on a full disk, and nothing new arrives meanwhile.
+        let full = crate::platform::free_space(dir).is_some_and(|free| free < NEARLY_FULL);
+        if full && !std::mem::replace(&mut told, full) {
+            *shared.warning.lock().unwrap() = Some(format!(
+                "The disk with the replay buffer is full, so new footage may be missing. Free some space on {}",
+                dir.parent().unwrap_or(dir).display()
+            ));
+        }
+        told &= full;
+        // Without its index a segment looks like one that nobody needs.
+        if keep_indexes(dir, &mut known).is_ok()
+            && before > cleaned_before
+            && remove_unlisted_segments(dir, before).is_ok()
+        {
             cleaned_before = before;
         }
         if done {
@@ -1959,11 +2039,13 @@ impl FfmpegRecorder {
         report: BufferReport,
         gate: Arc<Mutex<()>>,
     ) -> Self {
-        let free = crate::platform::free_space(&dir);
+        // Footage that is continued already uses some of what was free before.
+        let free = crate::platform::free_space(&dir).map(|free| free + report.bytes);
         // Somebody who chooses the processor or a size gets that, however slow it is.
         let in_full =
             settings.encoder == "Software" || settings.width.is_some_and(|width| width > 4096);
         let shared = Shared {
+            fps: settings.fps,
             gate,
             active: Arc::default(),
             stop: Arc::default(),
@@ -2076,22 +2158,13 @@ impl FfmpegRecorder {
 
     /// Whether finished segments already include everything shown at `moment`.
     fn covers(&self, moment: Instant) -> bool {
-        let timeline = self.shared.report.lock().unwrap().timeline.clone();
-        let Some((index, origin)) = timeline else {
-            return false;
-        };
-        // The moment fell between two runs, so what is finished now is the closest footage.
-        if origin > moment {
-            return true;
-        }
-        // FFmpeg's index can end up to two frames after the segment's last picture.
-        let moment = moment + Duration::from_secs_f64(3.0 / f64::from(self.settings.fps));
-        fs::read_to_string(self.dir.join(index))
-            .ok()
-            .and_then(|csv| csv.lines().last()?.rsplit(',').next()?.parse::<f64>().ok())
-            .is_some_and(|end| {
-                Duration::try_from_secs_f64(end).is_ok_and(|end| origin + end >= moment)
-            })
+        self.shared.covers(&self.dir, moment)
+    }
+
+    /// Where clips go from now on, also those of footage that exists already.
+    pub fn set_output(&mut self, settings: &Settings) {
+        self.settings.output = settings.output.clone();
+        self.settings.filename_prefix = settings.filename_prefix.clone();
     }
 
     /// Snapshot the replay once it includes `moment`, so a clip shows what prompted the save.
@@ -2110,7 +2183,20 @@ impl FfmpegRecorder {
 
     fn snapshot(&self) -> io::Result<ClipSnapshot> {
         let _lock = self.shared.gate.lock().unwrap();
-        let (series, files) = completed_segments(&self.dir, self.segment_count())?;
+        let (series, mut files) = completed_segments(&self.dir, self.segment_count())?;
+        // Housekeeping may not have removed the oldest ones yet.
+        let mut bytes = 0u64;
+        let mut sizes = Vec::new();
+        for (file, _) in &files {
+            sizes.push(fs::metadata(file)?.len());
+            bytes += sizes[sizes.len() - 1];
+        }
+        let mut surplus = 0;
+        while bytes > BUFFER_BYTES && surplus + 1 < files.len() {
+            bytes -= sizes[surplus];
+            surplus += 1;
+        }
+        files.drain(..surplus);
         if files.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -2137,14 +2223,7 @@ impl FfmpegRecorder {
                 .unwrap_or_default(),
             copies: Vec::new(),
         };
-        let mut bytes = 0u64;
         for (index, (file, _)) in files.iter().enumerate() {
-            bytes = bytes.saturating_add(fs::metadata(file)?.len());
-            if bytes > BUFFER_BYTES {
-                return Err(io::Error::other(
-                    "Replay snapshot exceeds the buffer storage budget",
-                ));
-            }
             let destination = snapshot.dir.join(format!("{index:09}.ts"));
             if let Some(input) = crate::platform::snapshot_file(file, &destination)? {
                 snapshot.copies.push((input, destination));
@@ -2175,6 +2254,8 @@ impl FfmpegRecorder {
             if let Some(thread) = self.keeper.take() {
                 let _ = thread.join();
             }
+            // It stays for a while with its footage, but takes no more pictures.
+            self.shared.queued.free_spares();
             if let Ok((_, segments)) = completed_segments(&self.dir, self.segment_count()) {
                 self.shared.report.lock().unwrap().available_seconds =
                     segments.iter().map(|(_, duration)| duration).sum();
@@ -2352,6 +2433,12 @@ fn holds_hevc(segment: &Path) -> io::Result<bool> {
     }))
 }
 
+/// How long FFmpeg may take to join this many bytes. A slow external disk that is read and written
+/// at once manages less than 10 MB/s, and a recording that times out would do so on every retry.
+fn export_limit(bytes: u64) -> Duration {
+    Duration::from_secs(60 + bytes / 5_000_000)
+}
+
 fn export_segments(
     snapshot: &Path,
     segments: &[(PathBuf, f64)],
@@ -2419,6 +2506,8 @@ fn export_segments(
             "Corrupt replay segment",
         ));
     }
+    // It may have been removed since recording began.
+    fs::create_dir_all(output_dir)?;
     let temp_dir = output_dir.join(format!(".lith-export-{}-{nonce}", std::process::id()));
     crate::platform::private_dir_builder().create(&temp_dir)?;
     let temp = temp_dir.join("clip.mp4");
@@ -2453,8 +2542,7 @@ fn export_segments(
                 if index == 0 { "default" } else { "0" }.into(),
             ]);
         }
-        // Assume at least 50 MB/s so long recordings get enough time.
-        let limit = Duration::from_secs(60 + total / 50_000_000);
+        let limit = export_limit(total);
         run_export_tool(command.arg(&temp), limit)?;
         // Concat can stop early and still succeed, so count packets independently of it.
         // The concat protocol opens every file at once, so stay well below the descriptor limit.
@@ -2492,6 +2580,8 @@ fn export_segments(
                 "Exported clip is incomplete; nothing was saved",
             ));
         }
+        // The pieces it was made of are deleted next, so it has to be on the disk by then.
+        fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -2499,7 +2589,11 @@ fn export_segments(
         for suffix in 0..1000 {
             let path = output_dir.join(format!("{prefix}-{timestamp}-{suffix}.mp4"));
             match crate::platform::publish(&temp, &path) {
-                Ok(()) => return Ok(path),
+                Ok(()) => {
+                    #[cfg(unix)]
+                    let _ = File::open(output_dir).and_then(|folder| folder.sync_all());
+                    return Ok(path);
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -3140,6 +3234,7 @@ pub(crate) mod tests {
             .filter(|path| path.extension().is_some_and(|ext| ext == "ts"))
             .max()
             .unwrap();
+        let whole = fs::read(&last).unwrap();
         fs::write(&last, b"cut short").unwrap();
         let clips = recording.finish().unwrap();
         recorder.stop();
@@ -3179,6 +3274,23 @@ pub(crate) mod tests {
         let rescued = session::recover(&output.0, "lith").remove(0).unwrap();
         assert!(rescued.0.exists());
         assert_eq!(rescued.1, Some(damaged.clone()));
+        // Files that have their full length, but whose end never reached the disk.
+        for (folder, kept) in [(4, whole.len() / 376 * 188), (5, 0)] {
+            let mut bytes = whole.clone();
+            bytes[kept..].fill(0);
+            fs::write(&last, bytes).unwrap();
+            let folder = output.0.join(format!(".lith-recording-{folder}-0"));
+            crate::platform::private_dir_builder()
+                .create(&folder)
+                .unwrap();
+            for entry in fs::read_dir(&staged.0).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(entry.path(), folder.join(entry.file_name())).unwrap();
+            }
+            let rescued = session::recover(&output.0, "lith").remove(0).unwrap();
+            assert!(rescued.0.exists());
+            assert_eq!(rescued.1, Some(folder));
+        }
         assert!(session::recover(&output.0, "lith").is_empty());
         #[cfg(unix)]
         {
@@ -3188,8 +3300,8 @@ pub(crate) mod tests {
         }
         fs::remove_dir_all(&damaged).unwrap();
         fs::remove_file(rescued.0).unwrap();
-        // Working folders are gone, except where someone else's file was kept.
-        assert_eq!(fs::read_dir(&output.0).unwrap().count(), 3);
+        // Working folders are gone, except where someone else's file or damaged footage was kept.
+        assert_eq!(fs::read_dir(&output.0).unwrap().count(), 7);
         let kept = fs::read_dir(&orphan).unwrap().collect::<Vec<_>>();
         assert_eq!(kept.len(), 1);
         assert_eq!(fs::read(orphan.join("concat.txt")).unwrap(), b"keep");
@@ -3248,6 +3360,138 @@ pub(crate) mod tests {
             ..Settings::default()
         };
         FfmpegRecorder::start_in(settings, replay, counting_capture(0, Arc::default()))
+    }
+
+    #[test]
+    fn an_index_that_a_full_disk_emptied_does_not_cost_the_footage() {
+        let dir = scratch_dir("emptied");
+        let index = dir.0.join(segment_index(0, 0));
+        let rows = ["seg_000000000.ts,0,2\n", "seg_000000001.ts,2,4\n"];
+        for row in rows {
+            fs::write(dir.0.join(row.split(',').next().unwrap()), b"footage").unwrap();
+        }
+        fs::write(&index, rows.concat()).unwrap();
+        let mut known = Known::new();
+        keep_indexes(&dir.0, &mut known).unwrap();
+        fs::write(&index, b"").unwrap();
+        // A run that has written nothing yet has an empty index, too.
+        let next = dir.0.join(segment_index(0, 1));
+        fs::write(&next, b"").unwrap();
+        keep_indexes(&dir.0, &mut known).unwrap();
+        remove_unlisted_segments(&dir.0, u32::MAX).unwrap();
+        assert_eq!(completed_segments(&dir.0, 9).unwrap().1.len(), 2);
+        assert_eq!(fs::read(&next).unwrap(), b"");
+        fs::remove_file(&index).unwrap();
+        keep_indexes(&dir.0, &mut known).unwrap();
+        assert!(
+            known.is_empty() && !index.exists(),
+            "a removed one is not made again"
+        );
+    }
+
+    /// `unshare -rm sh -c 'mount -t tmpfs -o size=24m none /mnt && LITH_SMALL_DISK=/mnt cargo test
+    /// full_disk -- --ignored'`
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "fills the disk that LITH_SMALL_DISK names"]
+    fn a_full_disk_does_not_cost_the_replay() {
+        let root = PathBuf::from(std::env::var_os("LITH_SMALL_DISK").unwrap());
+        let mut recorder = synthetic(&root);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while recorder.report().available_seconds < 6.0 {
+            assert!(Instant::now() < deadline, "no footage");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let filler = root.join("filler");
+        let mut file = File::create(&filler).unwrap();
+        while file.write_all(&[7; 4096]).is_ok() {}
+        // It may go on with what housekeeping frees, or give up. The footage must be there.
+        let filled = Instant::now();
+        let mut least = f64::MAX;
+        while filled.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(500));
+            least = least.min(recorder.report().available_seconds);
+        }
+        let warning = recorder.take_warning().unwrap();
+        assert!(warning.contains("full"), "{warning}");
+        recorder.halt();
+        drop(file);
+        fs::remove_file(&filler).unwrap();
+        let seconds = recorder.report().available_seconds;
+        eprintln!("{:?}, {seconds} s left", recorder.error.lock().unwrap());
+        assert!(seconds >= 4.0, "{seconds}");
+        assert!(recorder.snapshot().unwrap().save().unwrap().exists());
+    }
+
+    #[test]
+    fn joining_gets_time_for_slow_disks() {
+        // Three hours at 15 Mbit/s on a disk that copies 6 MB per second.
+        assert!(export_limit(20_000_000_000) > Duration::from_secs(20_000 / 6));
+        assert!(export_limit(0) >= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn clips_follow_a_new_folder_and_a_large_replay_can_be_saved() {
+        let root = scratch_dir("follow");
+        let mut recorder = synthetic(&root.0);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while recorder.report().available_seconds < 4.0 {
+            assert!(Instant::now() < deadline, "no footage");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        recorder.halt();
+        // The settings changed, and that folder was even removed again.
+        let settings = Settings {
+            output: root.0.join("new/clips"),
+            filename_prefix: "moved".into(),
+            ..Settings::default()
+        };
+        recorder.set_output(&settings);
+        let clip = recorder.snapshot().unwrap().save().unwrap();
+        assert!(clip.starts_with(&settings.output));
+        assert!(
+            clip.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("moved-")
+        );
+        // More than the limit, because housekeeping comes a moment later than the save.
+        let (_, segments) = completed_segments(&recorder.dir, 99).unwrap();
+        let count = segments.len();
+        let first = fs::OpenOptions::new()
+            .write(true)
+            .open(&segments[0].0)
+            .unwrap();
+        first.set_len(BUFFER_BYTES).unwrap();
+        let snapshot = recorder.snapshot().unwrap();
+        assert_eq!(snapshot.segments.len(), count - 1);
+        assert!(snapshot.save().unwrap().exists());
+    }
+
+    #[test]
+    fn a_recording_reaches_the_moment_it_was_stopped() {
+        let root = scratch_dir("reach");
+        let mut recorder = synthetic(&root.0);
+        let ready = |more: f64| {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let before = recorder.report().available_seconds;
+            while recorder.report().available_seconds < before + more {
+                assert!(Instant::now() < deadline, "no footage");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        ready(2.0);
+        let recording = recorder.start_recording().unwrap();
+        ready(2.0);
+        // Shortly after a boundary the piece that is listed next ended before this.
+        let pressed = Instant::now() + Duration::from_millis(100);
+        std::thread::sleep(Duration::from_millis(100));
+        recording.finish().unwrap();
+        assert!(
+            recorder.covers(pressed),
+            "it ended without its last moments"
+        );
+        recorder.stop();
     }
 
     #[test]

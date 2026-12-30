@@ -101,6 +101,11 @@
 - On Windows, a microphone or playback device that was unplugged stayed silent after it came back, and four such changes within a minute ended the recording. It now goes on with silence and uses the device again.
 - On Windows, sound could tear while a game and the encoder used every core, because it was fetched into a very small buffer at normal priority.
 - Long recordings had a short hole or a cut in their sound every few minutes, because no sound device keeps time exactly like the computer. Sound now stays within about 10 ms without them.
+- A full disk could cost the whole replay, although its footage was still there. It is kept now, and Lith says that the disk is full.
+- A recording could not be recovered after a power cut if its last pieces were empty, and long recordings could not be joined on slow disks.
+- Clips are written to the disk completely before the recording they were made from is deleted.
+- A new clip folder is used at once, and one that was removed is made again. Before, saves failed until replay was turned off and on.
+- Saving a replay that filled its 512 MB failed now and then, and stopping a recording could cut off its last second.
 - A recording that a crash interrupted is recovered as soon as Lith opens, not only when instant replay is turned on.
 - Screens wider than 4096 pixels, such as 5120×1440, could not be recorded with a graphics card, and **Automatic** used the processor, which was too slow for them. The picture is now made to fit.
 - Sound was thrown away when FFmpeg was held up for more than about 200 ms, which was heard as crackling while the PC was busy. It can now wait for two seconds.

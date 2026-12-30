@@ -185,6 +185,11 @@ impl Backend {
             self.microphone = None;
         }
         self.settings = preferences.settings;
+        // A clip folder is chosen anew because the old one is full or gone.
+        let kept = self.kept.as_ref().map(|kept| &kept.recorder);
+        for recorder in self.recorder.iter().chain(kept) {
+            recorder.lock().unwrap().set_output(&self.settings);
+        }
         self.show_microphone();
         self.auto_game_detection = preferences.auto_game_detection;
         self.behavior = preferences.behavior;
@@ -1054,6 +1059,7 @@ async fn start_capture(
             }
             let node = response.streams().first().ok_or("No screen was selected")?.pipe_wire_node_id();
             let fd = screencast.open_pipe_wire_remote(&session).await.map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&settings.output).map_err(|e| format!("The clip folder cannot be used: {e}"))?;
             // Taken only now, so footage survives a start that is refused or cancelled.
             let buffer = kept.and_then(|kept| kept.lock().unwrap().hand_over());
             FfmpegRecorder::start(fd, node, settings, buffer).map(Some).map_err(|e| e.to_string())
@@ -1075,6 +1081,9 @@ async fn start_capture(
     mut stop: oneshot::Receiver<()>,
 ) -> CaptureResult {
     let recorder = tokio::task::spawn_blocking(move || {
+        // Before the footage is taken, which would be lost if this failed.
+        settings.validate()?;
+        std::fs::create_dir_all(&settings.output)?;
         let buffer = kept.and_then(|kept| kept.lock().unwrap().hand_over());
         FfmpegRecorder::start(settings, buffer)
     })

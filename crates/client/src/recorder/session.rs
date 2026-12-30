@@ -2,10 +2,10 @@
 
 use super::{Shared, all_segments, export_segments, segment_number};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,8 @@ const MIN_FREE: u64 = 512 * 1024 * 1024;
 
 pub struct Recording {
     pub started: Instant,
-    stop: Arc<AtomicBool>,
+    /// When the recording was asked to end.
+    stop: Arc<OnceLock<Instant>>,
     worker: Option<JoinHandle<io::Result<Vec<PathBuf>>>>,
 }
 
@@ -39,7 +40,7 @@ impl Recording {
         let last = all_segments(&buffer)?
             .pop()
             .and_then(|(_, run, name, _)| Some((run, segment_number(&name)?)));
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(OnceLock::new());
         let stopping = stop.clone();
         let worker = thread::Builder::new()
             .name("lith-recording".into())
@@ -53,7 +54,7 @@ impl Recording {
 
     /// Ask the recording to end after the segment being written now.
     pub fn request_stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.stop.set(Instant::now());
     }
 
     pub fn is_finished(&self) -> bool {
@@ -84,7 +85,7 @@ fn collect(
     output: &Path,
     prefix: &str,
     shared: &Shared,
-    stop: &AtomicBool,
+    stop: &OnceLock<Instant>,
     mut last: Option<(PathBuf, u32)>,
 ) -> io::Result<Vec<PathBuf>> {
     let mut folders: Vec<Folder> = Vec::new();
@@ -93,10 +94,12 @@ fn collect(
     'recording: loop {
         // Read before copying, so the final segments of a stopped recorder are still collected.
         let ended = shared.done.load(Ordering::Acquire);
-        let stopping = stop.load(Ordering::Relaxed);
-        let waiting_for_final = deadline.is_some();
+        // Also before: what is listed below then reaches the moment of the request.
+        let covered = stop
+            .get()
+            .is_some_and(|moment| shared.covers(buffer, *moment));
         let now = Instant::now();
-        if stopping || ended {
+        if stop.get().is_some() || ended {
             deadline.get_or_insert(now + Duration::from_secs(5));
         }
         let expired = deadline.is_some_and(|deadline| now >= deadline);
@@ -137,7 +140,6 @@ fn collect(
                 continue;
             }
         };
-        let mut copied = false;
         for (source, series, run, name, number, duration) in segments {
             if source.is_none()
                 || last.as_ref().is_some_and(|(previous_run, previous)| {
@@ -182,11 +184,9 @@ fn collect(
                         .open(folder.path.join(INDEX))?,
                     "{name},{duration:.6}"
                 )?;
-                copied = true;
             }
         }
-        // The first segment to finish after the request is the one that covers it.
-        if ended || expired || (waiting_for_final && copied) {
+        if ended || expired || covered {
             break;
         }
         thread::sleep(POLL);
@@ -202,6 +202,8 @@ fn collect(
 }
 
 fn create_folder(output: &Path, series: u32, tracks: &[String]) -> io::Result<Folder> {
+    // It may have been removed since recording began.
+    fs::create_dir_all(output)?;
     for nonce in 0..1000 {
         let path = output.join(format!("{PREFIX}{}-{nonce}", std::process::id()));
         match crate::platform::private_dir_builder().create(&path) {
@@ -253,12 +255,12 @@ fn rescue(
     prefix: &str,
 ) -> io::Result<(PathBuf, Option<PathBuf>)> {
     let mut segments = listed(folder, INDEX)?;
+    // What was written in the last minutes may not have reached the disk.
+    let recent = segments.len().saturating_sub(100);
     let intact = segments
         .iter()
-        .take_while(|(path, _)| {
-            fs::symlink_metadata(path)
-                .is_ok_and(|file| file.is_file() && file.len() > 0 && file.len() % 188 == 0)
-        })
+        .enumerate()
+        .take_while(|(index, (path, _))| intact(path, *index >= recent).unwrap_or(false))
         .count();
     if intact == segments.len() || intact == 0 {
         return Ok((join(folder, lock, output, prefix)?, None));
@@ -268,6 +270,26 @@ fn rescue(
     // Without its index the folder is not recovered a second time.
     fs::rename(folder.join(INDEX), folder.join("damaged.csv"))?;
     Ok((clip, Some(folder.to_owned())))
+}
+
+/// Whether a segment is whole. After a power cut a file can have its full length and hold zeros.
+fn intact(path: &Path, thorough: bool) -> io::Result<bool> {
+    let file = fs::symlink_metadata(path)?;
+    if !file.is_file() || file.len() == 0 || file.len() % 188 != 0 {
+        return Ok(false);
+    }
+    if !thorough {
+        return Ok(true);
+    }
+    let mut segment = io::BufReader::new(File::open(path)?);
+    let mut packet = [0; 188];
+    for _ in 0..file.len() / 188 {
+        segment.read_exact(&mut packet)?;
+        if packet[0] != 0x47 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn export(
