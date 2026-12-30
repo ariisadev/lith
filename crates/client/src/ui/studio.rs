@@ -2290,7 +2290,7 @@ impl App {
                 heading("Format".into(), "For the whole video.".into()),
                 style::segments(
                     [
-                        ("Original", None),
+                        ("As is", None),
                         ("9:16", Some(Aspect::Tall)),
                         ("1:1", Some(Aspect::Square)),
                         ("16:9", Some(Aspect::Wide)),
