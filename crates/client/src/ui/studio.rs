@@ -136,6 +136,25 @@ type AfterSave = (
     Box<dyn FnOnce(&mut App) -> Task<Message> + Send>,
 );
 
+/// A running export. It outlives the clip it came from, so the app keeps it.
+pub(super) struct ExportJob {
+    id: u64,
+    pub(super) media: PathBuf,
+    pub(super) progress: Arc<Mutex<u32>>,
+    /// Stops it.
+    cancel: Arc<AtomicBool>,
+}
+
+impl ExportJob {
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
 /// Everything Studio keeps while a clip is open.
 pub(super) struct Studio {
     pub project: Option<Project>,
@@ -193,8 +212,6 @@ pub(super) struct Studio {
     save_error: Option<String>,
     pub progress: Option<Arc<Mutex<u32>>>,
     exported: Option<PathBuf>,
-    /// Stops the running export.
-    cancel: Arc<AtomicBool>,
     /// Stops the playback that is being prepared.
     preview_cancel: Arc<AtomicBool>,
     export: Export,
@@ -246,7 +263,6 @@ impl Default for Studio {
             save_error: None,
             progress: None,
             exported: None,
-            cancel: Arc::default(),
             preview_cancel: Arc::default(),
             export: Export::default(),
             format_open: false,
@@ -365,6 +381,12 @@ impl Studio {
 
     pub(super) fn finishing_save(&self) -> bool {
         self.after_save.is_some() || self.quitting || self.trashing
+    }
+
+    /// Nothing new is started while the last work is being finished.
+    pub(super) fn quit_when_done(&mut self) {
+        self.after_save = None;
+        self.quitting = true;
     }
 
     pub(super) fn defer_quit(&mut self) -> bool {
@@ -711,6 +733,9 @@ impl App {
     /// Render the timeline with everything on it, so that it can be played.
     fn prepare_playback(&mut self) -> Task<Message> {
         let studio = &mut self.studio;
+        if studio.quitting {
+            return Task::none();
+        }
         if studio.preparing {
             studio.prepare_again = true;
             return Task::none();
@@ -720,6 +745,7 @@ impl App {
         };
         studio.prepare_again = false;
         studio.preparing = true;
+        self.preview_renders += 1;
         let generation = studio.player_generation;
         let cancel = Arc::new(AtomicBool::new(false));
         studio.preview_cancel = cancel.clone();
@@ -780,6 +806,10 @@ impl App {
                                 move |result| Message::StudioMusic(opened, None, result),
                             ));
                         }
+                        let exporting = self.export.as_ref();
+                        self.studio.progress = exporting
+                            .filter(|job| job.media == project.media)
+                            .map(|job| job.progress.clone());
                         self.studio.kept = Some(project.clone());
                         self.studio.project = Some(project);
                         self.studio.preview = preview;
@@ -1171,6 +1201,13 @@ impl App {
             }
             Message::StudioPreviewRendered(generation, result) => {
                 self.studio.preparing = false;
+                self.preview_renders = self.preview_renders.saturating_sub(1);
+                if self.studio.quitting {
+                    if let Ok(path) = result {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return self.quit();
+                }
                 if generation == self.studio.player_generation {
                     self.studio.prepare_again = false;
                     match result {
@@ -1370,7 +1407,11 @@ impl App {
                 });
             }
             Message::StudioExport(export) => self.studio.export = export,
-            Message::StudioCancel => self.studio.cancel.store(true, Ordering::Relaxed),
+            Message::StudioCancel => {
+                if let Some(job) = &self.export {
+                    job.cancel();
+                }
+            }
             Message::StudioChange(change) if self.studio.progress.is_none() => {
                 let selected = self.studio.selected;
                 let height = self.studio.video().1;
@@ -1494,7 +1535,7 @@ impl App {
                 }
                 return self.update(Message::ActionDone(result));
             }
-            Message::StudioRender if self.studio.progress.is_none() => {
+            Message::StudioRender if self.export.is_none() && !self.studio.finishing_save() => {
                 let Some(project) = self.studio.project.clone() else {
                     return Task::none();
                 };
@@ -1502,7 +1543,14 @@ impl App {
                 let progress = Arc::new(Mutex::new(0));
                 self.studio.progress = Some(progress.clone());
                 let cancel = Arc::new(AtomicBool::new(false));
-                self.studio.cancel = cancel.clone();
+                self.exports += 1;
+                let id = self.exports;
+                self.export = Some(ExportJob {
+                    id,
+                    media: project.media.clone(),
+                    progress: progress.clone(),
+                    cancel: cancel.clone(),
+                });
                 let export = self.studio.export;
                 return blocking(
                     move || {
@@ -1510,22 +1558,38 @@ impl App {
                             *progress.lock().unwrap() = percent
                         })
                     },
-                    Message::StudioRendered,
+                    move |result| Message::StudioRendered(id, result),
                 );
             }
-            Message::StudioRendered(result) => {
-                self.studio.progress = None;
+            Message::StudioRendered(id, result) => {
+                let Some(job) = self.export.take_if(|job| job.id == id) else {
+                    return Task::none();
+                };
+                // The clip that is open now may be another one.
+                let open = self.studio.project.as_ref();
+                let own = open.is_some_and(|project| project.media == job.media);
+                if own {
+                    self.studio.progress = None;
+                }
+                let mut scan = Task::none();
                 match result {
                     Ok(path) => {
                         self.notice = "Video exported to your clips.".into();
-                        self.studio.exported = Some(path);
-                        return self.scan();
+                        if own {
+                            self.studio.exported = Some(path);
+                        }
+                        scan = self.scan();
                     }
-                    Err(_) if self.studio.cancel.load(Ordering::Relaxed) => {
-                        self.notice = "Export cancelled.".into();
+                    Err(_) if job.cancelled() => self.notice = "Export cancelled.".into(),
+                    Err(error) => {
+                        let name = file_name(&job.media);
+                        self.notice = format!("Could not export {name}: {error}");
                     }
-                    Err(error) => self.notice = format!("Could not export the video: {error}"),
                 }
+                if self.studio.quitting {
+                    return self.quit();
+                }
+                return scan;
             }
             Message::StudioBack if !self.studio.loading => {
                 return self.after_project_write(SaveBarrier::Written, |app| {
@@ -1716,7 +1780,7 @@ impl App {
                 )
             } else {
                 style::icon_action(style::EXPORT, "Export", style::primary, style::on_accent)
-                    .on_press(Message::StudioRender)
+                    .on_press_maybe(self.export.is_none().then_some(Message::StudioRender))
                     .into()
             })
             .into()

@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use studio::Studio;
+use studio::{ExportJob, Studio};
 use timeline::Selected;
 use tokio::sync::mpsc;
 
@@ -99,6 +99,9 @@ const NAV_ITEM: f32 = 46.0;
 const NAV_GAP: f32 = 4.0;
 /// Previews kept in memory, about 520 kB each.
 const PREVIEW_LIMIT: usize = 100;
+
+/// How long a second quit counts as an answer to the first.
+const QUIT_AGAIN: Duration = Duration::from_secs(10);
 
 fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -475,7 +478,7 @@ enum Message {
     StudioZoom(f32),
     StudioSaved(Result<(), String>),
     StudioRender,
-    StudioRendered(Result<PathBuf, String>),
+    StudioRendered(u64, Result<PathBuf, String>),
     StudioBack,
 }
 
@@ -562,6 +565,13 @@ struct App {
     /// Film and sound of clips that were opened, if they are to stay loaded.
     loaded: std::collections::VecDeque<studio::Loaded>,
     studio: Studio,
+    export: Option<ExportJob>,
+    /// Counts exports, to tell their results apart.
+    exports: u64,
+    /// Playback renders that have not come back yet.
+    preview_renders: usize,
+    /// When it was last said that quitting would stop an export.
+    quit_asked: Option<Instant>,
     hovered: Option<PathBuf>,
     /// Counts opened pages, so that each one moves into place.
     pages: u64,
@@ -630,6 +640,10 @@ impl App {
             export_encoder: "Auto",
             compression_notice: String::new(),
             studio: Studio::default(),
+            export: None,
+            exports: 0,
+            preview_renders: 0,
+            quit_asked: None,
             loaded: Default::default(),
             hovered: None,
             pages: 0,
@@ -690,7 +704,31 @@ impl App {
     }
 
     fn quit(&mut self) -> Task<Message> {
+        if let Some(job) = &self.export
+            && !job.cancelled()
+        {
+            // An export is not thrown away without a word: only quitting again stops it.
+            if self
+                .quit_asked
+                .is_none_or(|asked| asked.elapsed() > QUIT_AGAIN)
+            {
+                self.quit_asked = Some(Instant::now());
+                self.notice = "An export is running. Quit again to stop it.".into();
+                // Quitting from the tray, the words need a window.
+                return match self.window_id {
+                    Some(_) => Task::none(),
+                    None => self.open_window(),
+                };
+            }
+            job.cancel();
+        }
+        // Renders take their files and FFmpeg with them, so they are waited for.
+        self.studio.stop();
         if self.studio.defer_quit() {
+            return Task::none();
+        }
+        if self.export.is_some() || self.preview_renders > 0 {
+            self.studio.quit_when_done();
             return Task::none();
         }
         if let Some(project) = self.studio.unsaved()
@@ -1770,6 +1808,7 @@ impl App {
                 .is_some_and(|toast| toast.until.is_some() || toast.leaving.is_some())
             || self.compression.is_some()
             || self.studio.waiting()
+            || self.export.is_some()
         {
             let tick = iced::time::every(Duration::from_millis(250));
             subscriptions.push(tick.map(|_| Message::Tick));
@@ -1942,11 +1981,55 @@ impl App {
             // A stack is as large as its first layer.
             stack![pill.height(nav_top(Tab::Diagnostics) + NAV_ITEM), items],
             space().height(Length::Fill),
+            self.export_card(),
             self.recorder_card(),
         ])
         .width(if narrow { RAIL } else { SIDEBAR })
         .height(Length::Fill)
         .padding(iced::Padding::from([12, 15]).bottom(4))
+        .into()
+    }
+
+    /// A running export, wherever the header of its clip does not show it.
+    fn export_card(&self) -> Element<'_, Message> {
+        let shown_above = self.tab == Tab::Studio && self.studio.progress.is_some();
+        let Some(job) = self.export.as_ref().filter(|_| !shown_above) else {
+            return space().into();
+        };
+        let percent = *job.progress.lock().unwrap();
+        let cancel = style::icon_button(
+            style::CLOSE,
+            "Cancel export",
+            style::body,
+            Some(Message::StudioCancel),
+        );
+        let card: Element<'_, Message> = if self.narrow() {
+            column![text(format!("{percent}%")).size(style::TINY), cancel]
+                .align_x(Alignment::Center)
+                .into()
+        } else {
+            let words = column![
+                text(format!("Exporting {percent}%"))
+                    .size(style::SMALL)
+                    .font(style::MEDIUM),
+                style::progress(0.0..=100.0, percent as f32),
+            ]
+            .spacing(6);
+            row![words, cancel]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+        };
+        let raised = |theme: &iced::Theme| style::filled_shape(theme.palette().background, 24.0);
+        let inside = if self.narrow() {
+            iced::Padding::from(4)
+        } else {
+            iced::Padding::from([8, 8]).left(16)
+        };
+        column![
+            container(card).padding(inside).style(raised),
+            space().height(style::NEAR)
+        ]
         .into()
     }
 
@@ -2402,6 +2485,77 @@ mod tests {
         assert_eq!(framing(&app), Some(tall));
         let _ = app.update(Message::StudioUndo);
         assert_eq!(framing(&app), None);
+    }
+
+    fn open_in_studio(app: &mut App, media: &str) {
+        let project = Project::of_track(media.into(), 5_000_000_000, 0);
+        let mut project = project;
+        project.clips = vec![TimelineClip {
+            position_ns: 0,
+            source_in_ns: 0,
+            source_out_ns: 5_000_000_000,
+            extra: None,
+        }];
+        app.tab = Tab::Studio;
+        let _ = app.update(Message::ProjectLoaded(Ok((
+            project,
+            None,
+            Some((1920, 1080)),
+            None,
+        ))));
+    }
+
+    #[test]
+    fn an_export_is_kept_and_told_apart_when_another_clip_is_opened() {
+        let mut app = app();
+        open_in_studio(&mut app, "one.mp4");
+        let _ = app.update(Message::StudioRender);
+        let first = app.exports;
+        assert!(app.studio.progress.is_some());
+        let _ = app.update(Message::EditClip("two.mp4".into()));
+        open_in_studio(&mut app, "two.mp4");
+        // It is still there to be seen and cancelled, and no second one starts beside it.
+        assert!(app.studio.progress.is_none());
+        let _ = app.update(Message::StudioRender);
+        assert_eq!(app.exports, first);
+        // Back at its own clip, the header has it again.
+        let _ = app.update(Message::EditClip("one.mp4".into()));
+        open_in_studio(&mut app, "one.mp4");
+        assert!(app.studio.progress.is_some());
+        let _ = app.update(Message::StudioCancel);
+        assert!(app.export.as_ref().unwrap().cancelled());
+        // The result of another export changes nothing.
+        let _ = app.update(Message::StudioRendered(first + 1, Ok("x.mp4".into())));
+        assert!(app.export.is_some());
+        let _ = app.update(Message::EditClip("two.mp4".into()));
+        open_in_studio(&mut app, "two.mp4");
+        let _ = app.update(Message::StudioRendered(first, Ok("one-edited.mp4".into())));
+        assert!(app.export.is_none() && app.studio.progress.is_none());
+        let _ = app.update(Message::StudioRender);
+        assert_eq!(app.exports, first + 1);
+    }
+
+    #[test]
+    fn quitting_asks_about_an_export_and_waits_for_every_render() {
+        let mut app = app();
+        app.window_id = Some(window::Id::unique());
+        open_in_studio(&mut app, "one.mp4");
+        let _ = app.update(Message::StudioRender);
+        let _ = app.update(Message::StudioPlayerToggle);
+        assert_eq!(app.preview_renders, 1);
+        let _ = app.quit();
+        assert!(app.notice.contains("Quit again"), "{}", app.notice);
+        assert!(!app.export.as_ref().unwrap().cancelled() && !app.board.lock().closing);
+        let _ = app.quit();
+        assert!(app.export.as_ref().unwrap().cancelled() && !app.board.lock().closing);
+        let _ = app.update(Message::StudioRendered(
+            app.exports,
+            Err("Cancelled".into()),
+        ));
+        // The playback render has not come back yet.
+        assert!(!app.board.lock().closing);
+        let _ = app.update(Message::StudioPreviewRendered(0, Err("Cancelled".into())));
+        assert!(app.board.lock().closing);
     }
 
     #[test]
