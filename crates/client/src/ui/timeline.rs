@@ -4,7 +4,7 @@ use super::motion::{Glide, SMOOTH};
 use super::{Message, style};
 use crate::studio::creative::Overlay;
 use crate::studio::edit::{self, Draft, Edge, Grip, Rules, span};
-use crate::studio::framing::{Framing, Layout};
+use crate::studio::framing::{DIM, Framing, Layout};
 use crate::studio::{Project, TimelineClip};
 use iced::advanced::text::Paragraph as _;
 use iced::alignment::Vertical;
@@ -1198,9 +1198,17 @@ impl Backdrop {
                 container(container(content).width(area.width).height(area.height))
                     .padding(iced::Padding::ZERO.top(area.y).left(area.x))
             };
-            let black = container(space().width(Length::Fill).height(Length::Fill))
-                .style(|_| container::Style::default().background(Color::BLACK));
-            let mut layers = stack![at(video, black.into())]
+            let black: Element<'_, Message> = match self.soft() {
+                Some(soft) => picture(soft)
+                    .content_fit(iced::ContentFit::Fill)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+                None => container(space().width(Length::Fill).height(Length::Fill))
+                    .style(|_| container::Style::default().background(Color::BLACK))
+                    .into(),
+            };
+            let mut layers = stack![at(video, black)]
                 .width(Length::Fill)
                 .height(Length::Fill);
             if let (Some(seen), Handle::Rgba { width, .. }) =
@@ -1230,6 +1238,55 @@ impl Backdrop {
         .into()
     }
 
+    /// The soft background's few pixels, taken from the image as FFmpeg takes them from the
+    /// video: averaged, dimmed, and left for the window to stretch.
+    fn soft(&self) -> Option<Handle> {
+        let (area, (across, down)) = self.layout.soft?;
+        let Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        } = &self.image
+        else {
+            return None;
+        };
+        let source = Size::new(self.layout.source.0 as f32, self.layout.source.1 as f32);
+        let content = self.content.unwrap_or(self.layout.source);
+        // Where the video lies in the source's shape and in the image, borders in both.
+        let seen = picture_area(source, content);
+        let inside = picture_area(Size::new(*width as f32, *height as f32), content);
+        let sample = |x: f32, y: f32| {
+            let (x, y) = ((x - seen.x) / seen.width, (y - seen.y) / seen.height);
+            if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) {
+                return [0; 3];
+            }
+            let x = ((inside.x + x * inside.width) as u32).min(width - 1);
+            let y = ((inside.y + y * inside.height) as u32).min(height - 1);
+            let at = ((y * width + x) * 4) as usize;
+            [pixels[at], pixels[at + 1], pixels[at + 2]]
+        };
+        const TAKEN: u32 = 8;
+        let mut few = Vec::with_capacity((across * down * 4) as usize);
+        for row in 0..down {
+            for column in 0..across {
+                let mut sum = [0_u32; 3];
+                for step in 0..TAKEN * TAKEN {
+                    let part = |at: u32, step: u32, count: u32| {
+                        (at as f32 + (step as f32 + 0.5) / TAKEN as f32) / count as f32
+                    };
+                    let x = area.x as f32 + part(column, step % TAKEN, across) * area.width as f32;
+                    let y = area.y as f32 + part(row, step / TAKEN, down) * area.height as f32;
+                    for (sum, value) in sum.iter_mut().zip(sample(x, y)) {
+                        *sum += u32::from(value);
+                    }
+                }
+                few.push(sum.map(|sum| f64::from(sum) / f64::from(TAKEN * TAKEN) * DIM));
+            }
+        }
+        Some(stretched(&few, (across, down)))
+    }
+
     /// Where the finished video's black lies on a stage of this size, the part of it that shows
     /// the source, and where the whole image goes so that just that part is seen.
     fn places(&self, stage: Size) -> (Rectangle, Rectangle, Rectangle) {
@@ -1238,6 +1295,7 @@ impl Backdrop {
             size,
             from,
             to,
+            ..
         } = self.layout;
         let video = picture_area(stage, size);
         let shown = video.width / size.0.max(1) as f32;
@@ -1273,6 +1331,40 @@ impl Backdrop {
         );
         (video, window, image)
     }
+}
+
+/// Stretched here as FFmpeg's bilinear scaler does it, most of the way: the software renderer
+/// rounds the place of a picture to whole pixels of it, which shows when those are large.
+fn stretched(few: &[[f64; 3]], (across, down): (u32, u32)) -> Handle {
+    const TIMES: u32 = 16;
+    // The two of the few on either side of a new pixel's middle, and how far it is between them.
+    let between = |at: u32, count: u32| {
+        let at = (f64::from(at) + 0.5) / f64::from(TIMES) - 0.5;
+        let at = at.clamp(0.0, f64::from(count - 1));
+        (at as u32, (at as u32 + 1).min(count - 1), at - at.floor())
+    };
+    let (width, height) = (across * TIMES, down * TIMES);
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let (top, bottom, under) = between(y, down);
+        for x in 0..width {
+            let (left, right, over) = between(x, across);
+            let of = |row: u32, column: u32| few[(row * across + column) as usize];
+            let corners = [
+                of(top, left),
+                of(top, right),
+                of(bottom, left),
+                of(bottom, right),
+            ];
+            for channel in 0..3 {
+                let [a, b, c, d] = corners.map(|corner| corner[channel]);
+                let (upper, lower) = (a + (b - a) * over, c + (d - c) * over);
+                pixels.push((upper + (lower - upper) * under).round() as u8);
+            }
+            pixels.push(255);
+        }
+    }
+    Handle::from_rgba(width, height, pixels)
 }
 
 /// The corners to pull at, and whether each is on the right and at the bottom.
@@ -2012,6 +2104,78 @@ mod tests {
         assert!(
             (seen(window.x + window.width) - (tall.from.x + tall.from.width) as f32).abs() < 0.5
         );
+    }
+
+    #[test]
+    fn the_soft_background_is_the_same_in_the_preview_and_the_export() {
+        use crate::studio::framing::{Aspect, layout};
+        let dir = std::env::temp_dir().join(format!("lith-soft-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let media = dir.join("clip.mp4");
+        let run = |args: &str, path: &std::path::Path| {
+            let mut command = tokio::process::Command::new("ffmpeg");
+            command
+                .args(["-v", "error"])
+                .args(args.split(' '))
+                .arg(path);
+            let limit = std::time::Duration::from_secs(20);
+            let output = crate::platform::media_output(&mut command, limit).unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        run(
+            "-f lavfi -i color=red:s=100x180:r=30:d=1 -f lavfi -i color=lime:s=120x180:r=30:d=1 -f lavfi -i color=blue:s=100x180:r=30:d=1 -filter_complex hstack=inputs=3 -c:v libx264 -pix_fmt yuv420p",
+            &media,
+        );
+        let framing = Framing {
+            fit: true,
+            blur: true,
+            ..Framing::new(Aspect::Square)
+        };
+        let mut project = crate::studio::Project::open_or_create(media.clone(), S)
+            .unwrap()
+            .0;
+        project.framing = Some(framing);
+        let exported =
+            crate::studio::render(&project, Default::default(), &Default::default(), &|_| {})
+                .unwrap();
+        let raw = dir.join("frame.raw");
+        run(
+            &format!(
+                "-i {} -frames:v 1 -pix_fmt rgb24 -f rawvideo",
+                exported.display()
+            ),
+            &raw,
+        );
+        let frame = std::fs::read(&raw).unwrap();
+        assert_eq!(frame.len(), 180 * 180 * 3);
+        let decoded = crate::ui::library::preview_at(&media, 0).unwrap();
+        let backdrop = Backdrop {
+            layout: layout((320, 180), Some(framing), None),
+            image: decoded.image,
+            content: decoded.size,
+        };
+        let Some(Handle::Rgba {
+            width,
+            height,
+            pixels,
+            ..
+        }) = backdrop.soft()
+        else {
+            panic!("no background");
+        };
+        assert_eq!((width, height), (384, 384));
+        // Points above the picture, at the middle of one of the few pixels each.
+        for column in [1, 12, 22] {
+            let of = |length: usize, few: usize| (few * 2 + 1) * length / 48;
+            let shown = &frame[(of(180, 1) * 180 + of(180, column)) * 3..][..3];
+            let few = &pixels[(of(384, 1) * 384 + of(384, column)) * 4..][..3];
+            for (one, two) in shown.iter().zip(few) {
+                assert!(one.abs_diff(*two) < 24, "{column}: {shown:?} {few:?}");
+            }
+        }
+        // It is there, and dim: red at the left.
+        assert!((90..160).contains(&pixels[(8 * 384 + 24) * 4]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -2293,7 +2293,13 @@ impl App {
                     &framing.fit,
                     move |fit| Message::StudioFraming(Some(Framing { fit, ..framing })),
                 ));
-                if !framing.fit {
+                if framing.fit {
+                    panel = panel.push(style::segments(
+                        [("Black", false), ("Blurred", true)],
+                        &framing.blur,
+                        move |blur| Message::StudioFraming(Some(Framing { blur, ..framing })),
+                    ));
+                } else {
                     let layout = self.studio.frame();
                     panel = panel.push(slider(
                         "Zoom",
