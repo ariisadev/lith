@@ -118,8 +118,15 @@ pub(super) fn capture(
                         chunk.stride(),
                     );
                     if let Some(bytes) = data.data()
-                        && let Some(frame) =
-                            packed_frame(bytes, offset, size, stride, format.width, format.height)
+                        && let Some(frame) = packed_frame(
+                            &queued,
+                            bytes,
+                            offset,
+                            size,
+                            stride,
+                            format.width,
+                            format.height,
+                        )
                         && sender.try_send(FrameMessage::Frame(now, frame)).is_ok()
                     {
                         sent = true;
@@ -371,7 +378,7 @@ mod tests {
                     frames.recv_timeout(Duration::from_millis(500))
                 {
                     queued.release();
-                    assert_eq!(bytes, vec![200; 64 * 36 * 4]);
+                    assert_eq!(bytes[..], vec![200; 64 * 36 * 4]);
                     count += 1;
                 }
             }

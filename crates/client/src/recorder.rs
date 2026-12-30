@@ -10,9 +10,7 @@ pub(crate) mod session;
 pub(crate) mod windows_audio;
 pub use audio_timeline::SoundReport;
 use audio_timeline::{MicrophoneMute, SoundHealth};
-#[cfg(test)]
-use shared::capture::packed_frame;
-use shared::capture::{Format, FrameGate, FrameMessage};
+use shared::capture::{Format, Frame, FrameGate, FrameMessage};
 #[cfg(unix)]
 mod pipewire_capture;
 #[cfg(unix)]
@@ -501,9 +499,17 @@ fn spawn_encoder(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(crate::platform::encoder_messages());
-    command
+    let child = command
         .spawn()
-        .map_err(|error| crate::platform::media_spawn_error("ffmpeg", error))
+        .map_err(|error| crate::platform::media_spawn_error("ffmpeg", error))?;
+    // A 4K picture takes 500 turns through a pipe of the usual 64 KiB. This is as large as the
+    // system allows by default. If it refuses, the pipe stays as it is.
+    #[cfg(target_os = "linux")]
+    if let Some(stdin) = &child.stdin {
+        use std::os::fd::AsRawFd;
+        unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 1024 * 1024) };
+    }
+    Ok(child)
 }
 
 fn audio_output_args(
@@ -626,6 +632,10 @@ impl Drop for EncoderProcess {
 
 struct RecordingProcess {
     child: EncoderProcess,
+    /// The last picture. FFmpeg may still read its memory through the pipe, so it is kept until
+    /// the next one has pushed it out, or until FFmpeg is gone.
+    #[cfg(unix)]
+    lent: Option<Arc<Frame>>,
     #[cfg(windows)]
     input: Option<FrameInput>,
 }
@@ -642,15 +652,19 @@ impl RecordingProcess {
         };
         Self {
             child: EncoderProcess(child),
+            #[cfg(unix)]
+            lent: None,
             #[cfg(windows)]
             input: Some(input),
         }
     }
 
-    fn write(&mut self, frame: &Arc<Vec<u8>>, stop: &AtomicBool) -> io::Result<()> {
+    fn write(&mut self, frame: &Arc<Frame>, stop: &AtomicBool) -> io::Result<()> {
         #[cfg(unix)]
         {
-            write_frame(&mut self.child.0, frame, stop)
+            write_frame(&mut self.child.0, frame, stop)?;
+            self.lent = Some(frame.clone());
+            Ok(())
         }
         #[cfg(windows)]
         {
@@ -683,7 +697,7 @@ impl Drop for RecordingProcess {
 
 #[cfg(any(windows, all(unix, test)))]
 struct FrameInput {
-    sender: mpsc::SyncSender<Arc<Vec<u8>>>,
+    sender: mpsc::SyncSender<Arc<Frame>>,
     completion: mpsc::Receiver<io::Result<()>>,
     thread: JoinHandle<()>,
 }
@@ -691,7 +705,7 @@ struct FrameInput {
 #[cfg(any(windows, all(unix, test)))]
 impl FrameInput {
     fn new(mut stdin: std::process::ChildStdin) -> Self {
-        let (sender, frames) = mpsc::sync_channel::<Arc<Vec<u8>>>(1);
+        let (sender, frames) = mpsc::sync_channel::<Arc<Frame>>(1);
         let (done, completion) = mpsc::sync_channel(1);
         let thread = std::thread::spawn(move || {
             while let Ok(frame) = frames.recv() {
@@ -709,7 +723,7 @@ impl FrameInput {
         }
     }
 
-    fn write(&self, child: &mut Child, frame: Arc<Vec<u8>>, stop: &AtomicBool) -> io::Result<()> {
+    fn write(&self, child: &mut Child, frame: Arc<Frame>, stop: &AtomicBool) -> io::Result<()> {
         self.sender
             .try_send(frame)
             .map_err(|_| io::Error::other("FFmpeg input unavailable"))?;
@@ -750,6 +764,35 @@ impl FrameInput {
     }
 }
 
+/// Put as much of a picture into the encoder's pipe as fits.
+#[cfg(unix)]
+fn fill_pipe(fd: std::os::fd::RawFd, bytes: &[u8], lend: bool) -> io::Result<usize> {
+    #[cfg(target_os = "linux")]
+    if lend {
+        let pages = libc::iovec {
+            iov_base: bytes.as_ptr().cast_mut().cast(),
+            iov_len: bytes.len(),
+        };
+        // The pipe gets the memory itself. Copying 4K at 60 FPS takes most of a core here, and
+        // slows FFmpeg down as well.
+        let lent = unsafe { libc::vmsplice(fd, &pages, 1, libc::SPLICE_F_NONBLOCK) };
+        return usize::try_from(lent).map_err(|_| io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = lend;
+    let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+    usize::try_from(written).map_err(|_| io::Error::last_os_error())
+}
+
+/// Whether the memory of pictures this large can be lent to the pipe. The one before has to be out
+/// of it once a picture is written, because then its memory is used again. Twice the pipe's size
+/// leaves room for a reader that passes pages on instead of copying them, as `cat` does.
+#[cfg(target_os = "linux")]
+fn can_lend(fd: std::os::fd::RawFd, size: usize) -> bool {
+    let holds = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+    usize::try_from(holds).is_ok_and(|holds| holds > 0 && size / 2 >= holds)
+}
+
 #[cfg(unix)]
 fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -768,6 +811,10 @@ fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Resu
     {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(target_os = "linux")]
+    let lend = can_lend(fd, bytes.len());
+    #[cfg(not(target_os = "linux"))]
+    let lend = false;
     let mut remaining = bytes;
     let mut progress = Instant::now();
     let mut stop_deadline = None;
@@ -795,7 +842,7 @@ fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Resu
                 "FFmpeg stopped accepting frames",
             ));
         }
-        match stdin.write(remaining) {
+        match fill_pipe(fd, remaining, lend) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -841,7 +888,7 @@ fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Resu
 
 fn write_recording_frame(
     process: &mut RecordingProcess,
-    frame: &Arc<Vec<u8>>,
+    frame: &Arc<Frame>,
     stop: &AtomicBool,
     audio: bool,
 ) -> io::Result<()> {
@@ -1283,7 +1330,7 @@ impl Drop for Buffer {
 #[derive(Default)]
 struct Video {
     format: Option<Format>,
-    last_frame: Option<Arc<Vec<u8>>>,
+    last_frame: Option<Arc<Frame>>,
     /// Origin and slot count of the previous run, for counting slots lost in a restart.
     previous: Option<(Instant, u64)>,
 }
@@ -2434,7 +2481,7 @@ pub(crate) mod tests {
         let stop = AtomicBool::new(true);
         let began = Instant::now();
         let error = input
-            .write(&mut child.0, Arc::new(vec![0; 1024 * 1024]), &stop)
+            .write(&mut child.0, Arc::new(vec![0; 1024 * 1024].into()), &stop)
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         child.0.wait().unwrap();
@@ -2465,6 +2512,50 @@ pub(crate) mod tests {
                 .spawn()
                 .unwrap(),
         )
+    }
+
+    /// The memory of pictures is lent to FFmpeg and used again. A slow reader must still get
+    /// every picture as it was written.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn lent_pictures_arrive_unchanged_at_a_slow_reader() {
+        use std::os::fd::AsRawFd;
+        // Lent, just large enough for that, and two that are copied.
+        for size in [3 << 20, 2 << 20, 1 << 20, 300_000] {
+            let mut child = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let fd = child.stdin.as_ref().unwrap().as_raw_fd();
+            unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, 1 << 20) };
+            assert_eq!(can_lend(fd, size), size >= 2 << 20);
+            let mut output = child.stdout.take().unwrap();
+            let gate = FrameGate::new(30);
+            let reader = std::thread::spawn(move || {
+                let mut picture = vec![0; size];
+                for number in 1..=40u8 {
+                    // Held up in the middle of a picture, too.
+                    let (first, second) = picture.split_at_mut(size / 3);
+                    output.read_exact(first).unwrap();
+                    std::thread::sleep(Duration::from_millis(3));
+                    output.read_exact(second).unwrap();
+                    let wrong = picture.iter().filter(|byte| **byte != number).count();
+                    assert_eq!(wrong, 0, "picture {number} of {size} bytes");
+                }
+                assert_eq!(output.read(&mut [0]).unwrap(), 0);
+            });
+            let mut process = RecordingProcess::new(child);
+            let stop = AtomicBool::new(false);
+            for number in 1..=40u8 {
+                let source = vec![number; size];
+                let frame =
+                    shared::capture::packed_frame(&gate, &source, 0, size, 0, size as u32 / 4, 1);
+                process.write(&Arc::new(frame.unwrap()), &stop).unwrap();
+            }
+            process.close_input();
+            reader.join().unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -2650,7 +2741,10 @@ pub(crate) mod tests {
                     if !queued.claim() {
                         dropped.fetch_add(1, Ordering::Relaxed);
                     } else if sender
-                        .try_send(FrameMessage::Frame(time, vec![index as u8; 320 * 180 * 4]))
+                        .try_send(FrameMessage::Frame(
+                            time,
+                            vec![index as u8; 320 * 180 * 4].into(),
+                        ))
                         .is_ok()
                     {
                         sent.fetch_add(1, Ordering::Relaxed);
@@ -2761,7 +2855,7 @@ pub(crate) mod tests {
                     .map_err(io::Error::other)?;
                 let stale = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
                 sender
-                    .try_send(FrameMessage::Frame(stale, vec![7; 320 * 180 * 4]))
+                    .try_send(FrameMessage::Frame(stale, vec![7; 320 * 180 * 4].into()))
                     .map_err(io::Error::other)?;
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(10));
@@ -2811,7 +2905,7 @@ pub(crate) mod tests {
                         let level = u8::from(flash.load(Ordering::Relaxed)) * 255;
                         let frame = vec![level; 320 * 180 * 4];
                         sender
-                            .try_send(FrameMessage::Frame(Instant::now(), frame))
+                            .try_send(FrameMessage::Frame(Instant::now(), frame.into()))
                             .map_err(io::Error::other)?;
                     }
                     std::thread::sleep(Duration::from_millis(33));
@@ -2864,7 +2958,10 @@ pub(crate) mod tests {
                 while !stop.load(Ordering::Relaxed) {
                     if queued.claim() {
                         sender
-                            .try_send(FrameMessage::Frame(Instant::now(), vec![9; 320 * 180 * 4]))
+                            .try_send(FrameMessage::Frame(
+                                Instant::now(),
+                                vec![9; 320 * 180 * 4].into(),
+                            ))
                             .map_err(io::Error::other)?;
                     }
                     std::thread::sleep(Duration::from_millis(33));
@@ -3038,7 +3135,7 @@ pub(crate) mod tests {
                 if queued.claim() {
                     let shade = 40 + ((from + frame) * 9 % 180) as u8;
                     sender
-                        .try_send(FrameMessage::Frame(time, vec![shade; 320 * 180 * 4]))
+                        .try_send(FrameMessage::Frame(time, vec![shade; 320 * 180 * 4].into()))
                         .map_err(io::Error::other)?;
                 }
             }
@@ -3237,7 +3334,7 @@ pub(crate) mod tests {
                         // Pure green shows whether the colour matrix and tags agree.
                         let frame = [0, 255, 0, 0].repeat((size.0 * size.1) as usize);
                         sender
-                            .try_send(FrameMessage::Frame(Instant::now(), frame))
+                            .try_send(FrameMessage::Frame(Instant::now(), frame.into()))
                             .map_err(io::Error::other)?;
                     }
                     std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(fps)));
@@ -3340,7 +3437,7 @@ pub(crate) mod tests {
                         sender
                             .try_send(FrameMessage::Frame(
                                 Instant::now(),
-                                vec![level; 320 * 180 * 4],
+                                vec![level; 320 * 180 * 4].into(),
                             ))
                             .map_err(io::Error::other)?;
                     }
@@ -3471,7 +3568,10 @@ pub(crate) mod tests {
                         } else {
                             let offset = index as usize % SCROLL * WIDTH * 4;
                             let frame = texture[offset..offset + WIDTH * HEIGHT * 4].to_vec();
-                            if sender.try_send(FrameMessage::Frame(time, frame)).is_ok() {
+                            if sender
+                                .try_send(FrameMessage::Frame(time, frame.into()))
+                                .is_ok()
+                            {
                                 sent.fetch_add(1, Ordering::Relaxed);
                             } else {
                                 queued.release();
@@ -3526,6 +3626,143 @@ pub(crate) mod tests {
         assert!(drops * 100 <= accepted + drops, "over 1% queue drops");
         let (_, segments) = completed_segments(&buffer.0, recorder.segment_count()).unwrap();
         assert_decodes(&segments.last().unwrap().0);
+    }
+
+    /// What recording costs, for comparing before and after a change:
+    /// `LITH_PROFILE="1920x1080@60 VAAPI" cargo test --release profile -- --ignored --nocapture`.
+    /// Add `sound` for a private sound server.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "measures for ten seconds; LITH_PROFILE selects size, rate and encoder"]
+    fn profile() {
+        use shared::capture::packed_frame;
+        let wanted = std::env::var("LITH_PROFILE").unwrap_or("1920x1080@60 VAAPI".into());
+        let mut words = wanted.split(' ');
+        let (size, fps) = words.next().unwrap().split_once('@').unwrap();
+        let (width, height) = size.split_once('x').unwrap();
+        let (width, height): (u32, u32) = (width.parse().unwrap(), height.parse().unwrap());
+        let encoder = words.next().unwrap_or("VAAPI").to_owned();
+        let sound = words.next() == Some("sound");
+        let buffer = scratch_dir("profile");
+        let settings = Settings {
+            output: buffer.0.join("clips"),
+            duration: 30,
+            fps: fps.parse().unwrap(),
+            bitrate: 12_000,
+            encoder,
+            audio: sound,
+            ..Settings::default()
+        };
+        // Compositors pad their rows, so frames are copied row by row.
+        let stride = (width as usize * 4).next_multiple_of(256) + 256;
+        let texture: Vec<u8> = (0..stride * (height as usize + 120))
+            .map(|i| ((i / 4 % stride) ^ (i / stride)) as u8)
+            .collect();
+        let (copies, gate) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(None)));
+        let (timed, seen) = (copies.clone(), gate.clone());
+        let mut recorder = FfmpegRecorder::start_in(
+            settings,
+            buffer.0.clone(),
+            move |sender, stop, _, fps, queued: Arc<FrameGate>| {
+                *seen.lock().unwrap() = Some(queued.clone());
+                let format = Format {
+                    width,
+                    height,
+                    pixel: "bgra",
+                };
+                sender
+                    .try_send(FrameMessage::Format(format))
+                    .map_err(io::Error::other)?;
+                let origin = Instant::now();
+                let mut index = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    let time = origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
+                    std::thread::sleep(time.saturating_duration_since(Instant::now()));
+                    let offset = index as usize % 120 * stride;
+                    let bytes = stride * height as usize;
+                    let began = Instant::now();
+                    if queued.claim() {
+                        let frame = packed_frame(
+                            &queued,
+                            &texture,
+                            offset,
+                            bytes,
+                            stride as i32,
+                            width,
+                            height,
+                        )
+                        .unwrap();
+                        timed.lock().unwrap().push(began.elapsed());
+                        if sender.try_send(FrameMessage::Frame(time, frame)).is_err() {
+                            queued.release();
+                        }
+                    }
+                    index += 1;
+                }
+                Ok(())
+            },
+        );
+        // Processor seconds, page faults and resident megabytes of a process.
+        let usage = |pid: u32| {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let fields: Vec<f64> = stat
+                .rsplit(')')
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .map(|field| field.parse().unwrap_or(0.0))
+                .collect();
+            let field = |number: usize| fields.get(number).copied().unwrap_or(0.0);
+            (
+                (field(11) + field(12)) / 100.0,
+                field(7),
+                field(21) * 4096.0 / 1e6,
+            )
+        };
+        let encoder_pid = || recorder.shared.report.lock().unwrap().encoder_pid;
+        std::thread::sleep(Duration::from_secs(3));
+        copies.lock().unwrap().clear();
+        let gate = gate.lock().unwrap().clone().unwrap();
+        let (own, dropped) = (std::process::id(), gate.dropped());
+        let (before, encoder_before) = (usage(own), usage(encoder_pid().unwrap_or(0)));
+        let began = Instant::now();
+        let (mut waiting, mut most) = (Vec::new(), (0.0f64, 0.0f64));
+        while began.elapsed() < Duration::from_secs(7) {
+            std::thread::sleep(Duration::from_millis(5));
+            waiting.push(gate.waiting());
+            let memory = (usage(own).2, usage(encoder_pid().unwrap_or(0)).2);
+            most = (most.0.max(memory.0), most.1.max(memory.1));
+        }
+        let seconds = began.elapsed().as_secs_f64();
+        let (after, encoder_after) = (usage(own), usage(encoder_pid().unwrap_or(0)));
+        waiting.sort();
+        let mut copies = copies.lock().unwrap().clone();
+        copies.sort();
+        let at = |part: usize| (copies.len() - 1) * part / 100;
+        let millis = |time: Duration| time.as_secs_f64() * 1000.0;
+        eprintln!(
+            "PROFILE {wanted} | {} | {:.1} fps taken, {} dropped | copy {:.2} ms, 99% {:.2} ms | \
+             waiting {} most {} | Lith {:.0}% of a core, {:.0} MB, {:.0} faults/s | FFmpeg {:.0}%, {:.0} MB",
+            recorder.report().encoder,
+            copies.len() as f64 / seconds,
+            gate.dropped() - dropped,
+            millis(copies[at(50)]),
+            millis(copies[at(99)]),
+            waiting[waiting.len() / 2],
+            waiting.last().unwrap(),
+            (after.0 - before.0) / seconds * 100.0,
+            most.0 - texture_megabytes(stride, height),
+            (after.1 - before.1) / seconds,
+            (encoder_after.0 - encoder_before.0) / seconds * 100.0,
+            most.1,
+        );
+        assert_eq!(recorder.error.lock().unwrap().clone(), None);
+        recorder.halt();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn texture_megabytes(stride: usize, height: u32) -> f64 {
+        (stride * (height as usize + 120)) as f64 / 1e6
     }
 
     #[test]
@@ -3677,19 +3914,6 @@ pub(crate) mod tests {
         }
         assert_eq!(repeats_before(10.0, 2), Some(7));
         assert_eq!(repeats_before(1.0, 2), None);
-    }
-    #[test]
-    fn repacks_stride_and_offset() {
-        let bytes = [99, 1, 2, 3, 4, 0, 0, 5, 6, 7, 8, 0, 0];
-        assert_eq!(
-            packed_frame(&bytes, 1, 12, 6, 1, 2),
-            Some(vec![1, 2, 3, 4, 5, 6, 7, 8])
-        );
-        assert!(packed_frame(&bytes, 1, 9, 6, 1, 2).is_none());
-        assert_eq!(
-            packed_frame(&bytes, 7, 12, -6, 1, 2),
-            Some(vec![5, 6, 7, 8, 1, 2, 3, 4])
-        );
     }
     #[test]
     fn settings_bounds() {
@@ -4332,7 +4556,10 @@ pub(crate) mod tests {
                         }
                         if queued.claim() {
                             sender
-                                .try_send(FrameMessage::Frame(Instant::now(), picture.clone()))
+                                .try_send(FrameMessage::Frame(
+                                    Instant::now(),
+                                    picture.clone().into(),
+                                ))
                                 .map_err(io::Error::other)?;
                         }
                     }

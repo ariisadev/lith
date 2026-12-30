@@ -186,8 +186,16 @@ impl GraphicsCaptureApiHandler for Handler {
         let mut buffer = frame.buffer().map_err(io::Error::other)?;
         let pitch = i32::try_from(buffer.row_pitch()).map_err(io::Error::other)?;
         let bytes = buffer.as_raw_buffer();
-        let pixels = packed_frame(bytes, 0, bytes.len(), pitch, format.width, format.height)
-            .ok_or_else(|| io::Error::other("invalid Windows capture stride"))?;
+        let pixels = packed_frame(
+            &self.queued,
+            bytes,
+            0,
+            bytes.len(),
+            pitch,
+            format.width,
+            format.height,
+        )
+        .ok_or_else(|| io::Error::other("invalid Windows capture stride"))?;
         match self.sender.try_send(FrameMessage::Frame(time, pixels)) {
             Ok(()) => self.pacer.advance(time),
             Err(mpsc::TrySendError::Disconnected(_)) => control.stop(),
