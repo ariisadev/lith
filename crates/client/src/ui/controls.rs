@@ -523,3 +523,173 @@ impl Widget<Message, Theme, Renderer> for Switch {
         }
     }
 }
+
+/// Gives one of Iced's own controls, which only the pointer reaches, a place in the Tab order and
+/// keys of its own. Those keys stop here, even when there is nothing left to do with them.
+pub struct Keys<'a> {
+    content: Element<'a, Message>,
+    keys: Vec<(Named, Option<Message>)>,
+    radius: f32,
+}
+
+pub fn keys<'a>(
+    content: impl Into<Element<'a, Message>>,
+    keys: impl Into<Vec<(Named, Option<Message>)>>,
+    radius: f32,
+) -> Element<'a, Message> {
+    Element::new(Keys {
+        content: content.into(),
+        keys: keys.into(),
+        radius,
+    })
+}
+
+impl Widget<Message, Theme, Renderer> for Keys<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Touch>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Touch::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        operation.focusable(None, layout.bounds(), tree.state.downcast_mut::<Touch>());
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        let touch = tree.state.downcast_mut::<Touch>();
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(touch::Event::FingerPressed { .. }) => touch.focused = false,
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(key),
+                repeat,
+                ..
+            }) if touch.focused && !shell.is_event_captured() => {
+                if let Some((_, message)) = self.keys.iter().find(|(named, _)| named == key) {
+                    // A held arrow keeps going; a held Space or Enter does not.
+                    if let Some(message) = message
+                        && (!*repeat || matches!(key, Named::ArrowLeft | Named::ArrowRight))
+                    {
+                        shell.publish(message.clone());
+                    }
+                    shell.capture_event();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+        let bounds = layout.bounds();
+        let radius = self.radius.min(bounds.height / 2.0);
+        tree.state
+            .downcast_ref::<Touch>()
+            .outline(renderer, theme, bounds, radius);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}

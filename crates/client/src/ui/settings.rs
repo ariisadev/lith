@@ -3,6 +3,8 @@ use crate::desktop::Behavior;
 use crate::hotkey;
 use crate::recorder::{AudioTrackMode, BUFFER_BYTES};
 use crate::updates::{Channel, Found};
+#[cfg(target_os = "linux")]
+use iced::keyboard::key::Named;
 use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element, Length};
 
@@ -311,8 +313,8 @@ impl App {
                 "Microphone volume",
                 "Changes the recording only.",
                 row![
-                    style::slide(0..=100, volume, |volume: u8| {
-                        Message::Field(Field::MicrophoneVolume, volume.to_string())
+                    style::slide(0.0..=100.0, f32::from(volume), |volume| {
+                        Message::Field(Field::MicrophoneVolume, (volume as u8).to_string())
                     }),
                     style::note(format!("{volume}%")).width(38),
                 ]
@@ -538,15 +540,15 @@ impl App {
                 for application in applications {
                     if application.stable {
                         let id = application.id.clone();
-                        list = list.push(
-                            style::check(
-                                form.selected_audio_applications.contains(&id),
-                                application.name.clone(),
-                            )
-                            .on_toggle(move |included| {
-                                Message::AudioApplication(id.clone(), included)
-                            }),
-                        );
+                        let chosen = form.selected_audio_applications.contains(&id);
+                        let toggle = Some(Message::AudioApplication(id.clone(), !chosen));
+                        list = list.push(super::controls::keys(
+                            style::check(chosen, application.name.clone()).on_toggle(
+                                move |included| Message::AudioApplication(id.clone(), included),
+                            ),
+                            [(Named::Space, toggle.clone()), (Named::Enter, toggle)],
+                            6.0,
+                        ));
                     } else {
                         list = list.push(style::note(format!(
                             "{} cannot be recognized again, so it cannot be chosen",

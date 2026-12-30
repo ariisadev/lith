@@ -101,6 +101,16 @@ pub struct AudioSource {
     label: String,
 }
 
+#[cfg(all(test, unix))]
+impl AudioSource {
+    pub fn of(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            label: id.into(),
+        }
+    }
+}
+
 #[cfg(unix)]
 impl std::fmt::Display for AudioSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

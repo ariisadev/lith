@@ -1030,7 +1030,7 @@ impl App {
                 let caption = row![style::monogram(&name, 46.0), about]
                     .spacing(14)
                     .align_y(Alignment::Center);
-                iced::widget::mouse_area(stack![
+                super::controls::button(stack![
                     self.thumbnail(&game.latest.path, card),
                     container(space())
                         .width(card)
@@ -1047,8 +1047,9 @@ impl App {
                             ..Default::default()
                         }),
                 ])
+                .padding(0)
+                .style(style::picture)
                 .on_press(Message::OpenGame(game.filter))
-                .interaction(iced::mouse::Interaction::Pointer)
                 .into()
             }))
             .spacing(GAP)

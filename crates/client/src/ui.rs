@@ -2282,6 +2282,77 @@ mod tests {
         }
     }
 
+    /// Tab to every control of a page in turn and press a key on it.
+    fn press_everywhere(app: &App, pressed: Named) -> Vec<Message> {
+        let view = app.view(window::Id::unique());
+        let mut screen = harness::Screen::new(view, WINDOW.width, WINDOW.height);
+        let stops = screen.seen().controls.len();
+        (0..stops)
+            .flat_map(|_| {
+                screen.operate::<()>(Box::new(focusable::focus_next()));
+                screen.press(pressed).0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_keyboard_uses_lists_sliders_and_game_cards() {
+        let mut app = app();
+        app.tab = Tab::Recording;
+        app.form.audio = true;
+        app.form.microphone.enabled = true;
+        app.form.microphone_volume = "50".into();
+        #[cfg(unix)]
+        {
+            app.pulse_microphones = Some(Ok(vec![crate::recorder::AudioSource::of("usb")]));
+        }
+        #[cfg(windows)]
+        {
+            app.microphone_devices =
+                Some(Ok(vec![crate::recorder::windows_audio::Device::of("usb")]));
+        }
+        let messages = press_everywhere(&app, Named::ArrowRight);
+        let set = |wanted: Field| {
+            messages.iter().find_map(|message| match message {
+                Message::Field(field, value)
+                    if std::mem::discriminant(field) == std::mem::discriminant(&wanted) =>
+                {
+                    Some(value.as_str())
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(set(Field::MicrophoneSource), Some("usb"));
+        assert_eq!(set(Field::MicrophoneVolume), Some("55"));
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::AudioTracks(_)))
+        );
+
+        app.tab = Tab::Games;
+        app.clips = vec![Clip::at("/clips/a.mp4")];
+        assert!(
+            press_everywhere(&app, Named::Enter)
+                .iter()
+                .any(|message| matches!(message, Message::OpenGame(_)))
+        );
+    }
+
+    #[test]
+    fn a_focused_slider_keeps_the_arrows_to_itself() {
+        // Studio steps the playhead with arrows that no control wanted.
+        let slider = || style::slide(0.0..=10.0, 10.0, Message::StudioZoom);
+        let mut screen = harness::Screen::new(slider(), 200.0, 40.0);
+        assert!(!screen.press(Named::ArrowLeft).1);
+        screen.operate::<()>(Box::new(focusable::focus_next()));
+        let (messages, kept) = screen.press(Named::ArrowLeft);
+        assert!(kept && matches!(messages[..], [Message::StudioZoom(9.0)]));
+        // At the end there is nothing to do, and the playhead still stays.
+        let (messages, kept) = screen.press(Named::ArrowRight);
+        assert!(kept && messages.is_empty());
+    }
+
     #[test]
     fn tab_keeps_the_focused_control_in_sight() {
         let mut app = app();
