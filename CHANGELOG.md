@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Tray icon on Windows: closing the window keeps instant replay running, starting Lith again brings the window back, and the menu saves, records and quits.
+- Notifications on Windows when a replay is saved, and when recording stops while the window is closed.
+
+### Changed
+
+- The tray says when Lith is closing and still finishes your recordings.
+
 ## 0.1.0-alpha.1 (not released yet)
 
 ### Added

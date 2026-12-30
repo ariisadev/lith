@@ -13,7 +13,6 @@ mod recorder;
 mod smart_export;
 mod status;
 mod studio;
-#[cfg(target_os = "linux")]
 mod tray;
 mod ui;
 
@@ -28,7 +27,6 @@ use std::os::unix::fs::FileTypeExt;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::Duration;
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -65,7 +63,7 @@ fn main() -> iced::Result {
     }
     #[cfg(windows)]
     if std::env::args_os().nth(1).is_some() {
-        eprintln!("Windows replay is controlled from the Lith window");
+        eprintln!("Windows replay is controlled from Lith's window and its tray icon");
         std::process::exit(1);
     }
     // One copy runs at a time; opening Lith again brings its window back.
@@ -151,70 +149,75 @@ fn lose_window(board: &Board) {
     }
 }
 
-#[cfg(windows)]
-fn claim_instance() -> Option<Option<std::fs::File>> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MessageBoxW};
-    let open = || {
-        let folder = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Lith");
-        std::fs::create_dir_all(&folder).ok()?;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(folder.join("instance.lock"))
-            .ok()
-    };
-    let Some(lock) = open() else {
-        return Some(None);
-    };
-    match lock.try_lock() {
-        Ok(()) => Some(Some(lock)),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            let message: Vec<u16> = "Lith is already open or still finishing a recording.\0"
-                .encode_utf16()
-                .collect();
-            let title: Vec<u16> = "Lith\0".encode_utf16().collect();
-            unsafe {
-                MessageBoxW(
-                    std::ptr::null_mut(),
-                    message.as_ptr(),
-                    title.as_ptr(),
-                    MB_ICONINFORMATION,
-                );
-            }
-            None
-        }
-        Err(_) => Some(None),
-    }
-}
-
 /// Take the lock that only one copy of Lith holds, or show the copy that has it.
-#[cfg(unix)]
 fn claim_instance() -> Option<Option<std::fs::File>> {
-    let open = || {
-        let path = recorder::socket_path()?.with_extension("lock");
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-    };
-    // Without a runtime directory there is no lock to share, but recording can still work.
-    let Ok(lock) = open() else {
+    // Without a folder for it there is no lock to share, but recording can still work.
+    let Some(lock) = open_lock() else {
         return Some(None);
     };
     // The other copy may be starting, or finishing a recording after Quit.
     for attempt in 0..20 {
-        if lock.try_lock().is_ok() {
-            return Some(Some(lock));
+        match lock.try_lock() {
+            Ok(()) => return Some(Some(lock)),
+            Err(std::fs::TryLockError::Error(_)) if cfg!(windows) => return Some(None),
+            Err(_) => {}
         }
-        if ask_running(b"show\n").is_ok() {
+        if show_running() {
             return None;
         }
         if attempt < 19 {
             std::thread::sleep(Duration::from_millis(500));
         }
     }
+    say_busy();
+    None
+}
+
+#[cfg(windows)]
+fn open_lock() -> Option<std::fs::File> {
+    let folder = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Lith");
+    std::fs::create_dir_all(&folder).ok()?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join("instance.lock"))
+        .ok()
+}
+
+#[cfg(unix)]
+fn open_lock() -> Option<std::fs::File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(recorder::socket_path().ok()?.with_extension("lock"))
+        .ok()
+}
+
+#[cfg(windows)]
+use tray::windows::show_running;
+
+#[cfg(unix)]
+fn show_running() -> bool {
+    ask_running(b"show\n").is_ok()
+}
+
+#[cfg(windows)]
+fn say_busy() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MessageBoxW};
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            windows_sys::w!("Lith is already open or still finishing a recording."),
+            windows_sys::w!("Lith"),
+            MB_ICONINFORMATION,
+        );
+    }
+}
+
+#[cfg(unix)]
+fn say_busy() {
     eprintln!("Lith is still finishing a recording. Open it again in a moment.");
     if let Ok(runtime) = tokio::runtime::Runtime::new() {
         runtime.block_on(desktop::notify(
@@ -222,7 +225,6 @@ fn claim_instance() -> Option<Option<std::fs::File>> {
             "It is finishing a recording. Open it again in a moment.",
         ));
     }
-    None
 }
 
 #[cfg(unix)]

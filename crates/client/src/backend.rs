@@ -6,9 +6,7 @@ use crate::hotkey;
 use crate::recorder::session::Recording;
 use crate::recorder::{self, FfmpegRecorder, MicrophoneMuteStatus, Settings};
 use crate::status::Board;
-#[cfg(target_os = "linux")]
 use crate::status::Request;
-#[cfg(target_os = "linux")]
 use crate::tray;
 use crate::ui::preferences::Preferences;
 use crate::ui::{last, span};
@@ -612,7 +610,6 @@ impl Backend {
     }
 
     async fn shut_down(mut self) {
-        self.board.lock().closing = true;
         if let Some(starting) = self.starting.take() {
             cancel_start(starting).await;
         }
@@ -689,7 +686,8 @@ pub async fn run(
     let _ = background;
     #[cfg(target_os = "linux")]
     let mut tray: Option<ksni::Handle<tray::Tray>> = None;
-    #[cfg(target_os = "linux")]
+    #[cfg(windows)]
+    let tray = tray::windows::Tray::start(sender.clone(), board.clone());
     let mut tray_view = tray::View::default();
 
     let start = preferences.behavior.start_buffer;
@@ -741,27 +739,37 @@ pub async fn run(
             }
         }
         #[cfg(target_os = "linux")]
+        if let Some(task) = tray_task.take_if(|task| task.is_finished()) {
+            tray = task.await.ok().flatten();
+        }
         {
-            if let Some(task) = tray_task.take_if(|task| task.is_finished()) {
-                tray = task.await.ok().flatten();
-            }
-            let lost = board.lock().tray_lost;
+            // One lock for both, because the tray may come back in between.
+            let mut status = board.lock();
+            let lost = status.tray_lost;
             if lost.is_some_and(|lost| lost.elapsed() > Duration::from_secs(10)) {
-                let mut status = board.lock();
                 status.tray_lost = None;
                 status.tray = false;
                 status.requests.push(Request::Reveal);
             }
-            let view = tray::View::from(&*board.lock());
-            if let Some(tray) = &tray
-                && view != tray_view
-            {
-                tray_view = view.clone();
-                tray.update(|tray| tray.view = view).await;
-            }
+        }
+        let view = tray::View::from(&*board.lock());
+        if let Some(tray) = &tray
+            && view != tray_view
+        {
+            tray_view = view.clone();
+            show_in_tray(tray, view).await;
         }
     }
     drop(receiver);
+    // Finishing a recording can take a while after the window is gone.
+    let view = {
+        let mut status = board.lock();
+        status.closing = true;
+        tray::View::from(&*status)
+    };
+    if let Some(tray) = &tray {
+        show_in_tray(tray, view).await;
+    }
     backend.shut_down().await;
     #[cfg(unix)]
     {
@@ -906,9 +914,13 @@ fn recover_recordings(settings: &Settings, board: Arc<Board>) {
 /// Say once where Lith went when its window first closes.
 pub async fn explain_hiding() {
     #[cfg(unix)]
-    if let Some(marker) = screen_token_path().map(|path| path.with_file_name("tray-explained")) {
+    let marker = screen_token_path().map(|path| path.with_file_name("tray-explained"));
+    #[cfg(windows)]
+    let marker = std::env::var_os("LOCALAPPDATA")
+        .map(|folder| PathBuf::from(folder).join("Lith").join("tray-explained"));
+    if let Some(marker) = marker {
         let _ = marker.parent().map(std::fs::create_dir_all);
-        if OpenOptions::new()
+        if std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(marker)
@@ -921,6 +933,16 @@ pub async fn explain_hiding() {
             .await;
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn show_in_tray(tray: &ksni::Handle<tray::Tray>, view: tray::View) {
+    tray.update(|tray| tray.view = view).await;
+}
+
+#[cfg(windows)]
+async fn show_in_tray(tray: &tray::windows::Tray, view: tray::View) {
+    tray.update(view);
 }
 
 /// Show the tray icon, waiting for a desktop that is still starting.

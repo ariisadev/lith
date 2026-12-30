@@ -699,14 +699,12 @@ impl App {
             behavior.sound,
             with(|behavior, on| behavior.sound = on),
         ));
-        if cfg!(target_os = "linux") {
-            startup.push(style::switch(
-                "Show a notification when a replay is saved",
-                "",
-                behavior.notify,
-                with(|behavior, on| behavior.notify = on),
-            ));
-        }
+        startup.push(style::switch(
+            "Show a notification when a replay is saved",
+            "",
+            behavior.notify,
+            with(|behavior, on| behavior.notify = on),
+        ));
 
         let keep = |seconds| {
             Message::Behavior(Behavior {

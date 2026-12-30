@@ -1,9 +1,14 @@
 //! The tray icon that keeps Lith reachable while its window is closed.
 use crate::backend::Command;
 use crate::status::{Board, Request, Status};
+#[cfg(target_os = "linux")]
 use ksni::menu::{MenuItem, StandardItem};
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+#[cfg(windows)]
+pub mod windows;
 
 /// The parts of the status that the tray shows.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -16,6 +21,8 @@ pub struct View {
     recording: bool,
     problem: bool,
     microphone: bool,
+    /// Quit was chosen and the last recordings are being finished.
+    closing: bool,
 }
 
 impl From<&Status> for View {
@@ -25,7 +32,9 @@ impl From<&Status> for View {
         let failed = status.state == "Recording failed";
         let ready = status.available_seconds as u64;
         Self {
-            label: if live {
+            label: if status.closing {
+                "Closing, finishing your recordings".into()
+            } else if live {
                 format!(
                     "Instant replay is on, {}:{:02} ready",
                     ready / 60,
@@ -43,36 +52,95 @@ impl From<&Status> for View {
             recording: status.recording_seconds.is_some(),
             problem: failed || status.warning,
             microphone: status.microphone,
+            closing: status.closing,
         }
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Action {
+    Open,
+    Save,
+    Start,
+    Stop,
+    Record(bool),
+    Microphone(bool),
+    Quit,
+}
+
+impl Action {
+    fn run(self, board: &Board, sender: &mpsc::UnboundedSender<Command>) {
+        let command = match self {
+            Self::Open => return board.lock().requests.push(Request::Show),
+            Self::Quit => {
+                let mut status = board.lock();
+                if !status.window_lost {
+                    return status.requests.push(Request::Quit);
+                }
+                Command::Shutdown
+            }
+            Self::Save => Command::Save(None),
+            Self::Start => Command::Start,
+            Self::Stop => Command::Stop,
+            Self::Record(on) => Command::SetRecording(on),
+            Self::Microphone(on) => Command::SetMicrophone(on),
+        };
+        let _ = sender.send(command);
+    }
+}
+
+struct Item {
+    label: String,
+    enabled: bool,
+    action: Action,
+}
+
+/// What the menu offers below the line that says what Lith is doing, in groups.
+fn menu(view: &View) -> [Vec<Item>; 2] {
+    let item = |label: &str, enabled: bool, action| Item {
+        label: label.into(),
+        enabled: enabled && !view.closing,
+        action,
+    };
+    [
+        vec![
+            item("Open Lith", true, Action::Open),
+            item("Save replay", view.can_save, Action::Save),
+            if view.stopped {
+                item("Turn on instant replay", true, Action::Start)
+            } else if view.failed {
+                item("Discard footage", true, Action::Stop)
+            } else {
+                item("Turn off instant replay", true, Action::Stop)
+            },
+            if view.recording {
+                item("Stop recording", true, Action::Record(false))
+            } else {
+                item("Record everything", view.live, Action::Record(true))
+            },
+            // The settings stay as they are, so say that this is not for good.
+            if view.microphone {
+                item(
+                    "Turn microphone off for now",
+                    true,
+                    Action::Microphone(false),
+                )
+            } else {
+                item("Turn microphone on for now", true, Action::Microphone(true))
+            },
+        ],
+        vec![item("Quit Lith", true, Action::Quit)],
+    ]
+}
+
+#[cfg(target_os = "linux")]
 pub struct Tray {
     pub view: View,
     pub board: Arc<Board>,
     pub sender: mpsc::UnboundedSender<Command>,
 }
 
-impl Tray {
-    fn request(&self, request: Request) {
-        self.board.lock().requests.push(request);
-    }
-
-    fn item(
-        label: &str,
-        enabled: bool,
-        activate: impl Fn(&mut Self) + Send + 'static,
-    ) -> MenuItem<Self> {
-        StandardItem {
-            label: label.into(),
-            enabled,
-            activate: Box::new(activate),
-            ..Default::default()
-        }
-        .into()
-    }
-}
-
+#[cfg(target_os = "linux")]
 impl ksni::Tray for Tray {
     fn id(&self) -> String {
         "org.lith.Client".into()
@@ -83,7 +151,13 @@ impl ksni::Tray for Tray {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        [22, 44].map(|size| icon(size, &self.view)).into()
+        [22, 44]
+            .map(|size| ksni::Icon {
+                width: size,
+                height: size,
+                data: icon(size, &self.view).into_flattened(),
+            })
+            .into()
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
@@ -95,64 +169,34 @@ impl ksni::Tray for Tray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.request(Request::Show);
+        Action::Open.run(&self.board, &self.sender);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let view = &self.view;
-        let send = |command: fn() -> Command| {
-            move |tray: &mut Self| {
-                let _ = tray.sender.send(command());
+        let mut items = vec![
+            StandardItem {
+                label: self.view.label.clone(),
+                enabled: false,
+                ..Default::default()
             }
-        };
-        vec![
-            Self::item(&view.label, false, |_| {}),
-            MenuItem::Separator,
-            Self::item("Open Lith", true, |tray| tray.request(Request::Show)),
-            Self::item("Save replay", view.can_save, send(|| Command::Save(None))),
-            if view.stopped {
-                Self::item("Turn on instant replay", true, send(|| Command::Start))
-            } else if view.failed {
-                Self::item("Discard footage", true, send(|| Command::Stop))
-            } else {
-                Self::item("Turn off instant replay", true, send(|| Command::Stop))
-            },
-            if view.recording {
-                Self::item(
-                    "Stop recording",
-                    true,
-                    send(|| Command::SetRecording(false)),
-                )
-            } else {
-                Self::item(
-                    "Record everything",
-                    view.live,
-                    send(|| Command::SetRecording(true)),
-                )
-            },
-            // The settings stay as they are, so say that this is not for good.
-            if view.microphone {
-                Self::item(
-                    "Turn microphone off for now",
-                    true,
-                    send(|| Command::SetMicrophone(false)),
-                )
-            } else {
-                Self::item(
-                    "Turn microphone on for now",
-                    true,
-                    send(|| Command::SetMicrophone(true)),
-                )
-            },
-            MenuItem::Separator,
-            Self::item("Quit Lith", true, |tray| {
-                if tray.board.lock().window_lost {
-                    let _ = tray.sender.send(Command::Shutdown);
-                } else {
-                    tray.request(Request::Quit);
+            .into(),
+        ];
+        for group in menu(&self.view) {
+            items.push(MenuItem::Separator);
+            items.extend(group.into_iter().map(|item| {
+                let action = item.action;
+                StandardItem {
+                    label: item.label,
+                    enabled: item.enabled,
+                    activate: Box::new(move |tray: &mut Self| {
+                        action.run(&tray.board, &tray.sender);
+                    }),
+                    ..Default::default()
                 }
-            }),
-        ]
+                .into()
+            }));
+        }
+        items
     }
 
     fn watcher_online(&self) {
@@ -168,7 +212,8 @@ impl ksni::Tray for Tray {
 }
 
 /// A ring when stopped, a ring with a dot while running and a full disc for a problem.
-fn icon(size: i32, view: &View) -> ksni::Icon {
+/// Rows of pixels as alpha, red, green and blue.
+fn icon(size: i32, view: &View) -> Vec<[u8; 4]> {
     let [red, green, blue] = if view.problem {
         [0xe5, 0x8a, 0x8a]
     } else if view.stopped {
@@ -178,7 +223,7 @@ fn icon(size: i32, view: &View) -> ksni::Icon {
     };
     let scale = size as f32 / 22.0;
     let center = (size - 1) as f32 / 2.0;
-    let mut data = Vec::with_capacity((size * size * 4) as usize);
+    let mut pixels = Vec::with_capacity((size * size) as usize);
     for y in 0..size {
         for x in 0..size {
             let radius = (x as f32 - center).hypot(y as f32 - center);
@@ -189,34 +234,21 @@ fn icon(size: i32, view: &View) -> ksni::Icon {
                 let dot = if view.stopped { 0.0 } else { disc(4.0) };
                 (disc(8.0) - disc(6.0)).max(dot)
             };
-            data.extend([(alpha * 255.0) as u8, red, green, blue]);
+            pixels.push([(alpha * 255.0) as u8, red, green, blue]);
         }
     }
-    ksni::Icon {
-        width: size,
-        height: size,
-        data,
-    }
+    pixels
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ksni::Tray as _;
 
     fn labels(status: Status) -> Vec<(String, bool)> {
-        let (sender, _receiver) = mpsc::unbounded_channel();
-        let tray = Tray {
-            view: View::from(&status),
-            board: Arc::new(Board::new(status)),
-            sender,
-        };
-        tray.menu()
+        menu(&View::from(&status))
             .into_iter()
-            .filter_map(|item| match item {
-                MenuItem::Standard(item) => Some((item.label, item.enabled)),
-                _ => None,
-            })
+            .flatten()
+            .map(|item| (item.label, item.enabled))
             .collect()
     }
 
@@ -230,15 +262,34 @@ mod tests {
         assert!(stopped.contains(&("Save replay".into(), false)));
         assert!(stopped.contains(&("Record everything".into(), false)));
 
-        let live = labels(Status {
+        let mut status = Status {
             state: "Recording".into(),
             available_seconds: 65.0,
             recording_seconds: Some(3),
             ..Status::default()
-        });
-        assert_eq!(live[0], ("Instant replay is on, 1:05 ready".into(), false));
+        };
+        assert_eq!(
+            View::from(&status).label,
+            "Instant replay is on, 1:05 ready"
+        );
+        let live = labels(status.clone());
         assert!(live.contains(&("Turn off instant replay".into(), true)));
         assert!(live.contains(&("Save replay".into(), true)));
         assert!(live.contains(&("Stop recording".into(), true)));
+
+        status.closing = true;
+        assert!(labels(status).iter().all(|(_, enabled)| !enabled));
+    }
+
+    #[test]
+    fn quit_asks_the_window_and_works_without_one() {
+        let board = Board::default();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        Action::Quit.run(&board, &sender);
+        assert_eq!(board.lock().requests, [Request::Quit]);
+        assert!(receiver.try_recv().is_err());
+        board.lock().window_lost = true;
+        Action::Quit.run(&board, &sender);
+        assert!(matches!(receiver.try_recv(), Ok(Command::Shutdown)));
     }
 }

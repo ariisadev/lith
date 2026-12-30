@@ -67,8 +67,6 @@ pub struct Status {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// Only the tray and a second launch ask for these, which Windows does not have yet.
-#[cfg_attr(windows, allow(dead_code))]
 pub enum Request {
     /// Bring the window to the front.
     Show,

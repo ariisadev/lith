@@ -648,6 +648,8 @@ impl App {
         {
             eprintln!("Lith: could not save Studio edits: {error}");
         }
+        // Another copy that starts from here on has to wait instead of asking for this window.
+        self.board.lock().closing = true;
         // The recorder starts finishing now, even if an export keeps this process open.
         let _ = self.sender.send(Command::Shutdown);
         self.studio.stop();
@@ -751,6 +753,10 @@ impl App {
     fn handle_request(&mut self, request: Request) -> Task<Message> {
         match request {
             Request::Reveal if self.window_id.is_some() => Task::none(),
+            #[cfg(windows)]
+            Request::Show if let Some(id) = self.window_id => {
+                window::minimize(id, false).chain(window::gain_focus(id))
+            }
             // Double-clicking the launcher asks for a window that is only just appearing.
             Request::Show
                 if self.window_id.is_some()
