@@ -86,14 +86,12 @@ impl Touch {
         hover || press || switch
     }
 
-    fn outline(&self, renderer: &mut Renderer, theme: &Theme, bounds: Rectangle, radius: f32) {
+    fn outline(&self, renderer: &mut Renderer, color: Color, bounds: Rectangle, radius: f32) {
         if self.focused {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: bounds.expand(3.0),
-                    border: border::rounded(radius + 3.0)
-                        .width(2)
-                        .color(style::accent(theme)),
+                    border: border::rounded(radius + 3.0).width(2).color(color),
                     ..renderer::Quad::default()
                 },
                 Color::TRANSPARENT,
@@ -111,6 +109,7 @@ pub struct Button<'a> {
     height: Length,
     padding: Padding,
     style: Look<'a>,
+    ring: fn(&Theme) -> Color,
 }
 
 pub fn button<'a>(content: impl Into<Element<'a, Message>>) -> Button<'a> {
@@ -123,6 +122,7 @@ pub fn button<'a>(content: impl Into<Element<'a, Message>>) -> Button<'a> {
         height: size.height.fluid(),
         padding: iced::widget::button::DEFAULT_PADDING,
         style: Box::new(style::secondary),
+        ring: style::accent,
     }
 }
 
@@ -141,6 +141,11 @@ impl<'a> Button<'a> {
     }
     pub fn style(mut self, style: impl Fn(&Theme, Status) -> Style + 'a) -> Self {
         self.style = Box::new(style);
+        self
+    }
+    /// Color of the focus ring, for surfaces where the accent hardly shows.
+    pub fn ring(mut self, ring: fn(&Theme) -> Color) -> Self {
+        self.ring = ring;
         self
     }
     pub(super) fn on_press(self, message: Message) -> Self {
@@ -326,7 +331,12 @@ impl Widget<Message, Theme, Renderer> for Button<'_> {
                 look.background.unwrap_or(Color::TRANSPARENT.into()),
             );
         }
-        touch.outline(renderer, theme, bounds, look.border.radius.top_left);
+        touch.outline(
+            renderer,
+            (self.ring)(theme),
+            bounds,
+            look.border.radius.top_left,
+        );
         self.content.as_widget().draw(
             &tree.children[0],
             renderer,
@@ -505,7 +515,7 @@ impl Widget<Message, Theme, Renderer> for Switch {
             border::rounded(size / 2.0),
             mix(style::muted(theme), palette.primary.base.text, on).scale_alpha(fade),
         );
-        touch.outline(renderer, theme, bounds, bounds.height / 2.0);
+        touch.outline(renderer, style::accent(theme), bounds, bounds.height / 2.0);
     }
 
     fn mouse_interaction(
@@ -656,7 +666,7 @@ impl Widget<Message, Theme, Renderer> for Keys<'_> {
         let radius = self.radius.min(bounds.height / 2.0);
         tree.state
             .downcast_ref::<Touch>()
-            .outline(renderer, theme, bounds, radius);
+            .outline(renderer, style::accent(theme), bounds, radius);
     }
 
     fn mouse_interaction(

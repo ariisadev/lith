@@ -261,6 +261,7 @@ impl App {
                 hint(hotkey::SAVE, "Ctrl+S"),
                 style::panel_primary,
             )
+            .ring(style::on_container)
             .on_press_maybe((ready && !shown.exporting).then_some(Message::Save))
         };
         let mut actions = row![].spacing(style::NEAR).align_y(Alignment::Center);
@@ -276,12 +277,18 @@ impl App {
                     style::panel_primary
                 };
                 let label = if ready { "Continue" } else { "Turn on" };
-                actions =
-                    actions.push(style::keyed_action(label, key, look).on_press(Message::Start));
+                actions = actions.push(
+                    style::keyed_action(label, key, look)
+                        .ring(style::on_container)
+                        .on_press(Message::Start),
+                );
             }
             Engine::Starting => {
-                actions =
-                    actions.push(style::action("Cancel", style::on_hero).on_press(Message::Stop));
+                actions = actions.push(
+                    style::action("Cancel", style::on_hero)
+                        .ring(style::on_container)
+                        .on_press(Message::Stop),
+                );
             }
             Engine::Recording => {
                 let recording = shown.recording_seconds;
@@ -293,6 +300,7 @@ impl App {
                         ),
                         None => style::action("Record everything", style::on_hero),
                     }
+                    .ring(style::on_container)
                     .on_press(Message::ContinuousRecording(recording.is_none())),
                     if recording.is_some() {
                         "Finish this recording and save it as a clip"
@@ -302,12 +310,20 @@ impl App {
                     iced::widget::tooltip::Position::Bottom,
                 ));
                 actions = actions
-                    .push(style::action("Turn off", style::on_hero).on_press(Message::Stop))
+                    .push(
+                        style::action("Turn off", style::on_hero)
+                            .ring(style::on_container)
+                            .on_press(Message::Stop),
+                    )
                     .push(save());
             }
             Engine::Failed => {
                 actions = actions
-                    .push(style::action("Discard", style::on_hero).on_press(Message::Stop))
+                    .push(
+                        style::action("Discard", style::on_hero)
+                            .ring(style::on_container)
+                            .on_press(Message::Stop),
+                    )
                     .push(save());
             }
         }
@@ -334,6 +350,7 @@ impl App {
                     )
                     .padding([6, 12])
                     .style(style::on_hero)
+                    .ring(style::on_container)
                     .on_press(Message::Navigate(Tab::Recording)),
                 ]
                 .spacing(10)
@@ -433,6 +450,7 @@ impl App {
             button(content)
                 .padding([8, 14])
                 .style(style::on_hero)
+                .ring(style::on_container)
                 .on_press_maybe(ready.then_some(Message::MicrophoneNow(muted))),
             if muted {
                 "Turn it on until replay is turned off"

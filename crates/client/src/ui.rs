@@ -1936,6 +1936,7 @@ impl App {
                     .width(34)
                     .height(34)
                     .style(style::on_hero)
+                    .ring(style::on_container)
                     .on_press(Message::Dismiss),
                 ),
             )

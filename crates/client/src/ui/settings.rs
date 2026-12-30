@@ -202,8 +202,11 @@ impl App {
         container(
             row![
                 words.width(Length::Fill),
-                style::action("Discard", style::on_hero).on_press(Message::DiscardChanges),
+                style::action("Discard", style::on_hero)
+                    .ring(style::on_container)
+                    .on_press(Message::DiscardChanges),
                 style::action("Save changes", style::panel_primary)
+                    .ring(style::on_container)
                     .on_press_maybe((form.is_ok() && !self.saving).then_some(Message::Apply)),
             ]
             .spacing(style::NEAR)
