@@ -99,6 +99,7 @@ const SIDEBAR: f32 = 212.0;
 const RAIL: f32 = 76.0;
 /// The backdrop shows this much around the page.
 const FRAME: f32 = 10.0;
+const BARS_BELOW: f32 = 20.0;
 const NAV_ITEM: f32 = 46.0;
 const NAV_GAP: f32 = 4.0;
 /// Previews kept in memory, about 520 kB each.
@@ -395,6 +396,8 @@ enum Message {
     RenameText(String),
     Rename,
     ConfirmDelete,
+    /// The height of the bars that float over the page, once they are laid out.
+    Bars(f32),
     CancelDelete,
     Delete,
     Open(PathBuf),
@@ -536,6 +539,7 @@ struct App {
     toast: Option<Toast>,
     /// The notices the toast already covered: this window's and the recorder's.
     noticed: (String, String, u64),
+    bars_height: f32,
     advanced: bool,
     /// Several clips are being chosen.
     selecting: bool,
@@ -617,6 +621,7 @@ impl App {
             modifiers: keyboard::Modifiers::default(),
             toast: None,
             noticed: Default::default(),
+            bars_height: 0.0,
             advanced: false,
             selecting: false,
             marked: BTreeSet::new(),
@@ -789,6 +794,15 @@ impl App {
         self.noticed = now;
     }
 
+    /// How much of the lower edge of the page the bars over it take, with a little air.
+    fn covered(&self) -> f32 {
+        if self.toast.is_none() && self.bar == Bar::Hidden {
+            return reveal::EDGE;
+        }
+        // Their height and the gap under them.
+        self.bars_height + BARS_BELOW + reveal::EDGE
+    }
+
     fn show_tab(&mut self, tab: Tab) {
         if self.tab == tab {
             return;
@@ -958,7 +972,9 @@ impl App {
                     } else {
                         iced::widget::operation::focus_next()
                     };
-                    return focus.chain(iced::advanced::widget::operate(reveal::focused()));
+                    return focus.chain(iced::advanced::widget::operate(reveal::focused(
+                        self.covered(),
+                    )));
                 }
                 if modifiers.control()
                     && let Key::Character(key) = &key
@@ -1654,6 +1670,7 @@ impl App {
                     });
                 }
             }
+            Message::Bars(height) => self.bars_height = height,
             Message::ConfirmDelete if self.clip_action_idle() => self.confirm_delete = true,
             Message::CancelDelete => self.confirm_delete = false,
             Message::Delete
@@ -1888,6 +1905,12 @@ impl App {
             _ => (24.0, if form { 88.0 } else { 28.0 }),
         };
         let page = slide(page, iced::Vector::new(0.0, 22.0), self.pages, true);
+        // However tall the bars are, the last line scrolls out from under them.
+        let bottom = if self.tab == Tab::Clips {
+            bottom
+        } else {
+            f32::max(bottom, self.covered())
+        };
         let page = container(page).width(width + 2.0 * self.margin()).padding(
             iced::Padding::from([0.0, self.margin()])
                 .top(top)
@@ -1958,8 +1981,11 @@ impl App {
             let shown = !matches!(self.bar, Bar::Leaving(..));
             bars = bars.push(slide(self.unsaved_bar(), below, 0, shown));
         }
-        container(bars.align_x(Alignment::Center))
-            .padding(iced::Padding::from([0.0, self.margin()]).bottom(20))
+        let bars = iced::widget::sensor(bars.align_x(Alignment::Center))
+            .on_show(|size| Message::Bars(size.height))
+            .on_resize(|size| Message::Bars(size.height));
+        container(bars)
+            .padding(iced::Padding::from([0.0, self.margin()]).bottom(BARS_BELOW))
             .align_bottom(Length::Fill)
             .center_x(Length::Fill)
             .into()
@@ -2283,7 +2309,7 @@ mod tests {
             } else {
                 Box::new(focusable::focus_next())
             });
-            screen.operate::<()>(Box::new(reveal::focused()));
+            screen.operate::<()>(Box::new(reveal::focused(app.covered())));
             let (bounds, visible) = screen.seen().focused.expect("a focused control");
             assert!(
                 visible && bounds.y >= 0.0 && bounds.y + bounds.height <= WINDOW.height,
@@ -2535,6 +2561,37 @@ mod tests {
             // Dismissed and gone.
             app.toast = None;
             app.notice_changes();
+        }
+    }
+
+    #[test]
+    fn tab_stops_above_both_floating_bars() {
+        let mut app = app();
+        app.tab = Tab::Settings;
+        app.form.output = "/elsewhere".into();
+        app.notice = "Clip added".into();
+        app.notice_changes();
+        // The bars are measured once they are on the screen.
+        let view = app.view(window::Id::unique());
+        let heights = harness::Screen::new(view, WINDOW.width, WINDOW.height).redraw();
+        for message in heights {
+            let _ = app.update(message);
+        }
+        assert!(app.bars_height > 90.0, "{}", app.bars_height);
+        let view = app.view(window::Id::unique());
+        let mut screen = harness::Screen::new(view, WINDOW.width, WINDOW.height);
+        let top = WINDOW.height - app.covered();
+        // The toast's button and the two of the unsaved bar come last.
+        let stops = screen.seen().controls.len() - 3;
+        for stop in 0..stops {
+            screen.operate::<()>(Box::new(focusable::focus_next()));
+            screen.operate::<()>(Box::new(reveal::focused(app.covered())));
+            let (bounds, visible) = screen.seen().focused.expect("a focused control");
+            let beside = bounds.x < SIDEBAR;
+            assert!(
+                beside || visible && bounds.y + bounds.height <= top,
+                "stop {stop} is covered: {bounds:?}"
+            );
         }
     }
 

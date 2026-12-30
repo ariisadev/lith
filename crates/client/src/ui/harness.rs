@@ -170,6 +170,13 @@ impl<'a> Screen<'a> {
         seen
     }
 
+    /// Let the widgets see a new frame, and return what they report.
+    pub fn redraw(&mut self) -> Vec<Message> {
+        let now = std::time::Instant::now();
+        self.send(&Event::Window(iced::window::Event::RedrawRequested(now)))
+            .0
+    }
+
     /// Press a key, and return the messages and whether a widget kept the key to itself.
     pub fn press(&mut self, key: Named) -> (Vec<Message>, bool) {
         let event = Event::Keyboard(keyboard::Event::KeyPressed {
@@ -183,11 +190,15 @@ impl<'a> Screen<'a> {
             text: None,
             repeat: false,
         });
+        self.send(&event)
+    }
+
+    fn send(&mut self, event: &Event) -> (Vec<Message>, bool) {
         let mut messages = Vec::new();
         let mut shell = Shell::new(&mut messages);
         self.element.as_widget_mut().update(
             &mut self.tree,
-            &event,
+            event,
             Layout::new(&self.node),
             mouse::Cursor::Unavailable,
             &self.renderer,

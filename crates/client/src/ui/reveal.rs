@@ -6,9 +6,7 @@ use iced::widget::scrollable::AbsoluteOffset;
 use iced::{Rectangle, Vector};
 
 /// Room left around the control, enough for its focus ring.
-const EDGE: f32 = 8.0;
-/// The bar for unsaved changes floats over the lower edge of the page.
-const BAR: f32 = 90.0;
+pub const EDGE: f32 = 8.0;
 
 #[derive(Clone, Copy)]
 struct Area {
@@ -19,8 +17,9 @@ struct Area {
 }
 
 /// The first pass: find the focused control and how far each scroll area around it has to move.
-#[derive(Default)]
 struct Find {
+    /// How much of the page's lower edge the floating bars cover, with the usual margin.
+    covered: f32,
     areas: usize,
     next: Option<Area>,
     inside: Vec<Area>,
@@ -33,8 +32,14 @@ struct Move {
     moves: Vec<(usize, Vector)>,
 }
 
-pub fn focused<T: 'static>() -> impl Operation<T> {
-    Find::default()
+pub fn focused<T: 'static>(covered: f32) -> impl Operation<T> {
+    Find {
+        covered,
+        areas: 0,
+        next: None,
+        inside: Vec::new(),
+        moves: Vec::new(),
+    }
 }
 
 /// How far to scroll so that a span is visible. One that does not fit shows its start.
@@ -72,7 +77,7 @@ impl<T: 'static> Operation<T> for Find {
             index: self.areas,
             bounds,
             translation,
-            bottom: if page { BAR } else { EDGE },
+            bottom: if page { self.covered } else { EDGE },
         });
         self.areas += 1;
     }
