@@ -39,3 +39,7 @@
 # OS artifacts
 .DS_Store
 Thumbs.db
+
+# Demo package output
+/demo/out/
+__pycache__/
