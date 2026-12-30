@@ -1135,6 +1135,8 @@ impl App {
                     }
                     if toast.leaving.is_some_and(|since| now - since > LEAVE) {
                         self.toast = None;
+                        // The same words may have to be said again.
+                        self.notice.clear();
                     }
                 }
                 self.studio.forget_cut(now);
@@ -2410,6 +2412,31 @@ mod tests {
         app.form = Form::from(&app.prefs);
         // A save from a settings page must not lose the excluded games.
         assert_eq!(app.form.preferences().unwrap().never_replay_for, ["570"]);
+    }
+
+    #[test]
+    fn the_same_message_is_shown_again_after_it_has_gone() {
+        let mut app = app();
+        let send = |app: &mut App, message| {
+            let _ = app.update(message);
+            app.notice_changes();
+        };
+        let failed = || Message::Opened(Err("no player".into()));
+        for dismissed in [false, true] {
+            send(&mut app, failed());
+            let toast = app.toast.as_mut().expect("a message");
+            if dismissed {
+                send(&mut app, Message::Dismiss);
+            } else {
+                toast.until = Some(Instant::now() - Duration::from_secs(1));
+                send(&mut app, Message::Tick);
+            }
+            std::thread::sleep(LEAVE + Duration::from_millis(20));
+            send(&mut app, Message::Tick);
+            assert!(app.toast.is_none());
+        }
+        send(&mut app, failed());
+        assert!(app.toast.is_some());
     }
 
     #[test]
