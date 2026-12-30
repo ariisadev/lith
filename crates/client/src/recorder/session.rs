@@ -1,6 +1,8 @@
 //! Continuous recording: finished replay segments are copied beside the clips and joined on stop.
 
-use super::{Shared, all_segments, export_segments, segment_number};
+use super::{
+    Known, Shared, all_segments, export_segments, next_segment, segment_indexes, segment_number,
+};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -41,11 +43,12 @@ impl Recording {
         prefix: String,
         shared: Shared,
     ) -> io::Result<Self> {
-        // Segments finished before this moment are replay, not recording. Looked up here, because
-        // one can finish while the new thread waits for its turn.
-        let last = all_segments(&buffer)?
-            .pop()
-            .and_then(|(_, run, name, _)| Some((run, segment_number(&name)?)));
+        // What a full disk took out of an index is only known there. Free but for moments.
+        let mut known = shared
+            .gate
+            .try_lock()
+            .map_or_else(|_| Known::new(), |known| known.clone());
+        let last = finished(&buffer, &mut known)?;
         let stop = Arc::new(OnceLock::new());
         let stopping = stop.clone();
         let short = Arc::new(AtomicBool::new(false));
@@ -87,6 +90,23 @@ impl Recording {
     }
 }
 
+/// The newest segment that is finished now, with the index of its run: it is replay, not recording.
+/// Looked up before the collector starts, because another can finish until it has its turn, and
+/// without waiting for a save that lists segments.
+fn finished(buffer: &Path, known: &mut Known) -> io::Result<Option<(PathBuf, u32)>> {
+    let listed = all_segments(buffer, known)?
+        .pop()
+        .and_then(|(_, run, name, _)| Some((run, segment_number(&name)?)));
+    // A full disk can leave the index empty. All files but the one being written are finished, too.
+    let run = segment_indexes(buffer)?.pop().map(|(_, run)| run);
+    let written = run.zip(next_segment(buffer)?.checked_sub(2));
+    Ok(match (listed, written) {
+        (Some(listed), Some(written)) if listed.1 >= written.1 => Some(listed),
+        (listed, None) => listed,
+        (_, written) => written,
+    })
+}
+
 struct Folder {
     path: PathBuf,
     series: u32,
@@ -118,8 +138,8 @@ fn collect(
         }
         let expired = deadline.is_some_and(|deadline| now >= deadline);
         let segments = {
-            let _lock = shared.gate.lock().unwrap();
-            all_segments(buffer).and_then(|segments| {
+            let mut known = shared.gate.lock().unwrap();
+            all_segments(buffer, &mut known).and_then(|segments| {
                 // Open files stay readable after pruning.
                 segments
                     .into_iter()
@@ -189,7 +209,10 @@ fn collect(
             if let Some(folder) = folders.last() {
                 // Recovery trusts a file with the name of a segment.
                 let part = folder.path.join(format!("{name}{PART}"));
-                io::copy(&mut source, &mut File::create_new(&part)?)?;
+                let mut target = File::create_new(&part)?;
+                io::copy(&mut source, &mut target)?;
+                target.sync_data()?;
+                drop(target);
                 fs::rename(&part, folder.path.join(&name))?;
                 staged += size;
                 // Listed only once complete, so recovery never sees a partial segment.
@@ -458,4 +481,39 @@ pub fn recover(output: &Path, prefix: &str) -> Vec<Result<(PathBuf, Option<PathB
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_index_does_not_put_older_footage_into_a_recording() {
+        let dir = std::env::temp_dir().join(format!("lith-finished-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let index = dir.join("segments-000000-000000.csv");
+        fs::write(&index, "").unwrap();
+        let mut known = Known::new();
+        assert_eq!(finished(&dir, &mut known).unwrap(), None);
+        // Two are finished and the third is being written.
+        for number in 0..3 {
+            fs::write(dir.join(format!("seg_{number:09}.ts")), b"footage").unwrap();
+        }
+        let rows = [
+            "",
+            "seg_000000000.ts,0,2\n",
+            "seg_000000000.ts,0,2\nseg_000000001.ts,2,4\n",
+        ];
+        for rows in rows {
+            fs::write(&index, rows).unwrap();
+            let last = finished(&dir, &mut known).unwrap();
+            assert_eq!(last, Some((index.clone(), 1)));
+        }
+        // The index is emptied again, and the disk is too full for a new segment.
+        fs::write(&index, "").unwrap();
+        fs::remove_file(dir.join("seg_000000002.ts")).unwrap();
+        let last = finished(&dir, &mut known).unwrap();
+        assert_eq!(last, Some((index.clone(), 1)));
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
