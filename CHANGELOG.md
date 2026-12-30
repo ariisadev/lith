@@ -11,6 +11,10 @@
 
 - The tray says when Lith is closing and still finishes your recordings.
 
+### Fixed
+
+- On Linux, taskbars could not tell which program Lith's window belongs to.
+
 ## 0.1.0-alpha.1 (not released yet)
 
 ### Added

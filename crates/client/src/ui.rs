@@ -611,6 +611,12 @@ impl App {
             min_size: Some(Size::new(640.0, 480.0)),
             // Closing hides Lith in the tray, so `CloseRequested` decides.
             exit_on_close_request: false,
+            // The desktop finds the launcher of a window through this.
+            #[cfg(target_os = "linux")]
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "org.lith.Client".into(),
+                ..Default::default()
+            },
             ..Default::default()
         });
         self.window_id = Some(id);
