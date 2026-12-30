@@ -11,6 +11,8 @@ iced = { version = "0.14.0", features = ["tokio", "image-without-codecs", "svg",
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 semver = "1"
+# Already part of Iced's text shaping.
+unicode-segmentation = "1"
 serde_json = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]

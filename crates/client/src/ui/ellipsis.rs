@@ -6,6 +6,7 @@ use iced::advanced::text::{self, Paragraph as _, Renderer as _};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Layout, Widget, layout, mouse, renderer};
 use iced::{Element, Font, Length, Pixels, Rectangle, Renderer, Size, Theme, alignment};
+use unicode_segmentation::UnicodeSegmentation as _;
 
 type Paragraph = <Renderer as text::Renderer>::Paragraph;
 
@@ -52,7 +53,12 @@ impl Line {
         if whole.min_width() <= room {
             return (self.content.clone(), whole);
         }
-        let ends: Vec<_> = self.content.char_indices().map(|(at, _)| at).collect();
+        // A letter with its accents, or an emoji of several parts, stays whole.
+        let ends: Vec<_> = self
+            .content
+            .grapheme_indices(true)
+            .map(|(at, _)| at)
+            .collect();
         let cut = |end: usize| format!("{}…", self.content[..end].trim_end());
         // The longest start that fits lies before the first one that does not.
         let fits = ends.partition_point(|end| self.shape(&cut(*end)).min_width() <= room);

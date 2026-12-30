@@ -2079,6 +2079,7 @@ dependencies = [
  "shared",
  "tokio",
  "toml",
+ "unicode-segmentation",
  "wayland-client",
  "wayland-server",
  "windows-sys 0.61.2",
