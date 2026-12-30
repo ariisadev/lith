@@ -762,9 +762,12 @@ impl canvas::Program<Message> for Timeline<'_> {
             if tick % 2 == 0 && hidden {
                 // The playhead or the bubble lies over this time.
             } else if tick % 2 == 0 {
-                let words = style::clock(at as f64 / 1e9);
+                let words = ruler_words(at, step);
+                // The first and the last time stay inside the ruler.
                 let align = if tick == 0 {
                     Alignment::Left
+                } else if x > width - 24.0 {
+                    Alignment::Right
                 } else {
                     Alignment::Center
                 };
@@ -999,6 +1002,15 @@ fn tick_step(duration: f64, width: f32) -> f64 {
         .into_iter()
         .find(|step| duration / step <= most)
         .unwrap_or(600.0)
+}
+
+/// A time on the ruler. Times less than a second apart need tenths to differ.
+fn ruler_words(at_ns: u64, step: f64) -> String {
+    let mut words = style::clock(at_ns as f64 / 1e9);
+    if step < 1.0 {
+        words += &format!(".{}", at_ns / 100_000_000 % 10);
+    }
+    words
 }
 
 /// A position in a clip to a hundredth of a second.
@@ -2181,6 +2193,14 @@ mod tests {
     #[test]
     fn times_and_peaks_read_well() {
         assert_eq!(precise(65.129), "1:05.13");
+        // No two marks of a short clip read the same.
+        let step = tick_step(5.0, 900.0);
+        let marks: Vec<_> = (0..)
+            .map(|mark| f64::from(mark) * step)
+            .take_while(|at| *at <= 5.0)
+            .map(|at| ruler_words((at * 1e9) as u64, step))
+            .collect();
+        assert!(marks.windows(2).all(|pair| pair[0] != pair[1]), "{marks:?}");
         let mut pixels = vec![0; 2 * 4 * 4];
         for y in 1..3 {
             pixels[(y * 2 + 1) * 4 + 3] = 255;

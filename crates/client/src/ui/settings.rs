@@ -3,6 +3,8 @@ use crate::desktop::Behavior;
 use crate::hotkey;
 use crate::recorder::{AudioTrackMode, BUFFER_BYTES};
 use crate::updates::{Channel, Found};
+#[cfg(target_os = "linux")]
+use iced::keyboard::key::Named;
 use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element, Length};
 
@@ -200,8 +202,11 @@ impl App {
         container(
             row![
                 words.width(Length::Fill),
-                style::action("Discard", style::on_hero).on_press(Message::DiscardChanges),
+                style::action("Discard", style::on_hero)
+                    .ring(style::on_container)
+                    .on_press(Message::DiscardChanges),
                 style::action("Save changes", style::panel_primary)
+                    .ring(style::on_container)
                     .on_press_maybe((form.is_ok() && !self.saving).then_some(Message::Apply)),
             ]
             .spacing(style::NEAR)
@@ -263,7 +268,7 @@ impl App {
             ),
             style::setting(
                 "Frame rate",
-                "60 looks smoother. 30 is easier on slower PCs.",
+                "60 looks smoother and 120 suits fast screens. 30 is easier on slower PCs.",
                 style::segments(
                     [("30", "30"), ("60", "60"), ("120", "120")]
                         .map(|(name, fps)| (name, fps.to_owned())),
@@ -311,8 +316,8 @@ impl App {
                 "Microphone volume",
                 "Changes the recording only.",
                 row![
-                    style::slide(0..=100, volume, |volume: u8| {
-                        Message::Field(Field::MicrophoneVolume, volume.to_string())
+                    style::slide(0.0..=100.0, f32::from(volume), |volume| {
+                        Message::Field(Field::MicrophoneVolume, (volume as u8).to_string())
                     }),
                     style::note(format!("{volume}%")).width(38),
                 ]
@@ -393,7 +398,7 @@ impl App {
                 ),
                 style::setting(
                     "Resolution",
-                    "A smaller picture makes smaller files. Screens above 4096 pixels are recorded in HEVC, which some programs cannot play, or made to fit if your graphics card has none.",
+                    "A smaller picture makes smaller files. Screens above 4096 pixels are recorded in HEVC, which some players cannot open. Without a graphics card that can do it, the picture is made smaller.",
                     choice(
                         RESOLUTIONS,
                         &form.resolution,
@@ -538,15 +543,15 @@ impl App {
                 for application in applications {
                     if application.stable {
                         let id = application.id.clone();
-                        list = list.push(
-                            style::check(
-                                form.selected_audio_applications.contains(&id),
-                                application.name.clone(),
-                            )
-                            .on_toggle(move |included| {
-                                Message::AudioApplication(id.clone(), included)
-                            }),
-                        );
+                        let chosen = form.selected_audio_applications.contains(&id);
+                        let toggle = Some(Message::AudioApplication(id.clone(), !chosen));
+                        list = list.push(super::controls::keys(
+                            style::check(chosen, application.name.clone()).on_toggle(
+                                move |included| Message::AudioApplication(id.clone(), included),
+                            ),
+                            [(Named::Space, toggle.clone()), (Named::Enter, toggle)],
+                            6.0,
+                        ));
                     } else {
                         list = list.push(style::note(format!(
                             "{} cannot be recognized again, so it cannot be chosen",

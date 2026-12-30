@@ -67,16 +67,11 @@ pub fn scan(dir: &Path) -> Result<Vec<Clip>, String> {
             continue;
         }
         let metadata = entry.metadata().map_err(|e| e.to_string())?;
-        let created = metadata
-            .created()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-        let date = created.or_else(|| {
-            metadata
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        });
+        // A copy or a restored file is created anew but keeps when it was last written.
+        let date = [metadata.created(), metadata.modified()]
+            .into_iter()
+            .filter_map(|time| time.ok()?.duration_since(UNIX_EPOCH).ok())
+            .min();
         let (category, favorite) = crate::game_detection::category(&entry.path());
         clips.push(Clip {
             path: entry.path(),
@@ -752,6 +747,17 @@ mod tests {
         assert!(replaced.is_err() && !folder.exists());
         assert!(preview_in(Some(&folder), &path, |_| picture()).is_ok());
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copied_clip_keeps_its_date() {
+        let dir = std::env::temp_dir().join(format!("lith-date-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = fs::File::create(dir.join("old.mp4")).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .unwrap();
+        assert_eq!(scan(&dir).unwrap()[0].date, 1_600_000_000);
         fs::remove_dir_all(dir).unwrap();
     }
 

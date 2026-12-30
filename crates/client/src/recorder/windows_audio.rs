@@ -43,6 +43,16 @@ pub struct Device {
     label: String,
 }
 
+#[cfg(test)]
+impl Device {
+    pub fn of(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            label: id.into(),
+        }
+    }
+}
+
 impl std::fmt::Display for Device {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.label)

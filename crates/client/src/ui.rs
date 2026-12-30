@@ -1,11 +1,15 @@
 mod clips;
 mod controls;
 mod diagnostics;
+mod ellipsis;
+#[cfg(test)]
+mod harness;
 mod library;
 mod meter;
 mod motion;
 mod overview;
 pub mod preferences;
+mod reveal;
 mod settings;
 mod studio;
 mod style;
@@ -945,11 +949,12 @@ impl App {
                 ..
             }) if self.studio.draft.is_none() => {
                 if key == Key::Named(Named::Tab) && !modifiers.control() {
-                    return if modifiers.shift() {
+                    let focus = if modifiers.shift() {
                         iced::widget::operation::focus_previous()
                     } else {
                         iced::widget::operation::focus_next()
                     };
+                    return focus.chain(iced::advanced::widget::operate(reveal::focused()));
                 }
                 if modifiers.control()
                     && let Key::Character(key) = &key
@@ -1022,11 +1027,13 @@ impl App {
                     return message.map_or_else(Task::none, |message| self.update(message));
                 }
                 if self.tab == Tab::Clips {
-                    if key == Key::Named(Named::Delete)
-                        && !self.chosen_clips().is_empty()
-                        && !self.confirm_delete
-                    {
-                        return self.update(Message::ConfirmDelete);
+                    // The first press asks and the second one answers.
+                    if key == Key::Named(Named::Delete) && !self.chosen_clips().is_empty() {
+                        return self.update(if self.confirm_delete {
+                            Message::Delete
+                        } else {
+                            Message::ConfirmDelete
+                        });
                     }
                     if key == Key::Named(Named::Escape) && self.confirm_delete {
                         return self.update(Message::CancelDelete);
@@ -1131,6 +1138,8 @@ impl App {
                     }
                     if toast.leaving.is_some_and(|since| now - since > LEAVE) {
                         self.toast = None;
+                        // The same words may have to be said again.
+                        self.notice.clear();
                     }
                 }
                 self.studio.forget_cut(now);
@@ -1932,6 +1941,7 @@ impl App {
                     .width(34)
                     .height(34)
                     .style(style::on_hero)
+                    .ring(style::on_container)
                     .on_press(Message::Dismiss),
                 ),
             )
@@ -2255,6 +2265,121 @@ fn clip_name(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::advanced::widget::operation::focusable;
+
+    /// Tab through a whole page in a window of the default size.
+    fn walk(app: &App, backwards: bool) {
+        let view = app.view(window::Id::unique());
+        let mut screen = harness::Screen::new(view, WINDOW.width, WINDOW.height);
+        let stops = screen.seen().controls.len();
+        assert!(stops > 10);
+        for stop in 0..stops {
+            screen.operate::<()>(if backwards {
+                Box::new(focusable::focus_previous())
+            } else {
+                Box::new(focusable::focus_next())
+            });
+            screen.operate::<()>(Box::new(reveal::focused()));
+            let (bounds, visible) = screen.seen().focused.expect("a focused control");
+            assert!(
+                visible && bounds.y >= 0.0 && bounds.y + bounds.height <= WINDOW.height,
+                "stop {stop} is out of sight: {bounds:?}"
+            );
+        }
+    }
+
+    /// Tab to every control of a page in turn and press a key on it.
+    fn press_everywhere(app: &App, pressed: Named) -> Vec<Message> {
+        let view = app.view(window::Id::unique());
+        let mut screen = harness::Screen::new(view, WINDOW.width, WINDOW.height);
+        let stops = screen.seen().controls.len();
+        (0..stops)
+            .flat_map(|_| {
+                screen.operate::<()>(Box::new(focusable::focus_next()));
+                screen.press(pressed).0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_keyboard_uses_lists_sliders_and_game_cards() {
+        let mut app = app();
+        app.tab = Tab::Recording;
+        app.form.audio = true;
+        app.form.microphone.enabled = true;
+        app.form.microphone_volume = "50".into();
+        #[cfg(unix)]
+        {
+            app.pulse_microphones = Some(Ok(vec![crate::recorder::AudioSource::of("usb")]));
+        }
+        #[cfg(windows)]
+        {
+            app.microphone_devices =
+                Some(Ok(vec![crate::recorder::windows_audio::Device::of("usb")]));
+        }
+        let messages = press_everywhere(&app, Named::ArrowRight);
+        let set = |wanted: Field| {
+            messages.iter().find_map(|message| match message {
+                Message::Field(field, value)
+                    if std::mem::discriminant(field) == std::mem::discriminant(&wanted) =>
+                {
+                    Some(value.as_str())
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(set(Field::MicrophoneSource), Some("usb"));
+        assert_eq!(set(Field::MicrophoneVolume), Some("55"));
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::AudioTracks(_)))
+        );
+
+        app.tab = Tab::Games;
+        app.clips = vec![Clip::at("/clips/a.mp4")];
+        assert!(
+            press_everywhere(&app, Named::Enter)
+                .iter()
+                .any(|message| matches!(message, Message::OpenGame(_)))
+        );
+    }
+
+    #[test]
+    fn a_focused_slider_keeps_the_arrows_to_itself() {
+        // Studio steps the playhead with arrows that no control wanted.
+        let slider = || style::slide(0.0..=10.0, 10.0, Message::StudioZoom);
+        let mut screen = harness::Screen::new(slider(), 200.0, 40.0);
+        assert!(!screen.press(Named::ArrowLeft).1);
+        screen.operate::<()>(Box::new(focusable::focus_next()));
+        let (messages, kept) = screen.press(Named::ArrowLeft);
+        assert!(kept && matches!(messages[..], [Message::StudioZoom(9.0)]));
+        // At the end there is nothing to do, and the playhead still stays.
+        let (messages, kept) = screen.press(Named::ArrowRight);
+        assert!(kept && messages.is_empty());
+    }
+
+    #[test]
+    fn tab_keeps_the_focused_control_in_sight() {
+        let mut app = app();
+        for tab in [Tab::Settings, Tab::Recording] {
+            app.tab = tab;
+            walk(&app, false);
+            walk(&app, true);
+        }
+        // The row of games scrolls sideways, and the details of a clip up and down.
+        app.tab = Tab::Clips;
+        app.clips = (0..12)
+            .map(|game| {
+                let mut clip = Clip::at(&format!("/clips/{game}.mp4"));
+                clip.category = Some(format!("A game called {game}"));
+                clip
+            })
+            .collect();
+        app.selected = Some(app.clips[0].path.clone());
+        walk(&app, false);
+        walk(&app, true);
+    }
     use crate::studio::{Project, TimelineClip};
 
     const S: u64 = 1_000_000_000;
@@ -2267,7 +2392,11 @@ mod tests {
     }
 
     fn key(app: &mut App, key: Named) {
-        let _ = app.update(Message::Key(keyboard::Event::KeyPressed {
+        let _ = app.update(Message::Key(pressed(key)));
+    }
+
+    fn pressed(key: Named) -> keyboard::Event {
+        keyboard::Event::KeyPressed {
             key: Key::Named(key),
             modified_key: Key::Named(key),
             physical_key: keyboard::key::Physical::Unidentified(
@@ -2277,7 +2406,7 @@ mod tests {
             modifiers: keyboard::Modifiers::default(),
             text: None,
             repeat: false,
-        }));
+        }
     }
 
     #[test]
@@ -2290,6 +2419,85 @@ mod tests {
         app.form = Form::from(&app.prefs);
         // A save from a settings page must not lose the excluded games.
         assert_eq!(app.form.preferences().unwrap().never_replay_for, ["570"]);
+    }
+
+    #[test]
+    fn a_long_name_ends_with_dots_inside_its_card() {
+        let mut app = app();
+        app.tab = Tab::Clips;
+        let name = "a very long name ".repeat(4);
+        app.clips = vec![Clip::at(&format!("/clips/{name}.mp4"))];
+        for (width, height) in [(640.0, 480.0), (1200.0, 760.0)] {
+            app.window = Size::new(width, height);
+            let view = app.view(window::Id::unique());
+            let seen = harness::Screen::new(view, width, height).seen();
+            let (shown, bounds) = seen
+                .texts
+                .iter()
+                .find(|(text, _)| text.starts_with("a very"))
+                .expect("the card's title");
+            assert!(shown.ends_with('…'), "{shown}");
+            assert!(bounds.x + bounds.width <= width, "{bounds:?}");
+        }
+    }
+
+    #[test]
+    fn diagnostics_uses_two_columns_where_there_is_room() {
+        let mut app = app();
+        app.tab = Tab::Diagnostics;
+        for (width, height, beside) in [(1200.0, 760.0, true), (640.0, 480.0, false)] {
+            app.window = Size::new(width, height);
+            let view = app.view(window::Id::unique());
+            let seen = harness::Screen::new(view, width, height).seen();
+            let (capture, storage) = (seen.text("Capture"), seen.text("Replay storage"));
+            assert_eq!(capture.y == storage.y, beside, "at {width}");
+        }
+    }
+
+    #[test]
+    fn a_full_row_of_games_gets_a_scrollbar() {
+        let mut app = app();
+        app.tab = Tab::Clips;
+        // The height of the row of chips: it grows by the bar that lies under them.
+        let row = |app: &mut App, games: usize| {
+            app.clips = (0..games)
+                .map(|game| {
+                    let mut clip = Clip::at(&format!("/clips/{game}.mp4"));
+                    clip.category = Some(format!("A game called {game}"));
+                    clip
+                })
+                .collect();
+            let view = app.view(window::Id::unique());
+            let seen = harness::Screen::new(view, WINDOW.width, WINDOW.height).seen();
+            let row = seen.scrolls.iter().find(|(_, held)| held.height < 60.0);
+            row.expect("the row of chips").0.height
+        };
+        assert!(row(&mut app, 10) > row(&mut app, 2) + 10.0);
+    }
+
+    #[test]
+    fn the_same_message_is_shown_again_after_it_has_gone() {
+        let mut app = app();
+        let send = |app: &mut App, message| {
+            let _ = app.update(message);
+            app.notice_changes();
+        };
+        let failed = || Message::Opened(Err("no player".into()));
+        for dismissed in [false, true] {
+            send(&mut app, failed());
+            let toast = app.toast.as_mut().expect("a message");
+            if dismissed {
+                send(&mut app, Message::Dismiss);
+            } else {
+                toast.until = Some(Instant::now() - Duration::from_secs(1));
+                send(&mut app, Message::Tick);
+            }
+            std::thread::sleep(LEAVE + Duration::from_millis(20));
+            send(&mut app, Message::Tick);
+            assert!(app.toast.is_none());
+        }
+        send(&mut app, failed());
+        assert!(app.toast.is_some());
     }
 
     #[test]
@@ -2311,7 +2519,20 @@ mod tests {
         key(&mut app, Named::Enter);
         assert!(app.confirm_delete && !app.acting);
         key(&mut app, Named::Escape);
-        assert!(!app.confirm_delete);
+        assert!(!app.confirm_delete && !app.acting);
+        // Holding the key down answers nothing.
+        key(&mut app, Named::Delete);
+        let mut held = pressed(Named::Delete);
+        if let keyboard::Event::KeyPressed { repeat, .. } = &mut held {
+            *repeat = true;
+        }
+        let _ = app.update(Message::Key(held));
+        assert!(app.confirm_delete && !app.acting);
+        // The task that would move the file is dropped, so nothing is trashed.
+        key(&mut app, Named::Delete);
+        assert!(app.acting);
+        app.acting = false;
+        app.confirm_delete = false;
 
         let _ = app.update(Message::Selecting(true));
         let _ = app.update(Message::Select(paths[2].clone()));

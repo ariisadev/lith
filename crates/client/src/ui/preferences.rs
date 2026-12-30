@@ -259,6 +259,24 @@ fn save_to(path: &Path, prefs: &Preferences) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_focus_ring_stands_out_wherever_it_is_drawn() {
+        use crate::ui::style;
+        let contrast = |a: iced::Color, b: iced::Color| {
+            let (a, b) = (a.relative_luminance(), b.relative_luminance());
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for mode in ["Dark", "Light"] {
+            for accent in ["Lavender", "Blue", "Teal"] {
+                let theme = theme(mode, accent, false);
+                let page = theme.palette().background;
+                assert!(contrast(style::accent(&theme), page) >= 3.0);
+                let panel = style::container_color(&theme);
+                assert!(contrast(style::on_container(&theme), panel) >= 3.0);
+            }
+        }
+    }
     #[test]
     fn preferences_round_trip_and_validate() {
         let mut prefs = Preferences::default();

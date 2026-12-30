@@ -231,7 +231,9 @@ impl App {
         ]
         .spacing(28);
         let label_width = if self.wide() { 210 } else { 150 };
-        let entry = |label: String, value: &str| -> Element<'_, Message> {
+        // Capture and replay storage lie next to each other where both have room.
+        let beside = self.content_width() >= 700.0;
+        let entry = |label: String, value: &str, label_width: u32| -> Element<'_, Message> {
             row![
                 style::note(label).width(label_width),
                 text(value.to_owned())
@@ -247,16 +249,28 @@ impl App {
             log = log.push(style::note("Nothing has happened since Lith opened."));
         }
         for (time, message) in self.shown.log.iter().rev() {
-            log = log.push(entry(style::ago(*time), message));
+            log = log.push(entry(style::ago(*time), message, label_width));
         }
         page = page.push(column![style::section("Recent events"), log].spacing(12));
-        for (title, rows) in self.diagnostic_sections() {
+        let section = |(title, rows): Section, label_width: u32| {
             let rows = rows
                 .into_iter()
-                .map(|(label, value)| entry(label.into(), &value));
-            page = page.push(column![style::section(title), column(rows).spacing(9)].spacing(12));
-        }
-        page.into()
+                .map(|(label, value)| entry(label.into(), &value, label_width));
+            column![style::section(title), column(rows).spacing(9)]
+                .spacing(12)
+                .width(Length::Fill)
+        };
+        let [capture, storage, inputs] = self.diagnostic_sections();
+        page = if beside {
+            page.push(
+                row![section(capture, label_width), section(storage, 130)]
+                    .spacing(style::SECTION_GAP),
+            )
+        } else {
+            page.push(section(capture, label_width))
+                .push(section(storage, label_width))
+        };
+        page.push(section(inputs, label_width)).into()
     }
 }
 

@@ -1,3 +1,4 @@
+use super::ellipsis;
 use super::motion::slide;
 use super::{App, Message, clip_name, library, library::Clip, style};
 use crate::desktop::Behavior;
@@ -291,16 +292,13 @@ impl App {
         if let Some(game) = clip.category.as_ref().filter(|game| **game != name) {
             words = format!("{game}, {words}");
         }
-        about = about.push(
-            text(words)
-                .size(if large { style::SMALL } else { style::TINY })
-                .wrapping(text::Wrapping::None),
-        );
+        about = about.push(ellipsis::line(
+            words,
+            if large { style::SMALL } else { style::TINY },
+            style::FONT,
+        ));
         let caption = column![
-            text(name)
-                .size(if large { 25.0 } else { 16.0 })
-                .font(style::STRONG)
-                .wrapping(text::Wrapping::None),
+            ellipsis::line(name, if large { 25.0 } else { 16.0 }, style::STRONG),
             about,
         ]
         .spacing(if large { 7 } else { 4 });
@@ -625,9 +623,11 @@ impl App {
                 Message::Game(next),
             ));
         }
+        // A plain wheel cannot move a row sideways, so a full row needs its bar. The room for it
+        // is only taken while there is one.
         let chips = style::scroll(chips)
             .direction(iced::widget::scrollable::Direction::Horizontal(
-                iced::widget::scrollable::Scrollbar::hidden(),
+                style::scrollbar().spacing(6),
             ))
             .width(Length::Fill);
         column![row![search, when, sort].spacing(style::NEAR), chips]
@@ -644,7 +644,10 @@ impl App {
         let idle = !self.acting && !self.loading && !marked.is_empty();
         let size: u64 = marked.iter().map(|clip| clip.size).sum();
         let words = if self.confirm_delete {
-            format!("Move {} to the trash?", clip_count(marked.len()))
+            format!(
+                "Move {} to the trash? Press Delete again to confirm.",
+                clip_count(marked.len())
+            )
         } else if marked.is_empty() {
             "Choose clips to change together.".into()
         } else {
@@ -835,7 +838,9 @@ impl App {
                 container(
                     column![
                         text("Move this clip to the trash?").size(style::SMALL),
-                        style::note("You can restore it from there."),
+                        style::note(
+                            "Press Delete again to confirm. You can restore it from there."
+                        ),
                         row![
                             style::action("Move to trash", style::destructive)
                                 .on_press_maybe(idle.then_some(Message::Delete)),
@@ -946,7 +951,7 @@ impl App {
         };
         let mut rule = column![row(
             "Turn on instant replay when a game starts",
-            "Lith looks for running Steam games every few seconds and tells you when it acts.",
+            "Lith looks for running Steam games every few seconds and tells you when it turns replay on or off.",
             behavior.replay_with_games,
             Message::Behavior(Behavior {
                 replay_with_games: !behavior.replay_with_games,
@@ -1015,10 +1020,7 @@ impl App {
                 let height = (card * 9.0 / 16.0).round();
                 let name = game.filter.to_string();
                 let about = column![
-                    text(name.clone())
-                        .size(22)
-                        .font(style::STRONG)
-                        .wrapping(text::Wrapping::None),
+                    ellipsis::line(name.clone(), 22.0, style::STRONG),
                     text(format!(
                         "{}, {}",
                         clip_count(game.count),
@@ -1030,7 +1032,7 @@ impl App {
                 let caption = row![style::monogram(&name, 46.0), about]
                     .spacing(14)
                     .align_y(Alignment::Center);
-                iced::widget::mouse_area(stack![
+                super::controls::button(stack![
                     self.thumbnail(&game.latest.path, card),
                     container(space())
                         .width(card)
@@ -1047,8 +1049,9 @@ impl App {
                             ..Default::default()
                         }),
                 ])
+                .padding(0)
+                .style(style::picture)
                 .on_press(Message::OpenGame(game.filter))
-                .interaction(iced::mouse::Interaction::Pointer)
                 .into()
             }))
             .spacing(GAP)

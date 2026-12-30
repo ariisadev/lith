@@ -1655,11 +1655,19 @@ impl App {
         let width = self.content_width();
         let beside = width >= 780.0;
         let hint = if only_clip(project) { HINT } else { 0.0 };
-        let tracks = timeline::height(project).min(250.0) + 24.0 + hint;
+        // An upright video is narrow unless it is tall, so its tracks take less and scroll.
+        let (wide, high) = self.studio.frame().size;
+        let upright = high > wide;
+        let lanes = timeline::height(project).min(if upright { 150.0 } else { 250.0 });
+        let tracks = lanes + 24.0 + hint;
         // Whatever the bars and tracks leave belongs to the picture.
         let free = self.window.height - 20.0 - 2.0 * 18.0 - 40.0 - 56.0 - tracks - 3.0 * 14.0;
         let height = if beside {
             free.max(200.0)
+        } else if upright {
+            // As much as leaves the play button in sight.
+            let below = (width * 9.0 / 16.0).min(360.0);
+            (self.window.height - 200.0).min(480.0).max(below)
         } else {
             (width * 9.0 / 16.0).min(360.0)
         };
@@ -1700,7 +1708,7 @@ impl App {
             self.studio_header(project),
             middle,
             self.transport(width),
-            self.tracks(project, width)
+            self.tracks(project, width, lanes)
         ]
         .spacing(14);
         if !beside {
@@ -1734,13 +1742,17 @@ impl App {
                 style::body,
                 Some(Message::StudioBack)
             ),
-            text(title)
-                .size(style::SECTION)
-                .font(style::STRONG)
-                .wrapping(text::Wrapping::None),
-            container(saved.wrapping(text::Wrapping::None))
-                .width(Length::Fill)
-                .clip(true),
+            // Only the name and the note give way when the window is narrow.
+            container(
+                row![
+                    crate::ui::ellipsis::line(title, style::SECTION, style::STRONG),
+                    saved.wrapping(text::Wrapping::None),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+            )
+            .width(Length::Fill)
+            .clip(true),
             style::icon_button(
                 style::UNDO,
                 "Undo (Ctrl+Z)",
@@ -1777,9 +1789,12 @@ impl App {
         header
             .push(if let Some(progress) = &self.studio.progress {
                 let percent = *progress.lock().unwrap();
+                // The text says how far it is, so the bar goes first when space runs out.
+                let bar = (self.content_width() >= 640.0)
+                    .then(|| container(style::progress(0.0..=100.0, percent as f32)).width(110));
                 Element::from(
                     row![
-                        container(style::progress(0.0..=100.0, percent as f32)).width(110),
+                        bar,
                         text(format!("Exporting {percent}%"))
                             .size(style::SMALL)
                             .width(104),
@@ -2096,7 +2111,7 @@ impl App {
         .into()
     }
 
-    fn tracks<'a>(&'a self, project: &'a Project, width: f32) -> Element<'a, Message> {
+    fn tracks<'a>(&'a self, project: &'a Project, width: f32, height: f32) -> Element<'a, Message> {
         let studio = &self.studio;
         let visible = width - HEADS - 24.0;
         let lanes = Timeline {
@@ -2150,7 +2165,7 @@ impl App {
                 ]
                 .height(timeline::height(project)),
             )
-            .height(timeline::height(project).min(250.0))
+            .height(height)
         ];
         if only_clip(project) {
             let words = "Drop videos, pictures or music here to add them";
@@ -2394,7 +2409,7 @@ impl App {
                         } else {
                             format!("Part {} of {count}", index + 1)
                         },
-                        format!("{length} long. Drag the ends of the film, or type a time and press Enter."),
+                        format!("{length} long. Drag the ends of the video, or type a time and press Enter."),
                     ),
                     self.stepper("Starts at", seconds(clip.source_in_ns), true),
                     self.stepper("Ends at", seconds(clip.source_out_ns), false),
@@ -2640,6 +2655,77 @@ fn apply(project: &mut Project, selected: Selected, change: Change, video_height
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upright_video_gets_a_taller_preview() {
+        use crate::ui::harness::Screen;
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(sender, Arc::default(), super::super::Preferences::default());
+        app.tab = Tab::Studio;
+        let mut project = Project::of_track("clip.mp4".into(), 1_000_000_000, 0);
+        // Two sound tracks, as with a microphone: the timeline is then at its tallest.
+        let mut second = project.audio_tracks[0].clone();
+        second.stream = 1;
+        project.audio_tracks.push(second);
+        let stage = |app: &App| {
+            let view = app.view(iced::window::Id::unique());
+            let mut screen = Screen::new(view, app.window.width, app.window.height);
+            let places = screen.operate::<Places>(Box::new(Places::default()));
+            places.and_then(|places| places.stage).expect("the preview")
+        };
+        app.studio.project = Some(project.clone());
+        let wide = stage(&app).height;
+        project.framing = Some(Framing::new(Aspect::Tall));
+        app.studio.project = Some(project);
+        assert!(stage(&app).height > wide + 50.0, "{wide}");
+        // In the smallest window it still ends above the lower edge, with the controls under it.
+        app.window = iced::Size::new(640.0, 480.0);
+        let preview = stage(&app);
+        assert!(preview.y + preview.height + 60.0 < 480.0, "{preview:?}");
+    }
+
+    #[test]
+    fn a_long_name_leaves_the_header_buttons_whole() {
+        use crate::ui::harness::Screen;
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(sender, Arc::default(), super::super::Preferences::default());
+        let media = PathBuf::from(format!("/clips/{}.mp4", "a very long name ".repeat(4)));
+        app.clips = vec![library::Clip::at(media.to_str().unwrap())];
+        app.tab = Tab::Studio;
+        app.studio.project = Some(Project::of_track(media.clone(), 1_000_000_000, 0));
+        // How wide each button's words are, and whether they end inside the window.
+        let measure = |app: &App, words: &[&str]| {
+            let view = app.view(iced::window::Id::unique());
+            let mut screen = Screen::new(view, app.window.width, app.window.height);
+            let seen = screen.seen();
+            words
+                .iter()
+                .map(|words| {
+                    let bounds = seen.text(words);
+                    assert!(
+                        bounds.x + bounds.width <= app.window.width,
+                        "{words} is cut"
+                    );
+                    bounds.width
+                })
+                .collect::<Vec<_>>()
+        };
+        for state in ["idle", "exported", "exporting"] {
+            app.studio.exported = (state == "exported").then(|| media.clone());
+            app.studio.progress = (state == "exporting").then(Default::default);
+            let words: &[&str] = match state {
+                "idle" => &["Format", "Export"],
+                "exported" => &["Play export", "Format", "Export"],
+                _ => &["Format", "Exporting 0%", "Cancel"],
+            };
+            app.window = iced::Size::new(3000.0, 760.0);
+            let whole = measure(&app, words);
+            for width in [640.0, 700.0, 1200.0] {
+                app.window.width = width;
+                assert_eq!(measure(&app, words), whole, "{state} at {width}");
+            }
+        }
+    }
 
     #[test]
     fn clip_operations_wait_for_autosave_and_handle_failed_writes() {
