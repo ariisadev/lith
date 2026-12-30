@@ -26,6 +26,14 @@
 
 ### Fixed
 
+- Tab scrolls to the control it moves to, and pick lists, sliders, app checkboxes and game cards work by keyboard.
+- The focus ring shows on the Overview panel and the bars over the page.
+- A long clip name no longer squeezes Export out of Studio's header.
+- A full row of game filters can be scrolled with a normal mouse.
+- A message is shown again when the same thing happens again.
+- Delete can be confirmed by pressing Delete again.
+- Copied or restored clips keep their date instead of all reading "Just now".
+- Uninstalling on Linux also removes the entry that opens Lith at login.
 - On Windows, pressing a shortcut twice within a second did nothing the second time.
 - On Linux, taskbars could not tell which program Lith's window belongs to.
 - Lith no longer stalls for most of a second when thousands of clips are selected.
