@@ -268,7 +268,7 @@ impl App {
             ),
             style::setting(
                 "Frame rate",
-                "60 looks smoother. 30 is easier on slower PCs.",
+                "60 looks smoother and 120 suits fast screens. 30 is easier on slower PCs.",
                 style::segments(
                     [("30", "30"), ("60", "60"), ("120", "120")]
                         .map(|(name, fps)| (name, fps.to_owned())),
@@ -398,7 +398,7 @@ impl App {
                 ),
                 style::setting(
                     "Resolution",
-                    "A smaller picture makes smaller files. Screens above 4096 pixels are recorded in HEVC, which some programs cannot play, or made to fit if your graphics card has none.",
+                    "A smaller picture makes smaller files. Screens above 4096 pixels are recorded in HEVC, which some players cannot open. Without a graphics card that can do it, the picture is made smaller.",
                     choice(
                         RESOLUTIONS,
                         &form.resolution,

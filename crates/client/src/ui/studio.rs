@@ -2406,7 +2406,7 @@ impl App {
                         } else {
                             format!("Part {} of {count}", index + 1)
                         },
-                        format!("{length} long. Drag the ends of the film, or type a time and press Enter."),
+                        format!("{length} long. Drag the ends of the video, or type a time and press Enter."),
                     ),
                     self.stepper("Starts at", seconds(clip.source_in_ns), true),
                     self.stepper("Ends at", seconds(clip.source_out_ns), false),

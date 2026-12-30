@@ -951,7 +951,7 @@ impl App {
         };
         let mut rule = column![row(
             "Turn on instant replay when a game starts",
-            "Lith looks for running Steam games every few seconds and tells you when it acts.",
+            "Lith looks for running Steam games every few seconds and tells you when it turns replay on or off.",
             behavior.replay_with_games,
             Message::Behavior(Behavior {
                 replay_with_games: !behavior.replay_with_games,
