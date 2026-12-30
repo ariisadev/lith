@@ -1089,11 +1089,15 @@ fn index_rows(index: &Path) -> io::Result<Vec<(String, f64)>> {
             .ok_or_else(invalid)?;
         let duration = end - start;
         if !duration.is_finite()
-            || duration <= 0.0
+            || duration < 0.0
             || fields.next().is_some()
             || !is_segment_name(name)
         {
             return Err(invalid());
+        }
+        // FFmpeg lists an empty segment if it ends before its first picture.
+        if duration == 0.0 {
+            continue;
         }
         files.push((name.to_owned(), duration));
     }
@@ -3360,6 +3364,26 @@ pub(crate) mod tests {
             ..Settings::default()
         };
         FfmpegRecorder::start_in(settings, replay, counting_capture(0, Arc::default()))
+    }
+
+    #[test]
+    fn a_run_without_a_picture_does_not_spoil_the_footage_before_it() {
+        let dir = scratch_dir("no-picture");
+        fs::write(dir.0.join("seg_000000000.ts"), b"footage").unwrap();
+        fs::write(dir.0.join("seg_000000001.ts"), b"").unwrap();
+        fs::write(
+            dir.0.join(segment_index(0, 0)),
+            "seg_000000000.ts,0.000000,2.000000\n",
+        )
+        .unwrap();
+        // What FFmpeg 9.1 writes if its input is closed before the first picture.
+        fs::write(
+            dir.0.join(segment_index(0, 1)),
+            "seg_000000001.ts,0.000000,0.000000\n",
+        )
+        .unwrap();
+        assert_eq!(completed_segments(&dir.0, 9).unwrap().1.len(), 1);
+        assert_eq!(next_segment(&dir.0).unwrap(), 2);
     }
 
     #[test]
