@@ -33,6 +33,8 @@
 - A continuous recording that ends early or fails is announced with a notification and a sound, and the reason stays in the window.
 - Changing the microphone settings while replay runs no longer makes the tray claim the opposite of what is recorded.
 - A warning about damaged settings stays when instant replay turns on by itself.
+- Games are recognized when Steam, a library or a game folder sits behind a link on Linux, or when Steam is installed outside Program Files on Windows.
+- On Windows, a game that another signed-in person plays no longer turns on your instant replay.
 
 ## 0.1.0-alpha.1 (not released yet)
 

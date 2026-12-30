@@ -221,6 +221,11 @@ pub fn steam_library_roots() -> Vec<PathBuf> {
     }
     #[cfg(windows)]
     {
+        // Where this user's Steam really is; it need not be under Program Files.
+        roots.extend(
+            crate::desktop::registry_string(windows_sys::w!("Software\\Valve\\Steam"), "SteamPath")
+                .map(PathBuf::from),
+        );
         for variable in ["PROGRAMFILES(X86)", "PROGRAMFILES"] {
             if let Some(root) = std::env::var_os(variable) {
                 roots.push(PathBuf::from(root).join("Steam"));
@@ -309,6 +314,9 @@ fn installed_games(library_roots: &[PathBuf]) -> Vec<Game> {
                 continue;
             }
             let install_dir = steamapps.join("common").join(&manifest.install_dir);
+            // The kernel names a running program by its resolved path, without links.
+            #[cfg(target_os = "linux")]
+            let install_dir = fs::canonicalize(&install_dir).unwrap_or(install_dir);
             games.push(Game {
                 app_id: manifest.app_id,
                 name: manifest.name,
@@ -510,6 +518,13 @@ fn running_games(games: &[Game]) -> Vec<Game> {
     found
 }
 
+#[cfg(windows)]
+fn session(process: u32) -> Option<u32> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session = 0;
+    (unsafe { ProcessIdToSessionId(process, &mut session) } != 0).then_some(session)
+}
+
 fn add(found: &mut Vec<Game>, game: Game) {
     if found.iter().all(|other| other.app_id != game.app_id) {
         found.push(game);
@@ -530,6 +545,9 @@ fn running_games(games: &[Game]) -> Vec<Game> {
     };
 
     let mut found = Vec::new();
+    let Some(own) = session(std::process::id()) else {
+        return found;
+    };
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return found;
@@ -540,8 +558,12 @@ fn running_games(games: &[Game]) -> Vec<Game> {
     };
     let mut ok = unsafe { Process32FirstW(snapshot, &mut process) } != 0;
     while ok {
-        let handle =
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process.th32ProcessID) };
+        // Someone else who is signed in at the same time must not turn on this user's replay.
+        let handle = if session(process.th32ProcessID) == Some(own) {
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process.th32ProcessID) }
+        } else {
+            std::ptr::null_mut()
+        };
         if !handle.is_null() {
             let mut buffer = [0u16; 32768];
             let mut length = buffer.len() as u32;
@@ -736,6 +758,32 @@ mod tests {
             )
             .is_none()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn games_behind_links_match_the_path_the_kernel_reports() {
+        use std::os::unix::fs::symlink;
+        let (root, steamapps) = fixture();
+        write_manifest(&steamapps, "570", MODERN);
+        let real = fs::canonicalize(steamapps.join("common/Fixture Game")).unwrap();
+        let link = root.with_extension("link");
+        symlink(&root, &link).unwrap();
+        let games = installed_games(std::slice::from_ref(&link));
+        assert!(
+            detect_path(&real.join("game"), &games).is_some(),
+            "linked library"
+        );
+
+        // One game's folder moved to another drive and linked back.
+        let moved = root.join("elsewhere");
+        fs::rename(&real, &moved).unwrap();
+        symlink(&moved, &real).unwrap();
+        let games = installed_games(std::slice::from_ref(&root));
+        let running = fs::canonicalize(&moved).unwrap().join("game");
+        assert!(detect_path(&running, &games).is_some(), "linked game");
+        fs::remove_file(link).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

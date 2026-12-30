@@ -283,6 +283,46 @@ pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
     set_login_program("Lith", enabled)
 }
 
+/// A text that Windows keeps for this user.
+#[cfg(windows)]
+pub fn registry_string(key: windows_sys::core::PCWSTR, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::RRF_RT_REG_SZ;
+    let data = registry_value(key, name, RRF_RT_REG_SZ)?;
+    let units: Vec<u16> = data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|unit| u16::from_le_bytes(*unit))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+}
+
+#[cfg(windows)]
+fn registry_value(key: windows_sys::core::PCWSTR, name: &str, kind: u32) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegGetValueW};
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // The longest path that Windows allows, in bytes.
+    let mut data = vec![0_u8; 65_536];
+    let mut length = data.len() as u32;
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name.as_ptr(),
+            kind,
+            std::ptr::null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut length,
+        )
+    };
+    (code == ERROR_SUCCESS).then(|| {
+        data.truncate(length as usize);
+        data
+    })
+}
+
 #[cfg(windows)]
 fn set_login_program(name: &str, enabled: bool) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
