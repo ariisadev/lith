@@ -1208,7 +1208,7 @@ where
     L: Borrow<[T]> + 'a,
     V: Borrow<T> + 'a,
 {
-    // Left and Right choose the neighbour; only the pointer can open the list.
+    // The arrows choose the neighbour; only the pointer can open the list.
     let (previous, next) = {
         let options = options.borrow();
         let at = selected.as_ref().and_then(|selected| {
@@ -1250,9 +1250,17 @@ where
                 shadow: Default::default(),
             }
         });
+    // Up, Down and Enter would otherwise reach the page, where they pick and open clips.
+    let [left, right] = arrows(previous.clone(), next.clone());
     Select {
         list,
-        keys: arrows(previous, next),
+        keys: [
+            left,
+            right,
+            (Named::ArrowUp, previous),
+            (Named::ArrowDown, next),
+            (Named::Enter, None),
+        ],
     }
 }
 
@@ -1268,7 +1276,7 @@ where
     V: Borrow<T> + 'a,
 {
     list: PickList<'a, T, L, V, Message>,
-    keys: [(Named, Option<Message>); 2],
+    keys: [(Named, Option<Message>); 5],
 }
 
 impl<'a, T, L, V> Select<'a, T, L, V>

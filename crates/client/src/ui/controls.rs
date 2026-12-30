@@ -632,7 +632,7 @@ impl Widget<Message, Theme, Renderer> for Keys<'_> {
                 if let Some((_, message)) = self.keys.iter().find(|(named, _)| named == key) {
                     // A held arrow keeps going; a held Space or Enter does not.
                     if let Some(message) = message
-                        && (!*repeat || matches!(key, Named::ArrowLeft | Named::ArrowRight))
+                        && (!*repeat || !matches!(key, Named::Space | Named::Enter))
                     {
                         shell.publish(message.clone());
                     }

@@ -2346,6 +2346,24 @@ mod tests {
     }
 
     #[test]
+    fn a_focused_list_keeps_the_keys_that_would_move_among_clips() {
+        let list = style::select(
+            ["Newest", "Oldest", "Name"],
+            Some("Oldest"),
+            |sort: &str| Message::Sort(sort.into()),
+        );
+        let mut screen = harness::Screen::new(list, 200.0, 40.0);
+        screen.operate::<()>(Box::new(focusable::focus_next()));
+        for (key, chosen) in [(Named::ArrowUp, "Newest"), (Named::ArrowDown, "Name")] {
+            let (messages, kept) = screen.press(key);
+            assert!(kept, "{key:?}");
+            assert!(matches!(&messages[..], [Message::Sort(sort)] if sort == chosen));
+        }
+        let (messages, kept) = screen.press(Named::Enter);
+        assert!(kept && messages.is_empty());
+    }
+
+    #[test]
     fn a_focused_slider_keeps_the_arrows_to_itself() {
         // Studio steps the playhead with arrows that no control wanted.
         let slider = || style::slide(0.0..=10.0, 10.0, Message::StudioZoom);
