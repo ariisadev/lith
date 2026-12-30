@@ -465,11 +465,14 @@ impl App {
             return column![
                 style::icon_action(style::LEFT, "All clips", style::secondary, style::body)
                     .on_press(Message::Deselect),
-                style::scroll(
-                    container(self.details(clip, (self.content_width() - 14.0).min(520.0)))
-                        .padding(iced::Padding::default().right(14.0))
-                )
-                .height(Length::Fill),
+                column![
+                    self.delete_question(),
+                    style::scroll(
+                        container(self.details(clip, (self.content_width() - 14.0).min(520.0)))
+                            .padding(iced::Padding::default().right(14.0))
+                    )
+                    .height(Length::Fill),
+                ],
             ]
             .spacing(style::GROUP)
             .into();
@@ -509,7 +512,7 @@ impl App {
                     .height(Length::Fill);
             panes = panes.push(slide(
                 container(
-                    container(detail)
+                    container(column![self.delete_question(), detail])
                         .width(DETAILS)
                         .height(Length::Fill)
                         .style(style::surface),
@@ -833,34 +836,6 @@ impl App {
             .push(self.thumbnail(path, width))
             .push(summary)
             .push(actions);
-        if self.confirm_delete {
-            content = content.push(
-                container(
-                    column![
-                        text("Move this clip to the trash?").size(style::SMALL),
-                        style::note(
-                            "Press Delete again to confirm. You can restore it from there."
-                        ),
-                        row![
-                            style::action("Move to trash", style::destructive)
-                                .on_press_maybe(idle.then_some(Message::Delete)),
-                            style::action("Cancel", style::secondary)
-                                .on_press(Message::CancelDelete),
-                        ]
-                        .spacing(style::NEAR),
-                    ]
-                    .spacing(style::NEAR),
-                )
-                .padding(16)
-                .width(Length::Fill)
-                .style(|theme| {
-                    style::filled_shape(
-                        theme.extended_palette().background.neutral.color,
-                        style::RADIUS_PICTURE,
-                    )
-                }),
-            );
-        }
         content
             .push(style::line())
             .push(rename)
@@ -868,6 +843,36 @@ impl App {
             .push(style::line())
             .push(self.smaller_copy(idle))
             .max_width(width)
+            .into()
+    }
+
+    /// The question whether to delete the open clip. It stays out of the scrolling details, so
+    /// that it can be read whenever Delete would answer it.
+    fn delete_question(&self) -> Element<'_, Message> {
+        if !self.confirm_delete {
+            return space().height(0).into();
+        }
+        let idle = !self.acting && !self.loading;
+        let question = column![
+            text("Move this clip to the trash?").size(style::SMALL),
+            style::note("Press Delete again to confirm. You can restore it from there."),
+            row![
+                style::action("Move to trash", style::destructive)
+                    .on_press_maybe(idle.then_some(Message::Delete)),
+                style::action("Cancel", style::secondary).on_press(Message::CancelDelete),
+            ]
+            .spacing(style::NEAR),
+        ]
+        .spacing(style::NEAR);
+        container(question)
+            .padding(16)
+            .width(Length::Fill)
+            .style(|theme| {
+                style::filled_shape(
+                    theme.extended_palette().background.neutral.color,
+                    style::RADIUS_PICTURE,
+                )
+            })
             .into()
     }
 

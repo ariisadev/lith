@@ -2455,6 +2455,24 @@ mod tests {
     }
 
     #[test]
+    fn the_delete_question_is_in_sight_when_delete_would_answer_it() {
+        let mut app = app();
+        app.tab = Tab::Clips;
+        app.clips = vec![Clip::at("/clips/a.mp4")];
+        app.selected = Some(app.clips[0].path.clone());
+        app.confirm_delete = true;
+        for (width, height) in [(640.0, 480.0), (1200.0, 760.0)] {
+            app.window = Size::new(width, height);
+            let view = app.view(window::Id::unique());
+            let seen = harness::Screen::new(view, width, height).seen();
+            for words in ["Move this clip to the trash?", "Move to trash", "Cancel"] {
+                let bounds = seen.text(words);
+                assert!(bounds.y + bounds.height < height, "{words}: {bounds:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_full_row_of_games_gets_a_scrollbar() {
         let mut app = app();
         app.tab = Tab::Clips;
