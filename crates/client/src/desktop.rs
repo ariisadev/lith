@@ -249,21 +249,25 @@ fn play(ok: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Save the settings with the login entry to match. The entry goes back if they cannot be saved.
+/// Save the settings with the login entry to match. If they cannot be saved, the entry stays as it
+/// was: it may belong to another copy of Lith, so it is only removed once they are.
 pub fn save_with_login(
     change: Option<bool>,
     set: impl Fn(bool) -> Result<(), String>,
     save: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    if let Some(on) = change {
-        set(on)?;
+    if change == Some(true) {
+        set(true)?;
     }
     let saved = save();
-    if saved.is_err()
-        && let Some(on) = change
-        && let Err(error) = set(!on)
-    {
-        eprintln!("Lith: could not undo the login entry: {error}");
+    match (&saved, change) {
+        (Ok(()), Some(false)) => set(false)?,
+        (Err(_), Some(true)) => {
+            if let Err(error) = set(false) {
+                eprintln!("Lith: could not undo the login entry: {error}");
+            }
+        }
+        _ => {}
     }
     saved
 }
@@ -610,6 +614,8 @@ mod tests {
             Ok(())
         };
         assert!(save_with_login(Some(true), set, || Err("disk full".into())).is_err());
+        assert!(save_with_login(Some(false), set, || Err("disk full".into())).is_err());
+        assert_eq!(*calls.borrow(), [true, false], "nothing was removed");
         assert!(save_with_login(Some(false), set, || Ok(())).is_ok());
         assert!(save_with_login(None, set, || Err("disk full".into())).is_err());
         assert_eq!(*calls.borrow(), [true, false, false]);
