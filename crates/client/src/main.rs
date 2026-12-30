@@ -75,19 +75,17 @@ fn main() -> iced::Result {
         state: "Stopped".into(),
         ..Status::default()
     }));
-    let (preferences, problem) = ui::preferences::load();
+    let (mut preferences, problem) = ui::preferences::load();
     if let Some(problem) = problem {
         let mut status = board.lock();
         status.warn(problem);
         // Settings may have changed, so do not stay hidden.
         status.requests.push(Request::Reveal);
     }
-    // The ZIP can be unpacked somewhere else at any time, which leaves the old place behind.
-    #[cfg(windows)]
-    if preferences.behavior.start_at_login
-        && let Err(error) = desktop::set_start_at_login(true)
-    {
-        eprintln!("Lith: could not renew the login entry: {error}");
+    // The switch shows what will happen, which need not be what was last saved.
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some(starts) = desktop::starts_at_login() {
+        preferences.behavior.start_at_login = starts;
     }
     let backend = {
         let (sender, board, preferences) = (sender.clone(), board.clone(), preferences.clone());

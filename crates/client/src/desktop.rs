@@ -249,24 +249,46 @@ fn play(ok: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Save the settings with the login entry to match. The entry goes back if they cannot be saved.
+pub fn save_with_login(
+    change: Option<bool>,
+    set: impl Fn(bool) -> Result<(), String>,
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(on) = change {
+        set(on)?;
+    }
+    let saved = save();
+    if saved.is_err()
+        && let Some(on) = change
+        && let Err(error) = set(!on)
+    {
+        eprintln!("Lith: could not undo the login entry: {error}");
+    }
+    saved
+}
+
+#[cfg(target_os = "linux")]
+fn login_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .map(|base| base.join("autostart/org.lith.Client.desktop"))
+}
+
 /// Add or remove Lith's entry in the desktop's login programs.
 // shortcut: writes the file directly, use the Background portal when Lith ships as a Flatpak.
 #[cfg(target_os = "linux")]
 pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
-    let path = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .ok_or("no configuration directory")?
-        .join("autostart/org.lith.Client.desktop");
+    let path = login_path().ok_or("no configuration directory")?;
     let result = if enabled {
         let program = std::env::current_exe().map_err(|error| error.to_string())?;
         // A replaced binary reads as "lith-client (deleted)" until Lith restarts.
         if !program.exists() {
             return Err("Lith was updated; restart it first".into());
         }
-        std::fs::create_dir_all(path.parent().unwrap())
-            .and_then(|()| std::fs::write(&path, login_entry(&program)?))
+        write_login_entry(&path, &program)
     } else {
         match std::fs::remove_file(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -274,6 +296,118 @@ pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
         }
     };
     result.map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn write_login_entry(path: &Path, program: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(path, login_entry(program)?)
+}
+
+/// Whether Lith really starts after login, or nothing if that cannot be told. An entry whose
+/// program is gone is pointed at this one.
+#[cfg(target_os = "linux")]
+pub fn starts_at_login() -> Option<bool> {
+    let program = std::env::current_exe().ok()?;
+    login_state(&login_path()?, &program).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn login_state(path: &Path, program: &Path) -> std::io::Result<bool> {
+    let entry = match std::fs::read_to_string(path) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    // How desktops switch an entry off without removing it.
+    if entry.lines().any(|line| {
+        matches!(
+            line.trim(),
+            "Hidden=true" | "X-GNOME-Autostart-enabled=false"
+        )
+    }) {
+        return Ok(false);
+    }
+    // Only a program that is gone is replaced, so that a second copy does not take the entry over.
+    if let Some(old) = entry_program(&entry)
+        && old.is_absolute()
+        && !old.exists()
+        && program.exists()
+        && let Err(error) = write_login_entry(path, program)
+    {
+        eprintln!("Lith: could not renew the login entry: {error}");
+    }
+    Ok(true)
+}
+
+/// The program that a login entry starts.
+#[cfg(target_os = "linux")]
+fn entry_program(entry: &str) -> Option<PathBuf> {
+    let value = entry.lines().find_map(|line| line.strip_prefix("Exec="))?;
+    // First the escapes of a string value, then those inside the quotes of the Exec key.
+    let mut characters = value.chars();
+    let mut value = String::new();
+    while let Some(character) = characters.next() {
+        value.push(match character {
+            '\\' => characters.next()?,
+            character => character,
+        });
+    }
+    let program = if let Some(quoted) = value.strip_prefix('"') {
+        let mut characters = quoted.chars();
+        let mut program = String::new();
+        loop {
+            match characters.next()? {
+                '"' => break program,
+                '\\' => program.push(characters.next()?),
+                character => program.push(character),
+            }
+        }
+    } else {
+        value.split_whitespace().next()?.to_owned()
+    };
+    Some(program.replace("%%", "%").into())
+}
+
+#[cfg(windows)]
+const RUN: windows_sys::core::PCWSTR =
+    windows_sys::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+/// Where the Task Manager notes which of those programs were switched off.
+#[cfg(windows)]
+const APPROVED: windows_sys::core::PCWSTR =
+    windows_sys::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+
+/// An odd first byte stands for switched off.
+#[cfg(any(windows, test))]
+fn switched_off(approval: &[u8]) -> bool {
+    approval.first().is_some_and(|state| state & 1 == 1)
+}
+
+/// Whether Lith really starts after login. An entry whose program is gone, as after moving the
+/// unpacked folder, is pointed at this one.
+#[cfg(windows)]
+pub fn starts_at_login() -> Option<bool> {
+    Some(login_program_starts("Lith"))
+}
+
+#[cfg(windows)]
+fn login_program_starts(name: &str) -> bool {
+    use windows_sys::Win32::System::Registry::RRF_RT_REG_BINARY;
+    let Some(command) = registry_string(RUN, name) else {
+        return false;
+    };
+    if registry_value(APPROVED, name, RRF_RT_REG_BINARY).is_some_and(|data| switched_off(&data)) {
+        return false;
+    }
+    let program = command
+        .strip_prefix('"')
+        .and_then(|rest| rest.split('"').next());
+    if program.is_some_and(|program| !std::path::Path::new(program).exists())
+        && let Err(error) = set_login_program(name, true)
+    {
+        eprintln!("Lith: could not renew the login entry: {error}");
+    }
+    true
 }
 
 /// Add Lith to the programs that Windows starts after login, or remove it. Only for this user, and
@@ -329,7 +463,6 @@ fn set_login_program(name: &str, enabled: bool) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{
         HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW,
     };
-    let key = windows_sys::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
     let code = if enabled {
         let program = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -339,10 +472,12 @@ fn set_login_program(name: &str, enabled: bool) -> Result<(), String> {
             program.as_os_str(),
         ));
         command.extend("\" --background\0".encode_utf16());
+        // Asking for it here also takes back a "no" from the Task Manager.
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, name.as_ptr()) };
         unsafe {
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
-                key,
+                RUN,
                 name.as_ptr(),
                 REG_SZ,
                 command.as_ptr().cast(),
@@ -350,7 +485,7 @@ fn set_login_program(name: &str, enabled: bool) -> Result<(), String> {
             )
         }
     } else {
-        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name.as_ptr()) }
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, name.as_ptr()) }
     };
     match code {
         ERROR_SUCCESS => Ok(()),
@@ -422,10 +557,63 @@ mod tests {
         let program = std::env::current_exe().unwrap();
         let expected = format!("\"{}\" --background", program.display());
         assert!(entry.contains(&expected), "{entry}");
+        assert!(login_program_starts(&name));
+        assert_eq!(
+            registry_string(RUN, &name).as_deref(),
+            Some(expected.as_str())
+        );
         set_login_program(&name, false).unwrap();
+        assert!(!login_program_starts(&name));
         assert_eq!(read(), None);
         // Turning it off twice is no problem.
         set_login_program(&name, false).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_login_switch_shows_what_really_happens() {
+        let dir = std::env::temp_dir().join(format!("lith-login-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let entry = dir.join("autostart/org.lith.Client.desktop");
+        let program = dir.join(r#"my "$apps" 100% a\b"#);
+        let other = dir.join("other");
+        std::fs::write(&program, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+        assert!(!login_state(&entry, &program).unwrap(), "no entry");
+
+        write_login_entry(&entry, &other).unwrap();
+        let written = std::fs::read_to_string(&entry).unwrap();
+        assert!(login_state(&entry, &program).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&entry).unwrap(),
+            written,
+            "another copy stays"
+        );
+
+        std::fs::remove_file(&other).unwrap();
+        assert!(login_state(&entry, &program).unwrap());
+        let renewed = std::fs::read_to_string(&entry).unwrap();
+        assert_eq!(entry_program(&renewed), Some(program.clone()));
+
+        let hidden = format!("{written}Hidden=true\n");
+        std::fs::write(&entry, &hidden).unwrap();
+        assert!(!login_state(&entry, &program).unwrap());
+        assert_eq!(std::fs::read_to_string(&entry).unwrap(), hidden);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_login_entry_goes_back_if_the_settings_cannot_be_saved() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let set = |on| {
+            calls.borrow_mut().push(on);
+            Ok(())
+        };
+        assert!(save_with_login(Some(true), set, || Err("disk full".into())).is_err());
+        assert!(save_with_login(Some(false), set, || Ok(())).is_ok());
+        assert!(save_with_login(None, set, || Err("disk full".into())).is_err());
+        assert_eq!(*calls.borrow(), [true, false, false]);
+        assert!(switched_off(&[3, 0, 0, 0]) && !switched_off(&[2, 0]) && !switched_off(&[]));
     }
 
     #[test]
