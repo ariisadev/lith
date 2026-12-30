@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -11,6 +11,13 @@ pub struct Format {
     pub width: u32,
     pub height: u32,
     pub pixel: &'static str,
+}
+
+impl Format {
+    /// Bytes of one picture.
+    pub fn size(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
 }
 
 pub enum FrameMessage {
@@ -55,9 +62,18 @@ impl Drop for Frame {
     }
 }
 
+/// Screens this large are halved while they are copied. One picture has 126 MB, and FFmpeg can
+/// hardly move 30 of those into a graphics card in a second.
+const HALVED: u32 = 7000;
+/// Pictures that wait take no more memory than this, if at least a few of them can.
+const WAITING_BYTES: usize = 768 << 20;
+
 /// The few frame slots between a capture callback and the recorder.
 pub struct FrameGate {
     slots: usize,
+    /// Whether 8K screens are delivered in full, because somebody asked for that size.
+    full: bool,
+    halved: AtomicBool,
     waiting: AtomicUsize,
     dropped: AtomicU64,
     spare: Arc<Spare>,
@@ -69,6 +85,8 @@ impl FrameGate {
     pub fn new(fps: u32) -> Self {
         Self {
             slots: (fps as usize / 5).max(2),
+            full: false,
+            halved: AtomicBool::new(false),
             waiting: AtomicUsize::new(0),
             dropped: AtomicU64::new(0),
             spare: Arc::default(),
@@ -93,10 +111,37 @@ impl FrameGate {
         }
     }
 
-    /// Reserve a slot, or count a dropped frame when the recorder is too far behind.
-    pub fn claim(&self) -> bool {
+    /// Deliver 8K screens as they are.
+    pub fn in_full(mut self, full: bool) -> Self {
+        self.full = full;
+        self
+    }
+
+    /// What a screen of this format is delivered as.
+    pub fn delivered(&self, format: Format) -> Format {
+        let halved = !self.full && format.width.max(format.height) >= HALVED;
+        self.halved.store(halved, Ordering::Relaxed);
+        if !halved {
+            return format;
+        }
+        Format {
+            width: format.width / 2,
+            height: format.height / 2,
+            ..format
+        }
+    }
+
+    /// Whether the screen is larger than what is delivered.
+    pub fn halved(&self) -> bool {
+        self.halved.load(Ordering::Relaxed)
+    }
+
+    /// Reserve a slot for a picture of `size` bytes, or count a dropped frame when the recorder is
+    /// too far behind.
+    pub fn claim(&self, size: usize) -> bool {
+        let slots = self.slots.min((WAITING_BYTES / size.max(1)).max(3));
         // Only the capture callback adds, so nothing can take the slot in between.
-        let free = self.waiting.load(Ordering::Relaxed) < self.slots;
+        let free = self.waiting.load(Ordering::Relaxed) < slots;
         if free {
             self.waiting.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -148,7 +193,23 @@ impl Pacer {
     }
 }
 
-/// Copy a picture out of the capture's buffer, without the padding between its rows.
+/// One row out of two, with the average of each four pixels. Two plain steps, which the compiler
+/// turns into vector instructions.
+fn halve(upper: &[u8], lower: &[u8], between: &mut [u8], target: &mut [u8]) {
+    let average = |a: u8, b: u8| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8;
+    for ((out, a), b) in between.iter_mut().zip(upper).zip(lower) {
+        *out = average(*a, *b);
+    }
+    let pixels = target.as_chunks_mut::<4>().0.iter_mut();
+    for (out, pair) in pixels.zip(between.as_chunks::<8>().0) {
+        for channel in 0..4 {
+            out[channel] = average(pair[channel], pair[channel + 4]);
+        }
+    }
+}
+
+/// Copy a picture out of the capture's buffer, without the padding between its rows, and in the
+/// size that the gate delivers.
 pub fn packed_frame(
     gate: &FrameGate,
     bytes: &[u8],
@@ -179,19 +240,44 @@ pub fn packed_frame(
     if offset.max(last).checked_add(row)? > bytes.len() {
         return None;
     }
-    let mut out = gate.frame(row.checked_mul(height as usize)?);
-    if stride >= 0 && pitch == row {
-        out.bytes.copy_from_slice(&bytes[offset..last + row]);
-        return Some(out);
-    }
-    for (y, target) in out.bytes.chunks_exact_mut(row).enumerate() {
-        // Both ends were checked above, and all other rows lie between them.
+    // Both ends were checked above, and all other rows lie between them.
+    let row_at = |y: usize| {
         let start = if stride < 0 {
             offset - y * pitch
         } else {
             offset + y * pitch
         };
-        target.copy_from_slice(&bytes[start..start + row]);
+        &bytes[start..start + row]
+    };
+    let screen = Format {
+        width,
+        height,
+        pixel: "",
+    };
+    let delivered = gate.delivered(screen);
+    let mut out = gate.frame(delivered.size());
+    if delivered != screen {
+        let narrow = delivered.width as usize * 4;
+        let lines = |first: usize, target: &mut [u8]| {
+            let mut between = vec![0; row];
+            for (y, target) in target.chunks_exact_mut(narrow).enumerate() {
+                let y = (first + y) * 2;
+                halve(row_at(y), row_at(y + 1), &mut between, target);
+            }
+        };
+        // One thread takes 17 ms for this on a Ryzen 5 5600, too long for 60 FPS.
+        let middle = delivered.height as usize / 2;
+        let (upper, lower) = out.bytes.split_at_mut(middle * narrow);
+        std::thread::scope(|scope| {
+            scope.spawn(|| lines(0, upper));
+            lines(middle, lower);
+        });
+    } else if stride >= 0 && pitch == row {
+        out.bytes.copy_from_slice(&bytes[offset..last + row]);
+    } else {
+        for (y, target) in out.bytes.chunks_exact_mut(row).enumerate() {
+            target.copy_from_slice(row_at(y));
+        }
     }
     Some(out)
 }
@@ -260,15 +346,57 @@ mod tests {
     }
 
     #[test]
+    fn only_8k_screens_are_halved_and_large_pictures_wait_in_smaller_numbers() {
+        let screen = |width, height| Format {
+            width,
+            height,
+            pixel: "bgra",
+        };
+        let gate = FrameGate::new(60);
+        assert_eq!(gate.delivered(screen(5120, 1440)), screen(5120, 1440));
+        assert!(!gate.halved());
+        assert_eq!(gate.delivered(screen(7680, 4320)), screen(3840, 2160));
+        assert!(gate.halved());
+        let full = FrameGate::new(60).in_full(true);
+        assert_eq!(full.delivered(screen(7680, 4320)), screen(7680, 4320));
+
+        // Four grey columns and an odd last row, with padding after each row.
+        let (width, height, stride) = (7680usize, 3usize, 7680 * 4 + 64);
+        let mut bytes = vec![0u8; stride * height];
+        for y in 0..height {
+            for x in 0..width {
+                let shade = [10, 20, 100, 200][x % 4] + (y % 2) as u8 * 2;
+                bytes[y * stride + x * 4..][..4].copy_from_slice(&[shade, shade, shade, 255]);
+            }
+        }
+        let size = bytes.len();
+        let frame = packed_frame(&gate, &bytes, 0, size, stride as i32, 7680, 3).unwrap();
+        assert_eq!(frame.len(), 3840 * 4);
+        assert_eq!(frame[..8], [16, 16, 16, 255, 151, 151, 151, 255]);
+        let last = (height - 1) * stride;
+        let turned = packed_frame(&gate, &bytes, last, size, -(stride as i32), 7680, 3).unwrap();
+        assert_eq!(turned[..], frame[..]);
+
+        let waiting = |size: usize| {
+            let gate = FrameGate::new(60);
+            (0..100).take_while(|_| gate.claim(size)).count()
+        };
+        assert_eq!(waiting(screen(3840, 2160).size()), 12);
+        assert_eq!(waiting(screen(5120, 2880).size()), 12);
+        assert_eq!(waiting(screen(7680, 4320).size()), 6);
+        assert_eq!(waiting(usize::MAX), 3);
+    }
+
+    #[test]
     fn gate_holds_a_few_frames_and_counts_drops() {
         let gate = FrameGate::new(30);
         for _ in 0..6 {
-            assert!(gate.claim());
+            assert!(gate.claim(1000));
         }
-        assert!(!gate.claim());
+        assert!(!gate.claim(1000));
         gate.release();
-        assert!(gate.claim());
-        assert!(!gate.claim());
+        assert!(gate.claim(1000));
+        assert!(!gate.claim(1000));
         assert_eq!(gate.dropped(), 2);
     }
 }

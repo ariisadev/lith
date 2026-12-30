@@ -47,6 +47,7 @@ pub(super) fn capture(
             }
         })
         .param_changed({
+            let gate = queued.clone();
             let sender = sender.clone();
             let error = error.clone();
             let stop = stop.clone();
@@ -89,7 +90,10 @@ pub(super) fn capture(
                     return;
                 }
                 *format = Some(next);
-                if sender.try_send(FrameMessage::Format(next)).is_err() {
+                if sender
+                    .try_send(FrameMessage::Format(gate.delivered(next)))
+                    .is_err()
+                {
                     *error.lock().unwrap() = Some("capture format update was lost".into());
                     stop.store(true, Ordering::Relaxed);
                 }
@@ -104,7 +108,7 @@ pub(super) fn capture(
                 if !pacer.accepts(now) {
                     return;
                 }
-                if !queued.claim() {
+                if !queued.claim(queued.delivered(format).size()) {
                     // A fast screen must not count one lost frame several times.
                     pacer.advance(now);
                     return;

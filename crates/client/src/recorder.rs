@@ -1907,6 +1907,9 @@ impl FfmpegRecorder {
         gate: Arc<Mutex<()>>,
     ) -> Self {
         let free = crate::platform::free_space(&dir);
+        // Somebody who chooses the processor or a size gets that, however slow it is.
+        let in_full =
+            settings.encoder == "Software" || settings.width.is_some_and(|width| width > 4096);
         let shared = Shared {
             gate,
             active: Arc::default(),
@@ -1914,7 +1917,7 @@ impl FfmpegRecorder {
             done: Arc::default(),
             run_start: Arc::default(),
             warning: Arc::default(),
-            queued: Arc::new(FrameGate::new(settings.fps)),
+            queued: Arc::new(FrameGate::new(settings.fps).in_full(in_full)),
             report: Arc::new(Mutex::new(report)),
             microphone_mute: MicrophoneMute::new(settings.microphone.muted),
             sound: Arc::default(),
@@ -2531,7 +2534,7 @@ pub(crate) mod tests {
             unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, 1 << 20) };
             assert_eq!(can_lend(fd, size), size >= 2 << 20);
             let mut output = child.stdout.take().unwrap();
-            let gate = FrameGate::new(30);
+            let gate = FrameGate::new(30).in_full(true);
             let reader = std::thread::spawn(move || {
                 let mut picture = vec![0; size];
                 for number in 1..=40u8 {
@@ -2738,7 +2741,7 @@ pub(crate) mod tests {
                 while !stop.load(Ordering::Relaxed) {
                     let time = origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
                     std::thread::sleep(time.saturating_duration_since(Instant::now()));
-                    if !queued.claim() {
+                    if !queued.claim(1000) {
                         dropped.fetch_add(1, Ordering::Relaxed);
                     } else if sender
                         .try_send(FrameMessage::Frame(
@@ -2901,7 +2904,7 @@ pub(crate) mod tests {
                     }))
                     .map_err(io::Error::other)?;
                 while !stop.load(Ordering::Relaxed) {
-                    if queued.claim() {
+                    if queued.claim(1000) {
                         let level = u8::from(flash.load(Ordering::Relaxed)) * 255;
                         let frame = vec![level; 320 * 180 * 4];
                         sender
@@ -2956,7 +2959,7 @@ pub(crate) mod tests {
                     }))
                     .map_err(io::Error::other)?;
                 while !stop.load(Ordering::Relaxed) {
-                    if queued.claim() {
+                    if queued.claim(1000) {
                         sender
                             .try_send(FrameMessage::Frame(
                                 Instant::now(),
@@ -3132,7 +3135,7 @@ pub(crate) mod tests {
                 let time = origin + Duration::from_secs_f64(f64::from(frame) / f64::from(fps));
                 std::thread::sleep(time.saturating_duration_since(Instant::now()));
                 late.fetch_max(time.elapsed().as_millis() as u32, Ordering::Relaxed);
-                if queued.claim() {
+                if queued.claim(1000) {
                     let shade = 40 + ((from + frame) * 9 % 180) as u8;
                     sender
                         .try_send(FrameMessage::Frame(time, vec![shade; 320 * 180 * 4].into()))
@@ -3330,7 +3333,7 @@ pub(crate) mod tests {
                             }))
                             .map_err(io::Error::other)?;
                     }
-                    if queued.claim() {
+                    if queued.claim(1000) {
                         // Pure green shows whether the colour matrix and tags agree.
                         let frame = [0, 255, 0, 0].repeat((size.0 * size.1) as usize);
                         sender
@@ -3432,7 +3435,7 @@ pub(crate) mod tests {
                     }))
                     .map_err(io::Error::other)?;
                 while !stop.load(Ordering::Relaxed) {
-                    if queued.claim() {
+                    if queued.claim(1000) {
                         let level = u8::from(flash.load(Ordering::Relaxed)) * 255;
                         sender
                             .try_send(FrameMessage::Frame(
@@ -3563,7 +3566,7 @@ pub(crate) mod tests {
                         let time =
                             origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
                         std::thread::sleep(time.saturating_duration_since(Instant::now()));
-                        if !queued.claim() {
+                        if !queued.claim(1000) {
                             dropped.fetch_add(1, Ordering::Relaxed);
                         } else {
                             let offset = index as usize % SCROLL * WIDTH * 4;
@@ -3665,11 +3668,11 @@ pub(crate) mod tests {
             buffer.0.clone(),
             move |sender, stop, _, fps, queued: Arc<FrameGate>| {
                 *seen.lock().unwrap() = Some(queued.clone());
-                let format = Format {
+                let format = queued.delivered(Format {
                     width,
                     height,
                     pixel: "bgra",
-                };
+                });
                 sender
                     .try_send(FrameMessage::Format(format))
                     .map_err(io::Error::other)?;
@@ -3681,7 +3684,7 @@ pub(crate) mod tests {
                     let offset = index as usize % 120 * stride;
                     let bytes = stride * height as usize;
                     let began = Instant::now();
-                    if queued.claim() {
+                    if queued.claim(format.size()) {
                         let frame = packed_frame(
                             &queued,
                             &texture,
@@ -4554,7 +4557,7 @@ pub(crate) mod tests {
                         if stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        if queued.claim() {
+                        if queued.claim(1000) {
                             sender
                                 .try_send(FrameMessage::Frame(
                                     Instant::now(),

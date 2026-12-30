@@ -155,9 +155,10 @@ impl GraphicsCaptureApiHandler for Handler {
         {
             return Err(io::Error::other("unsupported Windows capture format"));
         }
+        let delivered = self.queued.delivered(format);
         if self.format != Some(format) {
             self.sender
-                .try_send(FrameMessage::Format(format))
+                .try_send(FrameMessage::Format(delivered))
                 .map_err(io::Error::other)?;
             self.format = Some(format);
         }
@@ -176,7 +177,7 @@ impl GraphicsCaptureApiHandler for Handler {
         if !self.pacer.accepts(time) {
             return Ok(());
         }
-        if !self.queued.claim() {
+        if !self.queued.claim(delivered.size()) {
             // A fast screen must not count one lost frame several times.
             self.pacer.advance(time);
             return Ok(());
