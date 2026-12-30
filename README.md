@@ -96,7 +96,7 @@ This creates `target/lith-linux-x86_64.tar.gz` with the program, the install and
 The Windows version is experimental. It starts and records on a real PC, but it has had little testing.
 
 > [!IMPORTANT]
-> Graphics card encoding on Windows works with **NVIDIA (NVENC) only**. With AMD or Intel graphics, your processor does the encoding.
+> On Windows, **Automatic** uses graphics cards only from **NVIDIA (NVENC)**. AMD and Intel cards can be chosen under **Recording → Advanced**, but nobody has tested them yet. Without them your processor does the encoding.
 
 To build the ZIP file you also need the MSVC build tools. In PowerShell, inside the cloned folder:
 

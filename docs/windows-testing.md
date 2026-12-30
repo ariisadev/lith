@@ -4,7 +4,7 @@ For the first alpha. Do the **core run** first (about 20 minutes), then the rest
 
 Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
 
-**AMD graphics cannot encode on Windows yet.** Lith only supports NVIDIA cards there, so your processor does the encoding, also with **Automatic**. That is expected, not a bug.
+**AMD graphics are new on Windows and untested.** **Automatic** still uses your processor. To try the card, choose **AMD graphics (experimental)** under **Recording → Advanced → Record with**, and repeat the core run with it.
 
 ## Get the ZIP
 
@@ -25,7 +25,7 @@ Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
 ### Fresh start
 
 - [ ] In PowerShell run `Get-Command ffmpeg`. **Expected:** "not recognized". If FFmpeg is found, note it; the next step must still name Lith's own copy.
-- [ ] In the `Lith` folder run `./lith-client.exe --check | Out-String`. **Expected:** both `ffmpeg` and `ffprobe` paths are inside `Lith\ffmpeg`, and the last line is `Encoders: Software works, Automatic uses Software`.
+- [ ] In the `Lith` folder run `./lith-client.exe --check | Out-String`. **Expected:** both `ffmpeg` and `ffprobe` paths are inside `Lith\ffmpeg`, and a line says `Encoders: Software works, Automatic uses Software`. Below it, `AMF` should work on your Radeon.
 - [ ] Double-click `lith-client.exe`. Windows may warn about an unknown publisher. **Expected:** the Lith window opens, with no console window.
 
 ### Instant replay

@@ -17,7 +17,13 @@ const RESOLUTIONS: &[&str] = &["Source", "2560x1440", "1920x1080", "1280x720"];
 struct Encoder(&'static str);
 
 const ENCODERS: &[Encoder] = if cfg!(windows) {
-    &[Encoder("Auto"), Encoder("NVENC"), Encoder("Software")]
+    &[
+        Encoder("Auto"),
+        Encoder("NVENC"),
+        Encoder("AMF"),
+        Encoder("QSV"),
+        Encoder("Software"),
+    ]
 } else {
     &[
         Encoder("Auto"),
@@ -32,6 +38,8 @@ impl std::fmt::Display for Encoder {
         f.write_str(match self.0 {
             "VAAPI" => "AMD or Intel graphics (VAAPI)",
             "NVENC" => "NVIDIA graphics (NVENC)",
+            "AMF" => "AMD graphics (experimental)",
+            "QSV" => "Intel graphics (experimental)",
             "Software" => "Processor",
             _ => "Automatic",
         })
@@ -368,7 +376,7 @@ impl App {
                 style::setting(
                     "Record with",
                     if cfg!(windows) {
-                        "Automatic uses an NVIDIA card if there is one, and the processor otherwise. AMD and Intel cards are not supported on Windows yet."
+                        "Automatic uses an NVIDIA card if there is one, and the processor otherwise. AMD and Intel cards are new here and little tested, so check a clip after choosing one."
                     } else {
                         "Automatic uses your graphics card when it can, which costs games the least."
                     },
@@ -385,7 +393,7 @@ impl App {
                 ),
                 style::setting(
                     "Resolution",
-                    "A smaller picture makes smaller files. Graphics cards record at most 4096 pixels on each side, so larger screens are made to fit.",
+                    "A smaller picture makes smaller files. Screens above 4096 pixels are recorded in HEVC, which some programs cannot play, or made to fit if your graphics card has none.",
                     choice(
                         RESOLUTIONS,
                         &form.resolution,

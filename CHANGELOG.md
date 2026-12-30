@@ -4,12 +4,17 @@
 
 ### Added
 
+- Screens wider than 4096 pixels are recorded in full size, in HEVC, if the graphics card can do that. Otherwise the picture is made to fit, as before.
+- Experimental: AMD (AMF) and Intel (Quick Sync) graphics cards can be chosen on Windows. **Automatic** does not use them yet.
+- `lith-client --check` lists every encoder and the largest screen it takes.
 - Tray icon on Windows: closing the window keeps instant replay running, starting Lith again brings the window back, and the menu saves, records and quits.
 - Notifications on Windows when a replay is saved, and when recording stops while the window is closed.
 - Settings show Lith's version and can look for a newer stable or alpha version. Lith asks GitHub only when you press the button, and you download it yourself.
 
 ### Changed
 
+- On Linux, recording at 4K takes about a quarter of the processor time it took, because pictures are handed to FFmpeg instead of being copied.
+- 8K screens are recorded at half their size. Every frame is kept, where most were lost before.
 - The tray says when Lith is closing and still finishes your recordings.
 
 ### Fixed

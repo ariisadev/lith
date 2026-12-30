@@ -8,6 +8,7 @@ pub(crate) mod linux_audio;
 pub(crate) mod session;
 #[cfg(windows)]
 pub(crate) mod windows_audio;
+use crate::encoder::{Codec, Plan};
 pub use audio_timeline::SoundReport;
 use audio_timeline::{MicrophoneMute, SoundHealth};
 use shared::capture::{Format, Frame, FrameGate, FrameMessage};
@@ -247,7 +248,7 @@ impl Settings {
             || self.microphone.volume > 100
             || !matches!(
                 self.encoder.as_str(),
-                "Auto" | "Software" | "VAAPI" | "NVENC"
+                "Auto" | "Software" | "VAAPI" | "NVENC" | "AMF" | "QSV"
             )
         {
             return Err(io::Error::new(
@@ -1304,7 +1305,7 @@ struct Shared {
 struct Resumed {
     series: u32,
     run: u32,
-    fit: bool,
+    plan: Option<Plan>,
     format: Option<Format>,
     titles: Option<Vec<String>>,
 }
@@ -1360,10 +1361,10 @@ fn writer(
     resumed: Option<Resumed>,
 ) -> io::Result<()> {
     let size = settings.width.zip(settings.height);
-    let (mut selected, args) = crate::encoder::detect(&settings.encoder)?;
-    // Kept after a change to the processor, because footage of two sizes cannot be joined.
-    let fit = selected != "Software";
-    let mut args = crate::encoder::capture_video_args(&args, size, fit);
+    let (mut selected, mut encoder) = crate::encoder::detect(&settings.encoder)?;
+    // Who chooses the processor gets the full size. Automatic must not hand it more than it can do.
+    let fit = settings.encoder != "Software";
+    let mut previous: Option<Plan> = None;
     let mut video = Video::default();
     let mut restarts = std::collections::VecDeque::new();
     let mut series = 0;
@@ -1375,24 +1376,31 @@ fn writer(
         first_run = resumed.run;
         video.format = resumed.format;
         titles = resumed.titles;
-        let large = |(width, height): (u32, u32)| width.max(height) > crate::encoder::LARGEST;
-        let picture = size.or(video.format.map(|format| (format.width, format.height)));
-        if resumed.fit != fit && picture.is_some_and(large) {
-            // The processor and graphics cards record this in two sizes.
-            series += 1;
-            titles = None;
-        }
+        previous = resumed.plan;
     }
-    shared.report.lock().unwrap().fit = fit;
+    if video.format.is_none() {
+        let Some(format) = first_format(&receiver, shared)? else {
+            return Ok(());
+        };
+        video.format = Some(format);
+    }
     for run in first_run.. {
         let inputs = AudioInputs::open(&dir, &settings, shared);
         let current = inputs.titles(settings.audio_tracks);
-        if titles.as_ref().is_some_and(|previous| *previous != current) {
+        let picture = size.or(video.format.map(|format| (format.width, format.height)));
+        let plan = Plan::new(&encoder, picture.unwrap_or_default(), fit);
+        // Pieces of two codecs, sizes or sets of tracks cannot be joined.
+        if titles.as_ref().is_some_and(|previous| *previous != current)
+            || previous
+                .as_ref()
+                .is_some_and(|previous| !previous.joins(&plan))
+        {
             series += 1;
         }
         {
             let mut report = shared.report.lock().unwrap();
-            report.encoder = selected.clone();
+            report.encoder = describe_encoder(&selected, &plan, picture);
+            report.plan = Some(plan.clone());
             report.audio = inputs.describe(&settings);
             report.audio_tracks.insert(series, current.clone());
         }
@@ -1401,16 +1409,19 @@ fn writer(
             &receiver,
             &dir,
             &settings,
-            &args,
+            &plan.args,
             &segment_index(series, run),
             inputs,
             &mut video,
             shared,
         )?;
+        previous = Some(plan);
         let reason = match end {
             End::Stopped => return Ok(()),
             End::FormatChanged => {
                 series += 1;
+                // Counted already, whatever the next run looks like.
+                (previous, titles) = (None, None);
                 *shared.warning.lock().unwrap() =
                     Some("Capture size changed; new replays start from here.".into());
                 None
@@ -1424,9 +1435,7 @@ fn writer(
             End::Interrupted(reason) => Some(reason),
             End::EncoderFailed(error) => {
                 if settings.encoder == "Auto" && selected != "Software" {
-                    let (software, software_args) = crate::encoder::detect("Software")?;
-                    selected = software;
-                    args = crate::encoder::capture_video_args(&software_args, size, fit);
+                    (selected, encoder) = crate::encoder::detect("Software")?;
                 }
                 Some(error.to_string())
             }
@@ -1452,6 +1461,60 @@ fn writer(
         }
     }
     unreachable!("the run counter is unbounded")
+}
+
+/// Wait for the capture to say what it delivers. None if it ends before that.
+fn first_format(
+    receiver: &mpsc::Receiver<FrameMessage>,
+    shared: &Shared,
+) -> io::Result<Option<Format>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !shared.stop.load(Ordering::Relaxed) {
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(FrameMessage::Format(format)) => {
+                note_format(format, shared)?;
+                return Ok(Some(format));
+            }
+            Ok(FrameMessage::Frame(..)) => shared.queued.release(),
+            Ok(FrameMessage::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "No valid capture frame received within ten seconds",
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn note_format(format: Format, shared: &Shared) -> io::Result<()> {
+    if format.width < 2 || format.height < 2 || format.width > 7680 || format.height > 4320 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid capture size",
+        ));
+    }
+    let mut report = shared.report.lock().unwrap();
+    report.source = format!("{}×{} {}", format.width, format.height, format.pixel);
+    if shared.queued.halved() {
+        report.source += ", half the size of the screen";
+    }
+    report.format = Some(format);
+    Ok(())
+}
+
+/// The encoder as Diagnostics shows it, with anything that is not as usual.
+fn describe_encoder(name: &str, plan: &Plan, picture: Option<(u32, u32)>) -> String {
+    let mut words = name.to_owned();
+    if plan.codec == Codec::Hevc {
+        words += ", HEVC";
+    }
+    if picture.is_some_and(|(width, height)| width > plan.width + 1 || height > plan.height + 1) {
+        words += &format!(", fitted to {}×{}", plan.width, plan.height);
+    }
+    words
 }
 
 /// Run one encoder until recording stops or its timeline cannot continue.
@@ -1516,19 +1579,9 @@ fn record(
                 if video.format == Some(next) {
                     continue;
                 }
-                if next.width < 2 || next.height < 2 || next.width > 7680 || next.height > 4320 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid capture size",
-                    ));
-                }
+                note_format(next, shared)?;
                 let changed = video.format.replace(next).is_some();
                 video.last_frame = None;
-                {
-                    let mut report = shared.report.lock().unwrap();
-                    report.source = format!("{}×{} {}", next.width, next.height, next.pixel);
-                    report.format = Some(next);
-                }
                 if changed {
                     break End::FormatChanged;
                 }
@@ -1742,8 +1795,8 @@ pub struct BufferReport {
     /// Negotiated capture size and pixel format.
     pub source: String,
     format: Option<Format>,
-    /// Whether large pictures were made to fit graphics cards.
-    fit: bool,
+    /// How the last encoder run was encoded.
+    plan: Option<Plan>,
     pub written: u64,
     run_written: u64,
     pub dropped: u64,
@@ -1848,7 +1901,7 @@ impl FfmpegRecorder {
             Resumed {
                 series,
                 run,
-                fit: old.fit,
+                plan: old.plan,
                 format: old.format,
                 titles: old.audio_tracks.get(&series).cloned(),
             }
@@ -1856,7 +1909,7 @@ impl FfmpegRecorder {
             Resumed {
                 series: series + 1,
                 run,
-                fit: false,
+                plan: None,
                 format: None,
                 titles: None,
             }
@@ -2279,6 +2332,26 @@ impl Drop for Intermediates {
 }
 
 /// Join segments that sit directly in `snapshot` into one verified, newly named clip.
+/// Whether a segment's table of streams names HEVC, which is stream type 0x24.
+fn holds_hevc(segment: &Path) -> io::Result<bool> {
+    let mut head = Vec::new();
+    File::open(segment)?
+        .take(TS_PACKET as u64 * 20)
+        .read_to_end(&mut head)?;
+    Ok(head.as_chunks::<TS_PACKET>().0.iter().any(|packet| {
+        // The table begins right after the header and a zero, with number 2.
+        packet[0] == 0x47
+            && packet[1] & 0x40 != 0
+            && packet[3] & 0x30 == 0x10
+            && packet[4] == 0
+            && packet[5] == 2
+            && {
+                let information = usize::from(packet[15] & 0x0f) << 8 | usize::from(packet[16]);
+                packet.get(17 + information) == Some(&0x24)
+            }
+    }))
+}
+
 fn export_segments(
     snapshot: &Path,
     segments: &[(PathBuf, f64)],
@@ -2298,6 +2371,9 @@ fn export_segments(
     let mut intact = true;
     let mut sources = Vec::new();
     let mut total = 0;
+    let hevc = segments
+        .first()
+        .is_some_and(|(file, _)| holds_hevc(file).unwrap_or(false));
     for (file, duration) in segments {
         let mut name = file.file_name().unwrap().to_string_lossy().into_owned();
         sources.push(name.clone());
@@ -2363,6 +2439,8 @@ fn export_segments(
             ])
             .arg(&list_path)
             .args(["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-n"])
+            // Apple's players know HEVC only by this name.
+            .args(if hevc { &["-tag:v", "hvc1"][..] } else { &[] })
             // Short segments can overlap their neighbour. Clamp DTS only: setts defaults PTS
             // to DTS, so video PTS is passed explicitly. Audio PTS equals DTS and moves with it.
             .args(["-bsf:v", "setts=pts=PTS:dts=max(DTS\\,PREV_OUTDTS+1)"])
@@ -2457,6 +2535,19 @@ pub(crate) mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         Cleanup(dir)
+    }
+
+    /// Whether a finished clip can be read to its end.
+    fn assert_plays(clip: &Path) {
+        let mut command = crate::platform::tool("ffmpeg");
+        command.args(["-v", "error", "-xerror", "-i"]).arg(clip);
+        assert!(
+            command
+                .args(["-f", "null", "-"])
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     fn assert_decodes(path: &Path) {
@@ -3629,6 +3720,111 @@ pub(crate) mod tests {
         assert!(drops * 100 <= accepted + drops, "over 1% queue drops");
         let (_, segments) = completed_segments(&buffer.0, recorder.segment_count()).unwrap();
         assert_decodes(&segments.last().unwrap().0);
+    }
+
+    #[test]
+    fn hevc_pieces_are_noticed_and_joined_under_the_name_players_know() {
+        let dir = scratch_dir("hevc");
+        for (encoder, tag) in [("libx265", "hvc1"), ("libx264", "avc1")] {
+            let made = Command::new(crate::platform::tool_path("ffmpeg"))
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg("testsrc=s=320x180:r=30:d=4")
+                .args([
+                    "-c:v",
+                    encoder,
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .args([
+                    "-bf",
+                    "0",
+                    "-g",
+                    "60",
+                    "-f",
+                    "segment",
+                    "-segment_time",
+                    "2",
+                ])
+                .args(["-reset_timestamps", "1"])
+                .arg(dir.0.join(format!("{encoder}_%d.ts")))
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+            let pieces = [0, 1].map(|n| (dir.0.join(format!("{encoder}_{n}.ts")), 2.0));
+            assert_eq!(holds_hevc(&pieces[0].0).unwrap(), encoder == "libx265");
+            let clip = export_segments(&dir.0, &pieces, &dir.0, encoder, &[]).unwrap();
+            let named = Command::new(crate::platform::tool_path("ffprobe"))
+                .args(["-v", "error", "-show_entries", "stream=codec_tag_string"])
+                .args(["-of", "csv=p=0"])
+                .arg(&clip)
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&named.stdout).trim(), tag);
+            assert_plays(&clip);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "needs a graphics card with VAAPI"]
+    fn an_ultrawide_screen_is_saved_in_full_size() {
+        let buffer = scratch_dir("ultrawide");
+        let replay = buffer.0.join("replay");
+        fs::create_dir(&replay).unwrap();
+        let settings = Settings {
+            output: buffer.0.join("clips"),
+            fps: 30,
+            audio: false,
+            ..Settings::default()
+        };
+        fs::create_dir(&settings.output).unwrap();
+        let mut recorder = FfmpegRecorder::start_in(
+            settings,
+            replay,
+            |sender, stop, _, fps, queued: Arc<FrameGate>| {
+                let format = Format {
+                    width: 5120,
+                    height: 1440,
+                    pixel: "bgr0",
+                };
+                sender
+                    .try_send(FrameMessage::Format(format))
+                    .map_err(io::Error::other)?;
+                let mut shade = 0u8;
+                while !stop.load(Ordering::Relaxed) {
+                    shade = shade.wrapping_add(3);
+                    if queued.claim(format.size()) {
+                        let frame = vec![shade; format.size()].into();
+                        let _ = sender.try_send(FrameMessage::Frame(Instant::now(), frame));
+                    }
+                    std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(fps)));
+                }
+                Ok(())
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while recorder.report().available_seconds < 4.0 {
+            assert_eq!(recorder.error.lock().unwrap().clone(), None);
+            assert!(Instant::now() < deadline, "no footage");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("{}", recorder.report().encoder);
+        let clip = recorder.snapshot().unwrap().save().unwrap();
+        recorder.halt();
+        let size = Command::new(crate::platform::tool_path("ffprobe"))
+            .args(["-v", "error", "-select_streams", "v", "-show_entries"])
+            .args(["stream=codec_name,width,height", "-of", "csv=p=0"])
+            .arg(&clip)
+            .output()
+            .unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&size.stdout));
+        assert_eq!(
+            String::from_utf8_lossy(&size.stdout).trim(),
+            "hevc,5120,1440"
+        );
+        assert_plays(&clip);
     }
 
     /// What recording costs, for comparing before and after a change:

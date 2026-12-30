@@ -120,7 +120,8 @@ fn check() -> i32 {
         let software = encode("Software").map_err(|error| error.to_string())?;
         let automatic = encode("Auto").map_err(|error| error.to_string())?;
         Ok(format!(
-            "{found}Encoders: {software} works, Automatic uses {automatic}"
+            "{found}Encoders: {software} works, Automatic uses {automatic}\n  {}",
+            encoder::survey().join("\n  ")
         ))
     });
     match result {
