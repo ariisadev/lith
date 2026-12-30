@@ -414,7 +414,7 @@ enum Message {
     StudioSkip(bool),
     StudioStep(i64),
     StudioPreviewed(u64, Result<Preview, String>),
-    StudioPreviewRendered(u64, Result<PathBuf, String>),
+    StudioPreviewRendered(u64, u64, Result<PathBuf, String>),
     StudioPlayerToggle,
     StudioPlayerTick,
     StudioSelect(Selected),
@@ -2559,8 +2559,29 @@ mod tests {
         ));
         // The playback render has not come back yet.
         assert!(!app.board.lock().closing);
-        let _ = app.update(Message::StudioPreviewRendered(0, Err("Cancelled".into())));
+        let _ = app.update(Message::StudioPreviewRendered(
+            0,
+            0,
+            Err("Cancelled".into()),
+        ));
         assert!(app.board.lock().closing);
+    }
+
+    #[test]
+    fn a_late_preview_of_the_last_clip_does_not_start_a_second_one() {
+        let mut app = app();
+        open_in_studio(&mut app, "one.mp4");
+        let _ = app.update(Message::StudioPlayerToggle);
+        let _ = app.update(Message::EditClip("two.mp4".into()));
+        open_in_studio(&mut app, "two.mp4");
+        let _ = app.update(Message::StudioPlayerToggle);
+        assert!(app.studio.preparing && app.preview_renders == 2);
+        let _ = app.update(Message::StudioPreviewRendered(
+            0,
+            0,
+            Err("Cancelled".into()),
+        ));
+        assert!(app.studio.preparing && app.preview_renders == 1);
     }
 
     #[test]

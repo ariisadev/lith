@@ -750,13 +750,13 @@ impl App {
         studio.prepare_again = false;
         studio.preparing = true;
         self.preview_renders += 1;
-        let generation = studio.player_generation;
+        let (opened, generation) = (studio.opened, studio.player_generation);
         let cancel = Arc::new(AtomicBool::new(false));
         studio.preview_cancel = cancel.clone();
         let cache_dir = std::env::temp_dir().join(format!("lith-preview-{}", std::process::id()));
         blocking(
             move || crate::studio::render_preview(&project, &cache_dir, &cancel),
-            move |result| Message::StudioPreviewRendered(generation, result),
+            move |result| Message::StudioPreviewRendered(opened, generation, result),
         )
     }
 
@@ -1202,8 +1202,11 @@ impl App {
             {
                 self.studio.preview = Some(result);
             }
-            Message::StudioPreviewRendered(generation, result) => {
-                self.studio.preparing = false;
+            Message::StudioPreviewRendered(opened, generation, result) => {
+                // One for the last clip says nothing about the one that is prepared now.
+                if opened == self.studio.opened {
+                    self.studio.preparing = false;
+                }
                 self.preview_renders = self.preview_renders.saturating_sub(1);
                 if self.studio.quitting {
                     if let Ok(path) = result {
@@ -1227,7 +1230,7 @@ impl App {
                     if let Ok(path) = result {
                         let _ = std::fs::remove_file(path);
                     }
-                    if self.studio.prepare_again {
+                    if self.studio.prepare_again && !self.studio.preparing {
                         return self.prepare_playback();
                     }
                 }
