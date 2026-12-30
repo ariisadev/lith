@@ -461,6 +461,11 @@ enum Message {
     /// Where on the video an overlay lies, and its new size if that changed too.
     StudioPlace(usize, u16, u16, Option<u16>),
     StudioPlaced,
+    StudioFormat,
+    StudioFraming(Option<crate::studio::framing::Framing>),
+    StudioPan(u16, u16),
+    StudioExport(crate::studio::framing::Export),
+    StudioCancel,
     StudioChange(studio::Change),
     StudioTrackMute(u32, bool),
     StudioAdd(studio::Adding),
@@ -2268,6 +2273,7 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: Default::default(),
+            framing: None,
         };
         // Without an open clip there is nothing to drop on, and Lith says so.
         let _ = app.update(Message::FilesDropped(vec!["a.png".into()], None));
@@ -2349,6 +2355,7 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: Default::default(),
+            framing: None,
         });
         let old = PathBuf::from("/nowhere/old.mp4");
         let _ = app.update(Message::StudioExtra(old.clone(), Err("gone".into())));
@@ -2359,6 +2366,42 @@ mod tests {
         let _ = app.update(Message::StudioUndo);
         let project = app.studio.project.as_ref().unwrap();
         assert_eq!(project.extras(), [&extra("/nowhere/old.mp4")]);
+    }
+
+    #[test]
+    fn a_new_shape_and_a_drag_of_the_picture_can_be_undone() {
+        use crate::studio::framing::{Aspect, Framing};
+        const S: u64 = 1_000_000_000;
+        let mut app = app();
+        app.tab = Tab::Studio;
+        app.studio.project = Some(Project {
+            version: 1,
+            media: "clip.mp4".into(),
+            duration_ns: 5 * S,
+            clips: vec![TimelineClip {
+                position_ns: 0,
+                source_in_ns: 0,
+                source_out_ns: 5 * S,
+                extra: None,
+            }],
+            magnet: true,
+            snap: true,
+            master_volume: 100,
+            audio_tracks: Vec::new(),
+            creative: Default::default(),
+            framing: None,
+        });
+        let tall = Framing::new(Aspect::Tall);
+        let framing = |app: &App| app.studio.project.as_ref().unwrap().framing;
+        let _ = app.update(Message::StudioFraming(Some(tall)));
+        let _ = app.update(Message::StudioPan(100, 5000));
+        let _ = app.update(Message::StudioPan(200, 5000));
+        let _ = app.update(Message::StudioPlaced);
+        assert_eq!(framing(&app).unwrap().x, 200);
+        let _ = app.update(Message::StudioUndo);
+        assert_eq!(framing(&app), Some(tall));
+        let _ = app.update(Message::StudioUndo);
+        assert_eq!(framing(&app), None);
     }
 
     #[test]
@@ -2380,6 +2423,7 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: Default::default(),
+            framing: None,
         };
         let mut app = app();
         app.studio.project = Some(project.clone());
@@ -2453,6 +2497,7 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: Default::default(),
+            framing: None,
         });
         let spans = |app: &App| -> Vec<_> {
             let clips = &app.studio.project.as_ref().unwrap().clips;

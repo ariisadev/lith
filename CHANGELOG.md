@@ -8,6 +8,8 @@
 - Screens wider than 4096 pixels are recorded in full size, in HEVC, if the graphics card can do that. Otherwise the picture is made to fit, as before.
 - Experimental: AMD (AMF) and Intel (Quick Sync) graphics cards can be chosen on Windows. **Automatic** does not use them yet.
 - `lith-client --check` lists every encoder and the largest screen it takes.
+- Studio exports in other shapes: 9:16, 1:1 and 16:9, filled with zoom and position or fitted between black bars, in a chosen size and quality. A project that uses a shape cannot be opened by an older Lith.
+- A running Studio export can be cancelled, and a failed one says what FFmpeg reported.
 - Tray icon on Windows: closing the window keeps instant replay running, starting Lith again brings the window back, and the menu saves, records and quits.
 - Notifications on Windows when a replay is saved, and when recording stops while the window is closed.
 - Settings show Lith's version and can look for a newer stable or alpha version. Lith asks GitHub only when you press the button, and you download it yourself.
@@ -27,6 +29,7 @@
 - On Windows, pressing a shortcut twice within a second did nothing the second time.
 - On Linux, taskbars could not tell which program Lith's window belongs to.
 - Lith no longer stalls for most of a second when thousands of clips are selected.
+- Exported pictures did not have the size and shape that Studio showed.
 
 ## 0.1.0-alpha.1 (not released yet)
 
