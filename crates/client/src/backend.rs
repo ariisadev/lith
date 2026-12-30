@@ -150,8 +150,10 @@ impl Backend {
     async fn set_microphone(&mut self, on: bool) {
         let running = self.running();
         if running && self.starting.is_none() && self.listening {
-            self.microphone = Some(on);
-            self.mute(!on);
+            // Between two encoders it cannot be changed, and the tray must not say otherwise.
+            if self.mute(!on) {
+                self.microphone = Some(on);
+            }
         } else if running {
             if self.recording.is_some() {
                 self.board
@@ -433,12 +435,14 @@ impl Backend {
         }
     }
 
-    fn mute(&self, muted: bool) {
+    /// Returns whether the recorder took it.
+    fn mute(&self, muted: bool) -> bool {
         let result = self
             .recorder
             .as_ref()
             .ok_or_else(|| "Recording has not started".to_owned())
             .and_then(|recorder| recorder.lock().unwrap().request_microphone_mute(muted));
+        let taken = result.is_ok();
         let mut status = self.board.lock();
         match result {
             Ok(()) => {
@@ -452,6 +456,7 @@ impl Backend {
                 status.warn(format!("Microphone mute unavailable: {error}"));
             }
         }
+        taken
     }
 
     fn save(&mut self, reply: Option<oneshot::Sender<Result<PathBuf, String>>>) {
@@ -1298,6 +1303,10 @@ mod tests {
         // The window crashes: recording goes on.
         board.lock().window_lost = true;
         assert!(backend.tick().await);
+        // A recorder that refuses to mute goes on as it was, and so does what is shown.
+        backend.listening = true;
+        backend.set_microphone(false).await;
+        assert_eq!(backend.microphone, None);
 
         backend.stop().await;
         {
