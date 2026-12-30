@@ -873,13 +873,15 @@ impl App {
 
     fn save_preferences(&mut self, prefs: Preferences) -> Task<Message> {
         self.saving = true;
-        let login_changed = self.prefs.behavior.start_at_login != prefs.behavior.start_at_login;
+        let on = prefs.behavior.start_at_login;
+        let change = (self.prefs.behavior.start_at_login != on).then_some(on);
         blocking(
             move || {
-                if login_changed {
-                    crate::desktop::set_start_at_login(prefs.behavior.start_at_login)?;
-                }
-                preferences::save(&prefs)?;
+                crate::desktop::save_with_login(
+                    change,
+                    crate::desktop::set_start_at_login,
+                    || preferences::save(&prefs),
+                )?;
                 Ok(prefs)
             },
             Message::Applied,

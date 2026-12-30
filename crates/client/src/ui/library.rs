@@ -104,16 +104,32 @@ const THUMBNAILS_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// A clip's thumbnail, from the cache on disk if it was made before.
 pub fn preview(path: &Path) -> Result<Preview, String> {
-    let entry = thumbnails_folder().zip(fs::symlink_metadata(path).ok().and_then(|metadata| {
+    preview_in(thumbnails_folder().as_deref(), path, |path| {
+        preview_frame(path, 0, THUMBNAIL.0, THUMBNAIL.1)
+    })
+}
+
+fn preview_in(
+    folder: Option<&Path>,
+    path: &Path,
+    make: impl FnOnce(&Path) -> Result<Preview, String>,
+) -> Result<Preview, String> {
+    let name = || {
+        let metadata = fs::symlink_metadata(path).ok()?;
         let identity = file_identity(path, &metadata).ok()?;
         let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
         Some(cache_name(identity, metadata.len(), modified.as_nanos()))
-    }));
-    let entry = entry.map(|(folder, name)| folder.join(name));
+    };
+    let before = name();
+    let entry = folder.zip(before.as_ref()).map(|(f, name)| f.join(name));
     if let Some(preview) = entry.as_deref().and_then(cached) {
         return Ok(preview);
     }
-    let preview = preview_frame(path, 0, THUMBNAIL.0, THUMBNAIL.1)?;
+    let preview = make(path)?;
+    // Another file may have taken this name while it was read.
+    if name() != before {
+        return Err("The clip changed while its thumbnail was made".into());
+    }
     if let Some(entry) = entry
         && let Err(error) = keep(&entry, &preview, THUMBNAILS_LIMIT)
     {
@@ -704,6 +720,32 @@ mod tests {
         fs::write(&second, b"cut off").unwrap();
         assert!(cached(&second).is_none());
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_picture_of_a_file_that_changed_meanwhile_is_thrown_away() {
+        let dir = std::env::temp_dir().join(format!("lith-race-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let (path, folder) = (dir.join("clip.mp4"), dir.join("thumbnails"));
+        fs::write(&path, b"first").unwrap();
+        let picture = || {
+            let (width, height) = THUMBNAIL;
+            Ok(Preview {
+                image: Handle::from_rgba(width, height, vec![0; (width * height * 4) as usize]),
+                info: String::new(),
+                seconds: None,
+                size: None,
+            })
+        };
+        let replaced = preview_in(Some(&folder), &path, |path| {
+            fs::rename(path, dir.join("renamed.mp4")).unwrap();
+            fs::write(path, b"another clip").unwrap();
+            picture()
+        });
+        assert!(replaced.is_err() && !folder.exists());
+        assert!(preview_in(Some(&folder), &path, |_| picture()).is_ok());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

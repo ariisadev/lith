@@ -30,6 +30,15 @@
 - On Linux, taskbars could not tell which program Lith's window belongs to.
 - Lith no longer stalls for most of a second when thousands of clips are selected.
 - Exported pictures did not have the size and shape that Studio showed.
+- A continuous recording that ends early or fails is announced with a notification and a sound, and the reason stays in the window.
+- Changing the microphone settings while replay runs no longer makes the tray claim the opposite of what is recorded.
+- A warning about damaged settings stays when instant replay turns on by itself.
+- Games are recognized when Steam, a library or a game folder sits behind a link on Linux, or when Steam is installed outside Program Files on Windows.
+- On Windows, a game that another signed-in person plays no longer turns on your instant replay.
+- Declining the desktop's shortcut dialog no longer brings it back every 20 seconds, and Open shortcut settings asks again.
+- After the window crashed, the tray and a second start say so instead of claiming that a recording is being finished.
+- The login switch shows whether Lith really starts after login, an entry left pointing at a moved program is renewed, and it goes back if the settings cannot be saved.
+- A clip that is replaced or renamed while its thumbnail is made no longer leaves another clip's picture in the cache.
 
 ## 0.1.0-alpha.1 (not released yet)
 

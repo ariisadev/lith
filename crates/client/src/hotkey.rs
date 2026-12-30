@@ -131,6 +131,12 @@ pub async fn run(
             _ = &mut stop => return,
             result = portal(&sender, &triggers, &mut configure, &board) => result,
         };
+        let cancelled = matches!(
+            result,
+            Err(ashpd::Error::Response(
+                ashpd::desktop::ResponseError::Cancelled
+            ))
+        );
         if let Err(error) = result {
             eprintln!("Lith: global shortcuts unavailable: {error}");
         }
@@ -139,17 +145,41 @@ pub async fn run(
             for (hotkey, command) in status.hotkeys.iter_mut().zip(COMMANDS) {
                 *hotkey = Hotkey {
                     assigned: None,
-                    problem: Some(format!(
-                        "This desktop did not give Lith a global shortcut. Add one in its keyboard settings that runs: {command}"
-                    )),
+                    problem: Some(if cancelled {
+                        "You declined the shortcut. Open shortcut settings to be asked again."
+                            .into()
+                    } else {
+                        format!(
+                            "This desktop did not give Lith a global shortcut. Add one in its keyboard settings that runs: {command}"
+                        )
+                    }),
                 };
             }
         }
-        tokio::select! {
-            _ = &mut stop => return,
-            () = tokio::time::sleep(Duration::from_secs(20)) => {}
+        // Asking again by itself would bring a declined dialog back, also over a game.
+        let after = (!cancelled).then_some(Duration::from_secs(20));
+        if !wait_to_retry(after, &mut configure, &mut stop).await {
+            return;
         }
     }
+}
+
+/// Wait until shortcuts should be asked for again: after a while, if at all by itself, or when
+/// their settings are asked for. Returns false to give up.
+#[cfg(unix)]
+async fn wait_to_retry(
+    after: Option<Duration>,
+    configure: &mut mpsc::UnboundedReceiver<()>,
+    stop: &mut oneshot::Receiver<()>,
+) -> bool {
+    let again = tokio::select! {
+        _ = stop => false,
+        Some(()) = configure.recv() => true,
+        () = tokio::time::sleep(after.unwrap_or_default()), if after.is_some() => true,
+    };
+    // Clicks that piled up must not open an editor later.
+    while configure.try_recv().is_ok() {}
+    again
 }
 
 #[cfg(unix)]
@@ -324,6 +354,22 @@ mod tests {
         ] {
             assert_eq!(portal_trigger(typed), portal);
         }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_declined_shortcut_is_only_asked_for_again_on_request() {
+        let (clicks, mut configure) = mpsc::unbounded_channel();
+        let (_keep, mut stop) = oneshot::channel();
+        let long = Duration::from_millis(100);
+        let declined = wait_to_retry(None, &mut configure, &mut stop);
+        assert!(tokio::time::timeout(long, declined).await.is_err());
+        clicks.send(()).unwrap();
+        clicks.send(()).unwrap();
+        assert!(wait_to_retry(None, &mut configure, &mut stop).await);
+        assert!(configure.try_recv().is_err(), "one question, not two");
+        let soon = Some(Duration::from_millis(1));
+        assert!(wait_to_retry(soon, &mut configure, &mut stop).await);
     }
 
     #[test]
