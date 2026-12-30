@@ -720,6 +720,7 @@ mod tests {
         let past = std::time::SystemTime::now() - Duration::from_secs(60);
         let file = fs::File::options().write(true).open(&first).unwrap();
         file.set_modified(past).unwrap();
+        drop(file);
         keep(&second, &preview, one).unwrap();
         assert!(!first.exists() && second.exists());
 
