@@ -13,6 +13,8 @@ const PREFIX: &str = ".lith-recording-";
 const INDEX: &str = "index.csv";
 /// The index is renamed to this once the clip exists, so an interrupted cleanup can resume.
 const DONE: &str = "done.csv";
+/// The index of a folder whose good part is a clip already.
+const DAMAGED: &str = "damaged.csv";
 const TRACKS: &str = "tracks.txt";
 /// Held while a Lith process owns the folder; the system releases it if the process dies.
 const LOCK: &str = "lock";
@@ -186,6 +188,11 @@ fn collect(
                 )?;
             }
         }
+        if expired && !ended && !covered {
+            *shared.warning.lock().unwrap() = Some(
+                "The last moments of the recording may be missing: the encoder is too slow.".into(),
+            );
+        }
         if ended || expired || covered {
             break;
         }
@@ -246,6 +253,32 @@ fn join(folder: &Path, lock: File, output: &Path, prefix: &str) -> io::Result<Pa
     Ok(clip)
 }
 
+/// Whole segments that the index does not name, because a power cut emptied or shortened it.
+fn unlisted(folder: &Path, listed: &[(PathBuf, f64)]) -> io::Result<Vec<(PathBuf, f64)>> {
+    let number = |path: &Path| segment_number(path.file_name()?.to_str()?);
+    let last = listed.last().and_then(|(path, _)| number(path));
+    let mut files = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(super::is_segment_name)
+            && number(&path) > last
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files
+        .into_iter()
+        // One that was still being copied is not whole.
+        .take_while(|path| intact(path, true).unwrap_or(false))
+        .map_while(|path| Some((super::probe_duration(&path)?, path)))
+        .map(|(duration, path)| (path, duration))
+        .collect())
+}
+
 /// Join what an interrupted recording left. A power cut can damage its last segments; everything
 /// before them becomes a clip and the folder is kept.
 fn rescue(
@@ -254,7 +287,22 @@ fn rescue(
     output: &Path,
     prefix: &str,
 ) -> io::Result<(PathBuf, Option<PathBuf>)> {
-    let mut segments = listed(folder, INDEX)?;
+    let mut segments = match listed(folder, INDEX) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        segments => segments?,
+    };
+    let found = unlisted(folder, &segments)?;
+    if !found.is_empty() {
+        segments.extend(found);
+        let mut index = String::new();
+        for (path, duration) in &segments {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            index += &format!("{name},{duration:.6}\n");
+        }
+        let beside = folder.join("index.new");
+        fs::write(&beside, index)?;
+        fs::rename(&beside, folder.join(INDEX))?;
+    }
     // What was written in the last minutes may not have reached the disk.
     let recent = segments.len().saturating_sub(100);
     let intact = segments
@@ -268,7 +316,7 @@ fn rescue(
     segments.truncate(intact);
     let clip = export(folder, &segments, output, prefix)?;
     // Without its index the folder is not recovered a second time.
-    fs::rename(folder.join(INDEX), folder.join("damaged.csv"))?;
+    fs::rename(folder.join(INDEX), folder.join(DAMAGED))?;
     Ok((clip, Some(folder.to_owned())))
 }
 
@@ -372,7 +420,13 @@ pub fn recover(output: &Path, prefix: &str) -> Vec<Result<(PathBuf, Option<PathB
                 clean(&folder, lock);
                 return None;
             }
-            if !folder.join(INDEX).exists() {
+            if folder.join(DAMAGED).exists() {
+                return None;
+            }
+            // Nothing was recorded yet.
+            if !folder.join(INDEX).exists()
+                && unlisted(&folder, &[]).is_ok_and(|segments| segments.is_empty())
+            {
                 return None;
             }
             Some(

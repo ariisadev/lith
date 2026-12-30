@@ -996,38 +996,63 @@ fn remove_unlisted_segments(dir: &Path, before: u32) -> io::Result<()> {
 /// What the indexes said last, for `keep_indexes`.
 type Known = std::collections::HashMap<PathBuf, String>;
 
-/// FFmpeg writes an index anew for each segment. On a full disk that leaves an empty one, although
-/// the segments are all there, and nothing would know them any more. Write back what it said.
+/// The segment that a row of an index is about.
+fn row_segment(row: &str) -> Option<u32> {
+    segment_number(row.split(',').next()?)
+}
+
+/// FFmpeg writes an index anew for each segment. On a full disk that leaves an empty one or a part
+/// of it, although the segments are all there, and nothing would know them any more. Write back
+/// what it said. Nothing may be deleted by the indexes unless this worked.
 fn keep_indexes(dir: &Path, known: &mut Known) -> io::Result<()> {
     let indexes = segment_indexes(dir)?;
     known.retain(|index, _| indexes.iter().any(|(_, path)| path == index));
     for (_, index) in indexes {
         let text = fs::read_to_string(&index)?;
-        if text.contains('\n') {
+        let Some(before) = known.get(&index) else {
+            if text.ends_with('\n') {
+                known.insert(index, text);
+            }
+            continue;
+        };
+        // A whole one ends with a segment that is at least as new as the last known one.
+        let last = |text: &str| text.lines().last().and_then(row_segment);
+        if text.ends_with('\n') && last(&text) >= last(before) {
             known.insert(index, text);
             continue;
         }
-        let Some(text) = known.get(&index) else {
-            continue;
-        };
-        let mut rows: Vec<&str> = text.split_inclusive('\n').collect();
-        loop {
-            // Beside it first, so that a failure does not leave half of it.
-            let beside = index.with_extension("kept");
-            let result =
-                fs::write(&beside, rows.concat()).and_then(|()| fs::rename(&beside, &index));
-            match result {
-                Ok(()) => break,
-                Err(_) if !rows.is_empty() => {
-                    // The oldest piece makes room for the others.
-                    let _ = fs::remove_file(&beside);
-                    if let Some(name) = rows.remove(0).split(',').next() {
-                        let _ = fs::remove_file(dir.join(name));
+        let mut rows = before.clone();
+        let newest = last(before);
+        rows.extend(
+            text.split_inclusive('\n')
+                .filter(|row| row.ends_with('\n') && row_segment(row) > newest),
+        );
+        // Beside it first, so that a failure does not leave half of it.
+        let beside = index.with_extension("kept");
+        let result = fs::write(&beside, &rows).and_then(|()| fs::rename(&beside, &index));
+        if let Err(error) = result {
+            let _ = fs::remove_file(&beside);
+            // The oldest piece makes room for the others, one with each try. No other problem is
+            // solved by deleting footage.
+            if crate::platform::is_full(&error) {
+                let mut left = rows.as_str();
+                while let Some((oldest, others)) = left.split_once('\n')
+                    && !others.is_empty()
+                {
+                    left = others;
+                    // Those that were pruned long ago free nothing.
+                    if row_segment(oldest).is_some()
+                        && let Some(name) = oldest.split(',').next()
+                        && fs::remove_file(dir.join(name)).is_ok()
+                    {
+                        break;
                     }
                 }
-                Err(error) => return Err(error),
+                known.insert(index, left.to_owned());
             }
+            return Err(error);
         }
+        known.insert(index, rows);
     }
     Ok(())
 }
@@ -1810,9 +1835,16 @@ fn keep_house(dir: &Path, segment_count: usize, shared: &Shared) -> io::Result<(
         }
         told &= full;
         // Without its index a segment looks like one that nobody needs.
-        if keep_indexes(dir, &mut known).is_ok()
-            && before > cleaned_before
-            && remove_unlisted_segments(dir, before).is_ok()
+        let mut kept = keep_indexes(dir, &mut known);
+        // Nobody looks after them later, so give a full or busy disk some more tries.
+        for _ in 0..if done { 8 } else { 0 } {
+            if kept.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            kept = keep_indexes(dir, &mut known);
+        }
+        if kept.is_ok() && before > cleaned_before && remove_unlisted_segments(dir, before).is_ok()
         {
             cleaned_before = before;
         }
@@ -2303,6 +2335,13 @@ impl FfmpegRecorder {
         })
     }
 
+    /// Take the footage back from a recorder that was to continue it and is not needed after all.
+    pub fn take_back(&mut self, mut buffer: Buffer) {
+        self.dir = std::mem::take(&mut buffer.dir);
+        *self.shared.report.lock().unwrap() = buffer.report.clone();
+        self.handed_over = false;
+    }
+
     /// Seconds of the replay that fit the storage at this quality.
     pub fn capacity(&self) -> u32 {
         let fits = self.shared.byte_limit / (u64::from(self.settings.bitrate) * 125).max(1);
@@ -2357,6 +2396,22 @@ fn run_export_tool(command: &mut tokio::process::Command, limit: Duration) -> io
         return Err(io::Error::other("FFmpeg clip export failed"));
     }
     String::from_utf8(output.stdout).map_err(io::Error::other)
+}
+
+fn probe_duration(segment: &Path) -> Option<f64> {
+    let mut command = crate::platform::background_tool("ffprobe");
+    command
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(segment);
+    let seconds = run_export_tool(&mut command, Duration::from_secs(10)).ok()?;
+    seconds.trim().parse().ok().filter(|seconds| *seconds > 0.0)
 }
 
 /// Codec type and packet count per stream.
@@ -3310,6 +3365,40 @@ pub(crate) mod tests {
             assert!(rescued.0.exists());
             assert_eq!(rescued.1, Some(folder));
         }
+        // The segments are whole, but the index is empty, short or gone.
+        fs::write(&last, &whole).unwrap();
+        let index = fs::read_to_string(staged.0.join("index.csv")).unwrap();
+        for text in [
+            Some(""),
+            index.find('\n').map(|end| &index[..end + 9]),
+            None,
+        ] {
+            let folder = output.0.join(".lith-recording-6-0");
+            crate::platform::private_dir_builder()
+                .create(&folder)
+                .unwrap();
+            for entry in fs::read_dir(&staged.0).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() != "concat.txt" {
+                    fs::copy(entry.path(), folder.join(entry.file_name())).unwrap();
+                }
+            }
+            match text {
+                Some(text) => fs::write(folder.join("index.csv"), text).unwrap(),
+                None => fs::remove_file(folder.join("index.csv")).unwrap(),
+            }
+            let (clip, damaged) = session::recover(&output.0, "lith").remove(0).unwrap();
+            let streams = stream_packets(
+                &mut tokio::process::Command::new("ffprobe"),
+                &clip,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            assert!(streams[0].1 >= 120, "{streams:?}");
+            assert_eq!(damaged, None);
+            assert!(!folder.exists());
+            fs::remove_file(clip).unwrap();
+        }
         assert!(session::recover(&output.0, "lith").is_empty());
         #[cfg(unix)]
         {
@@ -3382,6 +3471,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_cancelled_resume_gives_the_footage_back() {
+        let root = scratch_dir("cancelled");
+        let mut kept = synthetic(&root.0);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while kept.report().available_seconds < 4.0 {
+            assert!(Instant::now() < deadline, "no footage");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let buffer = kept.hand_over().unwrap();
+        let settings = kept.settings.clone();
+        let mut resumed =
+            FfmpegRecorder::resume(settings, buffer, counting_capture(0, Arc::default()));
+        kept.take_back(resumed.hand_over().unwrap());
+        drop(resumed);
+        assert!(kept.report().available_seconds >= 4.0);
+        assert!(kept.snapshot().unwrap().save().unwrap().exists());
+        // It is deleted with its owner again, and can be continued again.
+        assert!(kept.hand_over().is_some());
+    }
+
+    #[test]
     fn a_run_without_a_picture_does_not_spoil_the_footage_before_it() {
         let dir = scratch_dir("no-picture");
         fs::write(dir.0.join("seg_000000000.ts"), b"footage").unwrap();
@@ -3420,6 +3530,28 @@ pub(crate) mod tests {
         remove_unlisted_segments(&dir.0, u32::MAX).unwrap();
         assert_eq!(completed_segments(&dir.0, 9).unwrap().1.len(), 2);
         assert_eq!(fs::read(&next).unwrap(), b"");
+        // Cut short in the middle of a row, and at the end of one.
+        for cut in [rows[0].len() + 5, rows[0].len()] {
+            fs::write(&index, &rows.concat()[..cut]).unwrap();
+            keep_indexes(&dir.0, &mut known).unwrap();
+            assert_eq!(fs::read_to_string(&index).unwrap(), rows.concat());
+        }
+        // A newer row that did arrive is kept with the older ones.
+        let newer = "seg_000000002.ts,4,6\n";
+        fs::write(&index, format!("{newer}seg_00")).unwrap();
+        keep_indexes(&dir.0, &mut known).unwrap();
+        assert_eq!(fs::read_to_string(&index).unwrap(), rows.concat() + newer);
+        // Trouble that more room does not solve costs no footage.
+        fs::write(&index, b"").unwrap();
+        let blocked = index.with_extension("kept");
+        fs::create_dir(&blocked).unwrap();
+        for _ in 0..3 {
+            assert!(keep_indexes(&dir.0, &mut known).is_err());
+        }
+        fs::remove_dir(&blocked).unwrap();
+        keep_indexes(&dir.0, &mut known).unwrap();
+        remove_unlisted_segments(&dir.0, u32::MAX).unwrap();
+        assert_eq!(completed_segments(&dir.0, 9).unwrap().1.len(), 2);
         fs::remove_file(&index).unwrap();
         keep_indexes(&dir.0, &mut known).unwrap();
         assert!(

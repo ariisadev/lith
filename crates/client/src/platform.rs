@@ -319,6 +319,14 @@ pub fn trash(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether writing failed because there is no room, which deleting something else can solve.
+pub fn is_full(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
 /// Free bytes for this user on the filesystem that holds `path`.
 pub fn free_space(path: &Path) -> Option<u64> {
     #[cfg(unix)]
