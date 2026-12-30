@@ -313,6 +313,12 @@ impl Studio {
 
     /// The nearest picture of the film strip, until the exact frame is decoded.
     fn rough(&self, clip: &TimelineClip, source_ns: u64) -> Option<library::Preview> {
+        // The strip is cut to 16:9. Of any other video it shows too little, and in another shape
+        // the picture would jump between two crops. The last exact frame stays instead.
+        let framed = self.shown()?.framing.is_some();
+        if !framing::is_wide(self.video()) || framed && clip.extra.is_some() {
+            return None;
+        }
         let film = match &clip.extra {
             None => &self.film,
             Some(extra) => &self.extras.get(&extra.path)?.0,
@@ -2691,6 +2697,43 @@ mod tests {
         assert!(app.studio.loading);
         assert!(app.studio.saving.is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_strip_picture_stands_in_only_where_it_shows_the_whole_video() {
+        let mut project = Project::of_track("clip.mp4".into(), 1_000_000_000, 0);
+        let clip = TimelineClip {
+            position_ns: 0,
+            source_in_ns: 0,
+            source_out_ns: 1_000_000_000,
+            extra: None,
+        };
+        let added = TimelineClip {
+            extra: Some(Extra {
+                path: "other.mp4".into(),
+                duration_ns: 1_000_000_000,
+                sound: None,
+            }),
+            ..clip.clone()
+        };
+        let picture = || vec![Handle::from_rgba(1, 1, vec![0; 4])];
+        let mut studio = Studio {
+            project: Some(project.clone()),
+            film: picture(),
+            size: Some((1920, 1080)),
+            ..Studio::default()
+        };
+        studio
+            .extras
+            .insert("other.mp4".into(), (picture(), Vec::new()));
+        assert!(studio.rough(&clip, 0).is_some() && studio.rough(&added, 0).is_some());
+        project.framing = Some(Framing::new(Aspect::Tall));
+        studio.project = Some(project);
+        assert!(studio.rough(&clip, 0).is_some());
+        // Nobody knows the added video's shape before its frame is decoded.
+        assert!(studio.rough(&added, 0).is_none());
+        studio.size = Some((1440, 1080));
+        assert!(studio.rough(&clip, 0).is_none());
     }
 
     #[test]
