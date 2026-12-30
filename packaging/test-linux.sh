@@ -23,14 +23,25 @@ for file in bin/lith-client share/applications/org.lith.Client.desktop \
 done
 entry="$tmp/config/autostart/org.lith.Client.desktop"
 mkdir -p "$tmp/config/autostart"
-echo 'Comment=Save instant replay clips' >"$entry"
-XDG_CONFIG_HOME="$tmp/config" DESTDIR="$tmp/dest" PREFIX=/usr sh "$bundle/packaging/uninstall.sh"
+# The login entry as Lith writes it, for the program at $1, already quoted.
+login_entry() {
+    printf '[Desktop Entry]\nComment=Save instant replay clips\nExec="%s" --background\n' "$1" >"$entry"
+}
+uninstall() {
+    XDG_CONFIG_HOME="$tmp/config" DESTDIR="$1" PREFIX="$2" sh "$bundle/packaging/uninstall.sh"
+}
+login_entry /usr/bin/lith-client
+uninstall "$tmp/dest" /usr
 [ -f "$entry" ] || { echo "A staged uninstall removed the user's login entry" >&2; exit 1; }
-XDG_CONFIG_HOME="$tmp/config" DESTDIR= PREFIX="$tmp/prefix" sh "$bundle/packaging/uninstall.sh"
+# A folder whose name needs the quoting.
+prefix="$tmp/my \$apps"
+login_entry "$tmp/my \\\\\$apps/bin/lith-client"
+DESTDIR= PREFIX="$prefix" sh "$bundle/packaging/install.sh"
+uninstall "" "$prefix"
 [ ! -e "$entry" ] || { echo "Uninstall left the login entry behind" >&2; exit 1; }
-echo 'Comment=Someone else' >"$entry"
-XDG_CONFIG_HOME="$tmp/config" DESTDIR= PREFIX="$tmp/prefix" sh "$bundle/packaging/uninstall.sh"
-[ -f "$entry" ] || { echo "Uninstall removed a file that is not Lith's" >&2; exit 1; }
+login_entry /opt/another/lith-client
+uninstall "" "$prefix"
+[ -f "$entry" ] || { echo "Uninstall removed the entry of another Lith" >&2; exit 1; }
 [ -f "$tmp/dest/usr/share/lith/clips/keep" ]
 [ -f "$tmp/dest/usr/share/lith/settings/keep" ]
 [ ! -e "$tmp/dest/usr/bin/lith-client" ]
