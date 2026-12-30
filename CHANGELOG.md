@@ -38,6 +38,7 @@
 - Declining the desktop's shortcut dialog no longer brings it back every 20 seconds, and Open shortcut settings asks again.
 - After the window crashed, the tray and a second start say so instead of claiming that a recording is being finished.
 - The login switch shows whether Lith really starts after login, an entry left pointing at a moved program is renewed, and it goes back if the settings cannot be saved.
+- A clip that is replaced or renamed while its thumbnail is made no longer leaves another clip's picture in the cache.
 
 ## 0.1.0-alpha.1 (not released yet)
 
