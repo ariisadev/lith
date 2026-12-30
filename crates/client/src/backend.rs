@@ -65,6 +65,8 @@ struct Backend {
     settings: Settings,
     auto_game_detection: bool,
     behavior: Behavior,
+    never_replay_for: Vec<String>,
+    games: game_detection::Watch,
     recorder: Option<SharedRecorder>,
     /// The recorder stopped by itself; its footage can still be saved.
     failed: bool,
@@ -97,6 +99,8 @@ impl Backend {
             settings: preferences.settings.clone(),
             auto_game_detection: preferences.auto_game_detection,
             behavior: preferences.behavior,
+            never_replay_for: preferences.never_replay_for.clone(),
+            games: Default::default(),
             recorder: None,
             failed: false,
             kept: None,
@@ -184,6 +188,10 @@ impl Backend {
         self.show_microphone();
         self.auto_game_detection = preferences.auto_game_detection;
         self.behavior = preferences.behavior;
+        self.never_replay_for = preferences.never_replay_for;
+        if !self.behavior.replay_with_games {
+            self.games = Default::default();
+        }
         if changed {
             stop_portal(self.hotkeys.take()).await;
             let (configure, asked) = mpsc::unbounded_channel();
@@ -307,12 +315,19 @@ impl Backend {
             self.start();
             return;
         }
+        self.games.rule.turned_off_by_hand();
         self.stop().await;
+        let body = self.stopped_body();
+        self.alert("Instant replay is off", body);
+    }
+
+    /// What can still be saved after replay was turned off.
+    fn stopped_body(&self) -> String {
         let (seconds, keep) = (
             self.board.lock().available_seconds as u64,
             u64::from(self.behavior.keep_seconds),
         );
-        let body = if self.kept.is_some() {
+        if self.kept.is_some() {
             format!(
                 "{} still saves the {} for {}.",
                 self.save_key(),
@@ -321,8 +336,38 @@ impl Backend {
             )
         } else {
             "Nothing is being recorded.".into()
-        };
-        self.alert("Instant replay is off", body);
+        }
+    }
+
+    /// Turn replay on or off because a game started or ended, and say so.
+    async fn games_seen(&mut self, games: Vec<game_detection::Game>) {
+        let on = self.starting.is_some() || (self.recorder.is_some() && !self.failed);
+        // A recording that was started by hand is not ended by a game.
+        let stop = self.behavior.stop_with_games && self.recording.is_none();
+        let turn = self
+            .games
+            .rule
+            .look(&games, &self.never_replay_for, on, stop);
+        match turn {
+            Some(game_detection::Turn::On(game)) => {
+                self.start();
+                let words = format!("{} started, so instant replay is turning on", game.name);
+                self.board.lock().note(&words);
+                self.alert(
+                    "Turning on instant replay",
+                    format!("{} started.", game.name),
+                );
+            }
+            Some(game_detection::Turn::Off) => {
+                self.stop().await;
+                self.board
+                    .lock()
+                    .note("The game ended, so instant replay is off");
+                let body = format!("The game ended. {}", self.stopped_body());
+                self.alert("Instant replay is off", body);
+            }
+            None => {}
+        }
     }
 
     fn set_recording(&mut self, on: bool) {
@@ -704,7 +749,10 @@ pub async fn run(
         tokio::select! {
             command = receiver.recv() => match command {
                 Some(Command::Start) => backend.start(),
-                Some(Command::Stop) => backend.stop().await,
+                Some(Command::Stop) => {
+                    backend.games.rule.turned_off_by_hand();
+                    backend.stop().await;
+                }
                 Some(Command::Toggle) => backend.toggle().await,
                 Some(Command::SetMicrophone(on)) => backend.set_microphone(on).await,
                 Some(Command::SetRecording(on)) => backend.set_recording(on),
@@ -733,6 +781,9 @@ pub async fn run(
             {
                 backend.starting = None;
                 backend.started(result.map_err(|e| e.to_string()).and_then(|result| result));
+            }
+            games = backend.games.running(), if backend.behavior.replay_with_games => {
+                backend.games_seen(games).await;
             }
             _ = tick.tick() => {
                 if !backend.tick().await {

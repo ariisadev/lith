@@ -1,5 +1,6 @@
 use super::motion::slide;
 use super::{App, Message, clip_name, library, library::Clip, style};
+use crate::desktop::Behavior;
 use iced::widget::{column, container, image, row, sensor, space, stack, text};
 use iced::{Alignment, Element, Length};
 use std::collections::BTreeMap;
@@ -930,6 +931,73 @@ impl App {
         .into()
     }
 
+    /// The rule that turns instant replay on with a game, and the games it leaves alone.
+    fn game_rule(&self) -> Element<'_, Message> {
+        let behavior = self.prefs.behavior;
+        let row = |title, explanation, on: bool, message: Message| {
+            row![
+                column![text(title).font(style::MEDIUM), style::note(explanation)]
+                    .spacing(2)
+                    .width(Length::Fill),
+                super::controls::switch(on, (!self.saving).then_some(message)),
+            ]
+            .spacing(style::SECTION_GAP)
+            .align_y(Alignment::Center)
+        };
+        let mut rule = column![row(
+            "Turn on instant replay when a game starts",
+            "Lith looks for running Steam games every few seconds and tells you when it acts.",
+            behavior.replay_with_games,
+            Message::Behavior(Behavior {
+                replay_with_games: !behavior.replay_with_games,
+                ..behavior
+            }),
+        )]
+        .spacing(16);
+        if behavior.replay_with_games {
+            rule = rule.push(row(
+                "Turn it off when the game ends",
+                "Only if the game turned it on. What you turn on or off yourself stays.",
+                behavior.stop_with_games,
+                Message::Behavior(Behavior {
+                    stop_with_games: !behavior.stop_with_games,
+                    ..behavior
+                }),
+            ));
+            let games: Element<'_, Message> = match &self.installed_games {
+                None => style::note("Looking for installed games…").into(),
+                Some(games) if games.is_empty() => {
+                    style::note("No installed Steam games were found.").into()
+                }
+                Some(games) => iced::widget::Row::with_children(games.iter().map(|game| {
+                    let never = self.prefs.never_replay_for.contains(&game.app_id);
+                    chip(
+                        game.name.clone(),
+                        never,
+                        None,
+                        Message::NeverReplayFor(game.app_id.clone()),
+                    )
+                }))
+                .spacing(style::NEAR)
+                .wrap()
+                .vertical_spacing(style::NEAR)
+                .into(),
+            };
+            rule = rule.push(
+                column![
+                    text("Never for these games").font(style::MEDIUM),
+                    style::note("Press a game to leave it out."),
+                    games,
+                ]
+                .spacing(8),
+            );
+        }
+        container(rule)
+            .padding([18, 24])
+            .style(style::surface)
+            .into()
+    }
+
     pub(super) fn games_view(&self) -> Element<'_, Message> {
         let width = self.content_width();
         let columns = ((width / 340.0) as usize).max(1);
@@ -1012,6 +1080,7 @@ impl App {
             )
             .padding([18, 24])
             .style(style::surface),
+            self.game_rule(),
             list,
         ]
         .spacing(24)

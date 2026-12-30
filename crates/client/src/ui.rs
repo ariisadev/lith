@@ -180,6 +180,7 @@ struct Form {
     accent: String,
     auto_game_detection: bool,
     behavior: Behavior,
+    never_replay_for: Vec<String>,
     reduce_motion: bool,
 }
 
@@ -213,6 +214,7 @@ impl From<&Preferences> for Form {
             accent: prefs.accent.clone(),
             auto_game_detection: prefs.auto_game_detection,
             behavior: prefs.behavior,
+            never_replay_for: prefs.never_replay_for.clone(),
             reduce_motion: prefs.reduce_motion,
         }
     }
@@ -246,6 +248,7 @@ impl Form {
         let prefs = Preferences {
             auto_game_detection: self.auto_game_detection,
             behavior: self.behavior,
+            never_replay_for: self.never_replay_for.clone(),
             reduce_motion: self.reduce_motion,
             settings: Settings {
                 output: self.output.clone().into(),
@@ -346,7 +349,11 @@ enum Message {
     Mode(String),
     Accent(String),
     AutoGameDetection(bool),
+    /// Changed on a settings page, or on the Games page where it is saved at once.
     Behavior(Behavior),
+    InstalledGames(Vec<crate::game_detection::Game>),
+    /// Leave a game out of the rule, or take it back in.
+    NeverReplayFor(String),
     Apply,
     Applied(Result<Preferences, String>),
     Scanned(u64, Result<Vec<Clip>, String>),
@@ -523,6 +530,8 @@ struct App {
     marked: BTreeSet<PathBuf>,
     /// The clip that the keys are on while several are being chosen.
     cursor: Option<PathBuf>,
+    /// Installed Steam games, once the Games page asked for them.
+    installed_games: Option<Vec<crate::game_detection::Game>>,
     notice: String,
     clips: Vec<Clip>,
     previews: HashMap<PathBuf, Result<Preview, String>>,
@@ -593,6 +602,7 @@ impl App {
             selecting: false,
             marked: BTreeSet::new(),
             cursor: None,
+            installed_games: None,
             notice: String::new(),
             clips: Vec::new(),
             previews: HashMap::new(),
@@ -1121,6 +1131,15 @@ impl App {
                 self.confirm_delete = false;
                 self.selecting = false;
                 self.marked.clear();
+                if tab == Tab::Games {
+                    return Task::batch([
+                        keep,
+                        blocking(
+                            || Ok(crate::game_detection::installed()),
+                            |games| Message::InstalledGames(games.unwrap_or_default()),
+                        ),
+                    ]);
+                }
                 #[cfg(windows)]
                 if tab == Tab::Recording {
                     self.audio_devices = None;
@@ -1189,7 +1208,24 @@ impl App {
                 Field::Prefix => self.form.prefix = value,
                 Field::ExportPresets => self.form.export_presets = value,
             },
+            Message::Behavior(behavior) if self.tab == Tab::Games => {
+                if !self.saving {
+                    let mut prefs = self.prefs.clone();
+                    prefs.behavior = behavior;
+                    return self.save_preferences(prefs);
+                }
+            }
             Message::Behavior(v) => self.form.behavior = v,
+            Message::InstalledGames(games) => self.installed_games = Some(games),
+            Message::NeverReplayFor(app_id) if !self.saving => {
+                let mut prefs = self.prefs.clone();
+                let before = prefs.never_replay_for.len();
+                prefs.never_replay_for.retain(|other| *other != app_id);
+                if before == prefs.never_replay_for.len() {
+                    prefs.never_replay_for.push(app_id);
+                }
+                return self.save_preferences(prefs);
+            }
             Message::Advanced(open) => self.advanced = open,
             Message::ReduceMotion(on) => {
                 self.form.reduce_motion = on;
@@ -1304,6 +1340,8 @@ impl App {
                         let edited = self.form != Form::from(&self.prefs);
                         let auto_game_detection = prefs.auto_game_detection;
                         let muted = prefs.settings.microphone.muted;
+                        let behavior = prefs.behavior;
+                        let never = prefs.never_replay_for.clone();
                         self.prefs = prefs;
                         if !self.prefs.behavior.keep_loaded {
                             self.loaded.clear();
@@ -1311,6 +1349,9 @@ impl App {
                         if edited && !self.applying {
                             self.form.auto_game_detection = auto_game_detection;
                             self.form.microphone.muted = muted;
+                            self.form.behavior.replay_with_games = behavior.replay_with_games;
+                            self.form.behavior.stop_with_games = behavior.stop_with_games;
+                            self.form.never_replay_for = never;
                         } else {
                             self.form = Form::from(&self.prefs);
                         }
@@ -2147,6 +2188,18 @@ mod tests {
             text: None,
             repeat: false,
         }));
+    }
+
+    #[test]
+    fn the_rule_saves_from_games_and_old_settings_load() {
+        let old: Preferences = toml::from_str("[behavior]\nnotify = false\n").unwrap();
+        assert!(!old.behavior.replay_with_games && !old.behavior.stop_with_games);
+        assert!(old.never_replay_for.is_empty() && !old.behavior.notify);
+        let mut app = app();
+        app.prefs.never_replay_for = vec!["570".into()];
+        app.form = Form::from(&app.prefs);
+        // A save from a settings page must not lose the excluded games.
+        assert_eq!(app.form.preferences().unwrap().never_replay_for, ["570"]);
     }
 
     #[test]

@@ -9,6 +9,7 @@
 - Settings show Lith's version and can look for a newer stable or alpha version. Lith asks GitHub only when you press the button, and you download it yourself.
 - Search the library by name, game and date words such as "yesterday", "march" or "2026-12-30", and show only clips of today, this week or this month.
 - While choosing several clips, the arrow keys move between them and Space marks one.
+- An option on the Games page turns instant replay on when a Steam game starts, and off again when it ends. It is off until you turn it on, games can be left out, and it does not turn replay back on after you turned it off.
 
 ### Changed
 
