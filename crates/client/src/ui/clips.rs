@@ -404,12 +404,16 @@ impl App {
             ));
         }
         if marked || open || pointed {
-            layers = layers.push(
-                container(space())
-                    .width(width)
-                    .height(height)
-                    .style(style::selection),
-            );
+            layers = layers.push(container(space()).width(width).height(height).style(
+                move |theme: &iced::Theme| {
+                    let mut ring = style::selection(theme);
+                    // Lavender means chosen; where the keys are is not that.
+                    if pointed {
+                        ring.border.color = theme.palette().text;
+                    }
+                    ring
+                },
+            ));
         }
         iced::widget::mouse_area(layers)
             .on_press(Message::Select(clip.path.clone()))
