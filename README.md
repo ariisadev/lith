@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/lith-dark.svg">
-    <img src="docs/images/lith-light.svg" alt="Lith" height="72">
+    <source media="(prefers-color-scheme: dark)" srcset="crates/client/assets/brand/lith-logo-dark.svg">
+    <img src="crates/client/assets/brand/lith-logo-light.svg" alt="Lith" height="72">
   </picture>
 </h1>
 
@@ -30,7 +30,7 @@
   <img src="docs/images/overview-light.png" alt="Lith's Overview page while instant replay is on, with a Save replay button and the latest clips">
 </picture>
 
-<p align="center"><sub>The real interface. The footage and game names in these pictures are generated.</sub></p>
+<p align="center"><sub>The real interface. The footage and games in these pictures are made up.</sub></p>
 
 > [!WARNING]
 > **Lith is an alpha and has no release yet.** You build it yourself. It passes its automated tests, but real desktops, games and Windows PCs still need testing. See [what has been tested](#what-has-been-tested).
@@ -58,7 +58,7 @@ cargo build --locked --release -p lith-client
 ./packaging/install.sh
 ```
 
-Lith and its menu entry are copied into `~/.local`. To remove them, run `./packaging/uninstall.sh`.
+Lith, its icon and its menu entry are copied into `~/.local`. To remove them, run `./packaging/uninstall.sh`.
 
 <details>
 <summary>Packages needed to build and run</summary>
@@ -158,20 +158,20 @@ You can close the window while you play. Lith keeps running in the tray; right-c
 - **Instant replay:** save the last 2 seconds to 10 minutes. High quality settings can shorten the longest replays.
 - **Continuous recording:** record a whole session while instant replay keeps running.
 - **Sound your way:** desktop audio and your microphone, mixed or as separate tracks. On Linux you can record only the applications you choose.
-- **Graphics card encoding:** VAAPI or NVENC on Linux and NVENC on Windows when available, the processor otherwise.
-- **Crash recovery:** if the encoder fails, Lith restarts it and keeps the finished footage.
+- **Graphics card encoding:** VAAPI or NVENC on Linux and NVENC on Windows when available, the processor otherwise. Screens wider than 4096 pixels are recorded in HEVC if the card can do that.
+- **Safe footage:** Lith restarts a failed encoder, keeps your footage when the disk is full, and turns a recording that a crash interrupted into a clip.
 
 ### Clips
 
-Search, sort, rename and favorite your clips, and group them by game. **Smart Export** makes a copy that fits under a file size limit, such as 10 MB.
+Search your clips by name, game or date, sort, rename and favorite them, and group them by game. If you like, instant replay turns itself on when a Steam game starts. **Smart Export** makes a copy that fits under a file size limit, such as 10 MB.
 
-<img src="docs/images/clips.png" alt="The Clips page: a search box, game filters and a grid of clip pictures">
+<img src="docs/images/clips.png" alt="The Clips page: a search box, a time filter, game filters and a grid of clip pictures">
 
 ### Studio
 
-Cut clips on a timeline, and drag in text, pictures or music. Edits save themselves and can be undone.
+Cut clips on a timeline, and drag in text, pictures or music. Export in the shape of the video or as 9:16, 1:1 or 16:9, in the size and quality you choose. Edits save themselves and can be undone.
 
-<img src="docs/images/studio.png" alt="Studio: a video preview above a timeline with text, video, sound and music tracks">
+<img src="docs/images/studio.png" alt="Studio: a video preview above a timeline with text, picture, video and sound tracks">
 
 ### Out of the way
 
@@ -194,7 +194,7 @@ The defaults are 30 seconds at 30 FPS. Changes under **Recording** apply the nex
 
 The microphone is off until you turn it on.
 
-Under **Settings → Startup and alerts**, Lith can turn on instant replay when it opens and play a sound for each saved replay. A sound also warns you if recording fails. On Linux it can open at login and show notifications too. Alert sounds end up in recordings of desktop audio.
+Under **Settings → Startup and alerts**, Lith can turn on instant replay when it opens and play a sound for each saved replay. A sound also warns you if recording fails. It can also open at login and show notifications. Alert sounds end up in recordings of desktop audio.
 
 <details>
 <summary>Keyboard shortcuts inside Lith</summary>
@@ -227,7 +227,7 @@ Deleted clips go to your desktop's trash, where you can restore them.
 | `lith-client save` | Save the current replay and print the clip's path |
 | `lith-client toggle` | Turn instant replay on or off |
 | `lith-client --background` | Start hidden in the tray (used when opening at login) |
-| `lith-client --check` | Check `ffmpeg`, `ffprobe` and the available H.264 encoders |
+| `lith-client --check` | Check `ffmpeg`, `ffprobe` and the available encoders |
 
 </details>
 
@@ -238,7 +238,7 @@ Open **Diagnostics** first. It shows the encoder in use, dropped frames and rece
 | Problem | What to try |
 | --- | --- |
 | The wrong screen is recorded | On Linux, use **Recording → Choose another screen**, then turn on instant replay again. |
-| FFmpeg or encoder errors | Run `lith-client --check` to see which `ffmpeg`, `ffprobe` and H.264 encoders Lith finds. |
+| FFmpeg or encoder errors | Run `lith-client --check` to see which `ffmpeg`, `ffprobe` and encoders Lith finds. |
 | No desktop audio on Linux | Run `pactl info`. Lith needs `pipewire-pulse` or PulseAudio, and an FFmpeg with the `pulse` input. |
 | The encoder keeps failing | Choose **Processor** under **Recording → Advanced**. If that works, check the graphics driver (on Linux with `vainfo` or `nvidia-smi`). |
 | Dropped frames keep rising | Use graphics card encoding, then lower the frame rate or resolution. |
