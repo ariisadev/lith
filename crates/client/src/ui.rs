@@ -1,11 +1,14 @@
 mod clips;
 mod controls;
 mod diagnostics;
+#[cfg(test)]
+mod harness;
 mod library;
 mod meter;
 mod motion;
 mod overview;
 pub mod preferences;
+mod reveal;
 mod settings;
 mod studio;
 mod style;
@@ -945,11 +948,12 @@ impl App {
                 ..
             }) if self.studio.draft.is_none() => {
                 if key == Key::Named(Named::Tab) && !modifiers.control() {
-                    return if modifiers.shift() {
+                    let focus = if modifiers.shift() {
                         iced::widget::operation::focus_previous()
                     } else {
                         iced::widget::operation::focus_next()
                     };
+                    return focus.chain(iced::advanced::widget::operate(reveal::focused()));
                 }
                 if modifiers.control()
                     && let Key::Character(key) = &key
@@ -2255,6 +2259,50 @@ fn clip_name(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::advanced::widget::operation::focusable;
+
+    /// Tab through a whole page in a window of the default size.
+    fn walk(app: &App, backwards: bool) {
+        let view = app.view(window::Id::unique());
+        let mut screen = harness::Screen::new(view, WINDOW.width, WINDOW.height);
+        let stops = screen.seen().controls.len();
+        assert!(stops > 10);
+        for stop in 0..stops {
+            screen.operate::<()>(if backwards {
+                Box::new(focusable::focus_previous())
+            } else {
+                Box::new(focusable::focus_next())
+            });
+            screen.operate::<()>(Box::new(reveal::focused()));
+            let (bounds, visible) = screen.seen().focused.expect("a focused control");
+            assert!(
+                visible && bounds.y >= 0.0 && bounds.y + bounds.height <= WINDOW.height,
+                "stop {stop} is out of sight: {bounds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_keeps_the_focused_control_in_sight() {
+        let mut app = app();
+        for tab in [Tab::Settings, Tab::Recording] {
+            app.tab = tab;
+            walk(&app, false);
+            walk(&app, true);
+        }
+        // The row of games scrolls sideways, and the details of a clip up and down.
+        app.tab = Tab::Clips;
+        app.clips = (0..12)
+            .map(|game| {
+                let mut clip = Clip::at(&format!("/clips/{game}.mp4"));
+                clip.category = Some(format!("A game called {game}"));
+                clip
+            })
+            .collect();
+        app.selected = Some(app.clips[0].path.clone());
+        walk(&app, false);
+        walk(&app, true);
+    }
     use crate::studio::{Project, TimelineClip};
 
     const S: u64 = 1_000_000_000;
