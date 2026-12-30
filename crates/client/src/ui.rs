@@ -2442,6 +2442,19 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_uses_two_columns_where_there_is_room() {
+        let mut app = app();
+        app.tab = Tab::Diagnostics;
+        for (width, height, beside) in [(1200.0, 760.0, true), (640.0, 480.0, false)] {
+            app.window = Size::new(width, height);
+            let view = app.view(window::Id::unique());
+            let seen = harness::Screen::new(view, width, height).seen();
+            let (capture, storage) = (seen.text("Capture"), seen.text("Replay storage"));
+            assert_eq!(capture.y == storage.y, beside, "at {width}");
+        }
+    }
+
+    #[test]
     fn a_full_row_of_games_gets_a_scrollbar() {
         let mut app = app();
         app.tab = Tab::Clips;
