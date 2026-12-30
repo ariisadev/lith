@@ -2415,6 +2415,27 @@ mod tests {
     }
 
     #[test]
+    fn a_full_row_of_games_gets_a_scrollbar() {
+        let mut app = app();
+        app.tab = Tab::Clips;
+        // The height of the row of chips: it grows by the bar that lies under them.
+        let row = |app: &mut App, games: usize| {
+            app.clips = (0..games)
+                .map(|game| {
+                    let mut clip = Clip::at(&format!("/clips/{game}.mp4"));
+                    clip.category = Some(format!("A game called {game}"));
+                    clip
+                })
+                .collect();
+            let view = app.view(window::Id::unique());
+            let seen = harness::Screen::new(view, WINDOW.width, WINDOW.height).seen();
+            let row = seen.scrolls.iter().find(|(_, held)| held.height < 60.0);
+            row.expect("the row of chips").0.height
+        };
+        assert!(row(&mut app, 10) > row(&mut app, 2) + 10.0);
+    }
+
+    #[test]
     fn the_same_message_is_shown_again_after_it_has_gone() {
         let mut app = app();
         let send = |app: &mut App, message| {

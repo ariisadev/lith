@@ -625,9 +625,11 @@ impl App {
                 Message::Game(next),
             ));
         }
+        // A plain wheel cannot move a row sideways, so a full row needs its bar. The room for it
+        // is only taken while there is one.
         let chips = style::scroll(chips)
             .direction(iced::widget::scrollable::Direction::Horizontal(
-                iced::widget::scrollable::Scrollbar::hidden(),
+                style::scrollbar().spacing(6),
             ))
             .width(Length::Fill);
         column![row![search, when, sort].spacing(style::NEAR), chips]
