@@ -15,6 +15,7 @@
 ### Fixed
 
 - On Linux, taskbars could not tell which program Lith's window belongs to.
+- Exported pictures did not have the size and shape that Studio showed.
 
 ## 0.1.0-alpha.1 (not released yet)
 

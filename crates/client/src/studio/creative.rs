@@ -206,7 +206,7 @@ impl Creative {
                     let base = format!("creativebase{index}");
                     let alpha = format!("creativealpha{index}");
                     filters.push(format!(
-                        "[{image_input}:v:0][{video}]scale2ref=w=main_w*{}:h=-1[{scaled}][{base}]",
+                        "[{image_input}:v:0][{video}]scale2ref=w=iw*{}:h=ow/main_a[{scaled}][{base}]",
                         f64::from(image.width) / f64::from(NORMALIZED),
                     ));
                     filters.push(format!(
