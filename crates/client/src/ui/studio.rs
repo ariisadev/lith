@@ -1754,14 +1754,22 @@ impl App {
             (None, None) if studio.part().is_none() => space().into(),
             (None, None) => message("Loading picture…".into()),
         };
-        // The prepared video is framed already, so only the plain frame is cut here.
-        let picture: Element<'_, Message> = match (project.framing, &studio.preview) {
-            (Some(_), Some(Ok(preview))) if frame.is_none() => Backdrop {
-                layout: studio.frame(),
-                image: preview.image.clone(),
-                content: preview.size,
+        // Where the video has another shape than the decoded picture, or is to get one, it is
+        // placed here. The prepared video has its shape already.
+        let picture: Element<'_, Message> = match &studio.preview {
+            Some(Ok(preview))
+                if frame.is_none()
+                    && (project.framing.is_some()
+                        || !framing::is_wide(studio.video())
+                        || preview.size.is_some_and(|size| !framing::is_wide(size))) =>
+            {
+                Backdrop {
+                    layout: studio.frame(),
+                    image: preview.image.clone(),
+                    content: preview.size,
+                }
+                .view()
             }
-            .view(),
             _ => picture,
         };
         let placement = Placement {

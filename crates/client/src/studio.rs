@@ -997,14 +997,11 @@ fn render_project(
             ));
         }
         let video_map = if preview {
-            // The player takes at most 640 either way. A tall shape would be tiny between
-            // borders in a wide frame, so it has none.
-            let fit = if project.framing.is_some() {
-                "scale=640:640:force_original_aspect_ratio=decrease:force_divisible_by=2"
-            } else {
-                "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2"
-            };
-            filters.push(format!("{video_output}fps=30,{fit},setsar=1[previewv]"));
+            // The video's own shape without borders, so that the window can place things on
+            // it. The player takes at most 640 either way.
+            filters.push(format!(
+                "{video_output}fps=30,scale=640:'if(gte(a,1),360,640)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[previewv]"
+            ));
             "[previewv]"
         } else {
             &video_output
@@ -1245,18 +1242,27 @@ fn probe_video(media: &Path) -> Result<Video, String> {
     let mut command = crate::platform::background_tool("ffprobe");
     command
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
-        .args(["stream=width,height,avg_frame_rate", "-of", "csv=p=0"])
+        .args(["stream=width,height,avg_frame_rate:stream_side_data=rotation"])
+        .args(["-of", "default=noprint_wrappers=1"])
         .arg(media);
     let output = crate::platform::media_output(&mut command, std::time::Duration::from_secs(10))
         .map_err(|e| e.to_string())?;
     let details = String::from_utf8_lossy(&output.stdout);
-    let mut fields = details.trim().split(',');
-    let mut size = || fields.next()?.parse::<u32>().ok().filter(|size| *size > 0);
-    let (Some(width), Some(height)) = (size(), size()) else {
+    let value = |key: &str| {
+        let mut lines = details.lines().filter_map(|line| line.split_once('='));
+        lines.find(|(name, _)| *name == key).map(|(_, value)| value)
+    };
+    let size = |key| value(key)?.parse::<u32>().ok().filter(|size| *size > 0);
+    let (Some(mut width), Some(mut height)) = (size("width"), size("height")) else {
         return Err("Could not read the size of the clip".into());
     };
-    let rate = fields
-        .next()
+    if value("rotation")
+        .and_then(|turn| turn.parse().ok())
+        .is_some_and(framing::turned)
+    {
+        std::mem::swap(&mut width, &mut height);
+    }
+    let rate = value("avg_frame_rate")
         .filter(|rate| {
             rate.split_once('/').is_some_and(|(frames, seconds)| {
                 [frames, seconds]
@@ -2350,7 +2356,7 @@ mod tests {
             crate::platform::media_output(&mut preview_probe, std::time::Duration::from_secs(10))
                 .unwrap();
         let preview_details = String::from_utf8_lossy(&preview_output.stdout);
-        assert!(preview_details.lines().any(|line| line == "width=640"));
+        assert!(preview_details.lines().any(|line| line == "width=360"));
         assert!(preview_details.lines().any(|line| line == "height=360"));
         assert!(
             preview_details
@@ -2673,6 +2679,7 @@ mod tests {
 
     /// A wide video that is red on the left, green in the middle and blue on the right.
     fn striped_project(root: &Path) -> Project {
+        fs::create_dir_all(root).unwrap();
         let media = root.join("clip.mp4");
         run_tool(
             "-f lavfi -i color=red:s=100x180:r=30:d=1 -f lavfi -i color=lime:s=120x180:r=30:d=1 -f lavfi -i color=blue:s=100x180:r=30:d=1 -filter_complex hstack=inputs=3 -c:v libx264 -pix_fmt yuv420p",
@@ -2831,6 +2838,60 @@ mod tests {
             ..Framing::new(Aspect::Tall)
         });
         assert!(project.save().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_video_that_its_file_turns_is_used_as_it_is_shown() {
+        use framing::{Aspect, Framing};
+        let root = test_folder("turned");
+        let flat = root.join("flat.mp4");
+        // Stored wide with red on the left; shown tall with it at the bottom.
+        run_tool(
+            "-f lavfi -i color=red:s=160x180:r=30:d=1 -f lavfi -i color=blue:s=160x180:r=30:d=1 -filter_complex hstack -c:v libx264 -pix_fmt yuv420p",
+            &flat,
+        );
+        let media = root.join("clip.mp4");
+        let mut command = Command::new("ffmpeg");
+        command.args(["-v", "error", "-display_rotation", "90", "-i"]);
+        command.arg(&flat).args(["-c", "copy"]).arg(&media);
+        let limit = std::time::Duration::from_secs(20);
+        let output = crate::platform::media_output(&mut command, limit).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let video = probe_video(&media).unwrap();
+        assert_eq!((video.width, video.height), (180, 320));
+
+        let mut project = Project::open_or_create(media.clone(), 1_000_000_000)
+            .unwrap()
+            .0;
+        let column = [(90, 10), (90, 310)];
+        let exported = render_trim(&project).unwrap();
+        assert_eq!(seen(&exported, (180, 320), &column), ['b', 'r']);
+        let preview = render_preview(&project, &root.join("cache")).unwrap();
+        assert_eq!(
+            seen(&preview, (360, 640), &[(180, 20), (180, 620)]),
+            ['b', 'r']
+        );
+        project.framing = Some(Framing {
+            fit: true,
+            ..Framing::new(Aspect::Square)
+        });
+        let fitted = render_trim(&project).unwrap();
+        assert_eq!(
+            seen(&fitted, (180, 180), &[(90, 10), (90, 170), (5, 90)]),
+            ['b', 'r', '-']
+        );
+        // A turned video that was added to a wide one stands upright in it.
+        let mut wide = striped_project(&root.join("wide"));
+        let extra = Extra::open(media, 1_000_000_000).unwrap();
+        edit::insert(&mut wide, Some(extra), 9_000_000_000).unwrap();
+        wide.framing = Some(Framing::new(Aspect::Wide));
+        let both = render_trim(&wide).unwrap();
+        let frame = frame_at(&both, 1.5);
+        assert_eq!(frame.len(), 320 * 180 * 3);
+        let pixel = |x: usize, y: usize| &frame[(y * 320 + x) * 3..][..3];
+        assert!(pixel(160, 10)[2] > 180 && pixel(160, 170)[0] > 180);
+        assert!(pixel(20, 90).iter().all(|channel| *channel < 40));
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -372,7 +372,7 @@ fn preview_frame(path: &Path, time_ns: u64, width: u32, height: u32) -> Result<P
             "-v",
             "error",
             "-show_entries",
-            "format=duration:stream=codec_type,codec_name,width,height",
+            "format=duration:stream=codec_type,codec_name,width,height:stream_side_data=rotation",
             "-of",
             "default=noprint_wrappers=1",
         ])
@@ -417,13 +417,22 @@ fn preview_frame(path: &Path, time_ns: u64, width: u32, height: u32) -> Result<P
             .unwrap_or("?")
     };
     let seconds = value("duration").parse::<f64>().ok();
+    // As it is shown: a phone records sideways and says how to turn it.
+    let turned = value("rotation")
+        .parse()
+        .is_ok_and(crate::studio::framing::turned);
+    let (across, down) = if turned {
+        (value("height"), value("width"))
+    } else {
+        (value("width"), value("height"))
+    };
     Ok(Preview {
         image: Handle::from_rgba(width, height, raw.stdout),
         info: format!(
             "{}, {}×{}, {}{}",
             super::style::clock(seconds.unwrap_or(0.0)),
-            value("width"),
-            value("height"),
+            across,
+            down,
             value("codec_name").to_uppercase(),
             if info.iter().any(|(k, v)| k == "codec_type" && v == "audio") {
                 ""
@@ -432,10 +441,7 @@ fn preview_frame(path: &Path, time_ns: u64, width: u32, height: u32) -> Result<P
             }
         ),
         seconds,
-        size: value("width")
-            .parse()
-            .ok()
-            .zip(value("height").parse().ok()),
+        size: across.parse().ok().zip(down.parse().ok()),
     })
 }
 

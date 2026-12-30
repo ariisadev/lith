@@ -90,6 +90,17 @@ pub(crate) struct Layout {
     pub to: Area,
 }
 
+/// Whether FFmpeg, which turns a video as its file asks, swaps its width and height.
+pub(crate) fn turned(degrees: f64) -> bool {
+    (degrees.rem_euclid(180.0) - 90.0).abs() < 1.0
+}
+
+/// 16:9, the shape of the pictures that previews are decoded into.
+pub(crate) fn is_wide((width, height): (u32, u32)) -> bool {
+    let (across, down) = (u64::from(width) * 9, u64::from(height) * 16);
+    across.abs_diff(down) * 100 < down
+}
+
 /// Video encoders want even numbers.
 fn even(value: f64) -> u32 {
     ((value / 2.0).round() as u32 * 2).max(2)
