@@ -100,6 +100,8 @@ const RAIL: f32 = 76.0;
 /// The backdrop shows this much around the page.
 const FRAME: f32 = 10.0;
 const BARS_BELOW: f32 = 20.0;
+/// A second Delete answers the question only after this.
+const TIME_TO_READ: Duration = Duration::from_millis(400);
 const NAV_ITEM: f32 = 46.0;
 const NAV_GAP: f32 = 4.0;
 /// Previews kept in memory, about 520 kB each.
@@ -563,6 +565,8 @@ struct App {
     rename: String,
     category: String,
     confirm_delete: bool,
+    /// When that question was asked.
+    asked: Instant,
     loading: bool,
     generation: u64,
     revision: u64,
@@ -641,6 +645,7 @@ impl App {
             rename: String::new(),
             category: String::new(),
             confirm_delete: false,
+            asked: Instant::now(),
             loading: true,
             generation: 0,
             revision: 0,
@@ -1049,6 +1054,10 @@ impl App {
                 if self.tab == Tab::Clips {
                     // The first press asks and the second one answers.
                     if key == Key::Named(Named::Delete) && !self.chosen_clips().is_empty() {
+                        // Two at once, or while the window hung, come before anyone could read it.
+                        if self.confirm_delete && self.asked.elapsed() < TIME_TO_READ {
+                            return Task::none();
+                        }
                         return self.update(if self.confirm_delete {
                             Message::Delete
                         } else {
@@ -1671,7 +1680,10 @@ impl App {
                 }
             }
             Message::Bars(height) => self.bars_height = height,
-            Message::ConfirmDelete if self.clip_action_idle() => self.confirm_delete = true,
+            Message::ConfirmDelete if self.clip_action_idle() => {
+                self.confirm_delete = true;
+                self.asked = Instant::now();
+            }
             Message::CancelDelete => self.confirm_delete = false,
             Message::Delete
                 if self.confirm_delete && self.clip_action_idle() && !self.studio.loading =>
@@ -2669,6 +2681,10 @@ mod tests {
         }
         let _ = app.update(Message::Key(held));
         assert!(app.confirm_delete && !app.acting);
+        // Nor does a second press before the question can have been read.
+        key(&mut app, Named::Delete);
+        assert!(app.confirm_delete && !app.acting);
+        app.asked -= TIME_TO_READ;
         // The task that would move the file is dropped, so nothing is trashed.
         key(&mut app, Named::Delete);
         assert!(app.acting);

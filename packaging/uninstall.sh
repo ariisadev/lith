@@ -9,12 +9,16 @@ if [ -z "${DESTDIR:-}" ]; then
     config=${XDG_CONFIG_HOME:-}
     case $config in /*) ;; *) config=$HOME/.config ;; esac
     entry=$config/autostart/org.lith.Client.desktop
+fi
+if [ -f "$entry" ]; then
     # Undo the two rounds of quoting that Lith writes the program's path with.
     program=$(sed -n 's/^Exec="\(.*\)" --background$/\1/p' "$entry" 2>/dev/null |
         sed -e 's/\\\(.\)/\1/g' -e 's/\\\(.\)/\1/g' -e 's/%%/%/g')
     grep -qx 'Comment=Save instant replay clips' "$entry" 2>/dev/null &&
         { [ "$program" = "$root/bin/lith-client" ] || [ "$program" -ef "$root/bin/lith-client" ]; } ||
         entry=
+else
+    entry=
 fi
 
 rm -f "$root/bin/lith-client" \
