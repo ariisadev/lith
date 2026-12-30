@@ -195,6 +195,8 @@ pub(super) struct Studio {
     exported: Option<PathBuf>,
     /// Stops the running export.
     cancel: Arc<AtomicBool>,
+    /// Stops the playback that is being prepared.
+    preview_cancel: Arc<AtomicBool>,
     export: Export,
     /// Whether the inspector shows the shape and size instead of what is selected.
     pub format_open: bool,
@@ -245,6 +247,7 @@ impl Default for Studio {
             progress: None,
             exported: None,
             cancel: Arc::default(),
+            preview_cancel: Arc::default(),
             export: Export::default(),
             format_open: false,
         }
@@ -342,6 +345,8 @@ impl Studio {
         self.player_generation += 1;
         self.prepare_again = false;
         self.wanted = false;
+        // Nobody will watch what is being prepared.
+        self.preview_cancel.store(true, Ordering::Relaxed);
         if let Some(path) = self.ready.take() {
             let _ = std::fs::remove_file(path);
         }
@@ -716,9 +721,11 @@ impl App {
         studio.prepare_again = false;
         studio.preparing = true;
         let generation = studio.player_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        studio.preview_cancel = cancel.clone();
         let cache_dir = std::env::temp_dir().join(format!("lith-preview-{}", std::process::id()));
         blocking(
-            move || crate::studio::render_preview(&project, &cache_dir),
+            move || crate::studio::render_preview(&project, &cache_dir, &cancel),
             move |result| Message::StudioPreviewRendered(generation, result),
         )
     }

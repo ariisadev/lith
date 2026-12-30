@@ -84,7 +84,7 @@ pub(crate) struct Extra {
 
 impl Extra {
     pub fn open(path: PathBuf, duration_ns: u64) -> Result<Self, String> {
-        let tracks = audio_tracks(&path)?;
+        let tracks = audio_tracks(&path, &AtomicBool::new(false))?;
         Ok(Self {
             // The first track is the mix, or the only one.
             sound: tracks.first().map(|track| track.stream),
@@ -134,7 +134,7 @@ impl Project {
             Ok(mut project) => {
                 if project.belongs_to(&media, duration_ns) {
                     project.move_to(media);
-                    return Ok((project.with_audio_tracks()?, None));
+                    return Ok((project.with_audio_tracks(&AtomicBool::new(false))?, None));
                 }
                 note = Some(put_away(&path, "belong to another video")?);
             }
@@ -166,7 +166,7 @@ impl Project {
             creative: creative::Creative::default(),
             framing: None,
         };
-        let project = project.with_audio_tracks()?;
+        let project = project.with_audio_tracks(&AtomicBool::new(false))?;
         project.validate()?;
         project.save()?;
         Ok((project, note))
@@ -540,8 +540,8 @@ impl Project {
         Ok(())
     }
 
-    fn with_audio_tracks(mut self) -> Result<Self, String> {
-        let streams = audio_tracks(&self.media)?;
+    fn with_audio_tracks(mut self, cancel: &AtomicBool) -> Result<Self, String> {
+        let streams = audio_tracks(&self.media, cancel)?;
         let saved = std::mem::take(&mut self.audio_tracks);
         let has_mix_and_sources = streams
             .iter()
@@ -572,7 +572,7 @@ impl Project {
     }
 }
 
-fn audio_tracks(media: &Path) -> Result<Vec<AudioTrack>, String> {
+fn audio_tracks(media: &Path, cancel: &AtomicBool) -> Result<Vec<AudioTrack>, String> {
     let media = fs::canonicalize(media).map_err(|e| e.to_string())?;
     let mut command = crate::platform::background_tool("ffprobe");
     command
@@ -585,36 +585,33 @@ fn audio_tracks(media: &Path) -> Result<Vec<AudioTrack>, String> {
             "compact=p=0:nk=0",
         ])
         .arg(media);
-    let output = crate::platform::media_output(&mut command, std::time::Duration::from_secs(10))
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err("Could not inspect clip audio tracks".into());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let fields = line
-                .split('|')
-                .filter_map(|field| field.split_once('='))
-                .collect::<std::collections::HashMap<_, _>>();
-            if fields.get("codec_type") != Some(&"audio") {
-                return None;
-            }
-            let stream = fields.get("index")?.parse().ok()?;
-            let title = fields
-                .get("tag:handler_name")
-                .or_else(|| fields.get("tag:title"))
-                .copied()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("Audio {stream}"));
-            Some(AudioTrack {
-                stream,
-                title,
-                volume: 100,
-                muted: false,
+    Ok(
+        probe(&mut command, cancel, "Could not inspect clip audio tracks")?
+            .lines()
+            .filter_map(|line| {
+                let fields = line
+                    .split('|')
+                    .filter_map(|field| field.split_once('='))
+                    .collect::<std::collections::HashMap<_, _>>();
+                if fields.get("codec_type") != Some(&"audio") {
+                    return None;
+                }
+                let stream = fields.get("index")?.parse().ok()?;
+                let title = fields
+                    .get("tag:handler_name")
+                    .or_else(|| fields.get("tag:title"))
+                    .copied()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Audio {stream}"));
+                Some(AudioTrack {
+                    stream,
+                    title,
+                    volume: 100,
+                    muted: false,
+                })
             })
-        })
-        .collect())
+            .collect(),
+    )
 }
 
 pub(crate) fn waveform(project: &Project) -> Result<Option<Vec<u8>>, String> {
@@ -692,9 +689,12 @@ pub(crate) fn render(
     render_project(project, None, export, cancel, progress)
 }
 
-pub(crate) fn render_preview(project: &Project, cache_dir: &Path) -> Result<PathBuf, String> {
-    let never = AtomicBool::new(false);
-    render_project(project, Some(cache_dir), Export::default(), &never, &|_| {})
+pub(crate) fn render_preview(
+    project: &Project,
+    cache_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    render_project(project, Some(cache_dir), Export::default(), cancel, &|_| {})
 }
 
 pub(crate) fn gif_picture(path: &Path) -> bool {
@@ -721,7 +721,7 @@ fn render_project(
             "Extend or remove video parts shorter than 0.1 seconds before exporting".into(),
         );
     }
-    let project = project.clone().with_audio_tracks()?;
+    let project = project.clone().with_audio_tracks(cancel)?;
     let clips = project.ordered_clips();
     let source = fs::canonicalize(&project.media).map_err(|e| e.to_string())?;
     let folder = match preview_dir {
@@ -747,15 +747,12 @@ fn render_project(
             "default=noprint_wrappers=1",
         ])
         .arg(&source);
-    let source_info =
-        crate::platform::media_output(&mut source_probe, std::time::Duration::from_secs(10))
-            .map_err(|e| e.to_string())?;
-    if !source_info.status.success()
-        || !String::from_utf8_lossy(&source_info.stdout)
-            .lines()
-            .any(|line| line == "codec_type=video")
+    let unreadable = "Source clip has no readable video stream";
+    if !probe(&mut source_probe, cancel, unreadable)?
+        .lines()
+        .any(|line| line == "codec_type=video")
     {
-        return Err("Source clip has no readable video stream".into());
+        return Err(unreadable.into());
     }
     let active = project
         .audio_tracks
@@ -775,7 +772,7 @@ fn render_project(
     let video = if extras.is_empty() && project.framing.is_none() && export.size.is_none() {
         None
     } else {
-        Some(probe_video(&source)?)
+        Some(probe_video(&source, cancel)?)
     };
     let shape = video
         .as_ref()
@@ -801,8 +798,8 @@ fn render_project(
         return Err("Timeline rendering supports up to eight active audio tracks".into());
     }
     if let Some(path) = &background_path {
-        let mut probe = crate::platform::background_tool("ffprobe");
-        probe
+        let mut command = crate::platform::background_tool("ffprobe");
+        command
             .args([
                 "-v",
                 "error",
@@ -812,16 +809,15 @@ fn render_project(
                 "default=noprint_wrappers=1:nokey=1",
             ])
             .arg(path);
-        let output = crate::platform::media_output(&mut probe, std::time::Duration::from_secs(10))
-            .map_err(|e| e.to_string())?;
-        let duration = String::from_utf8_lossy(&output.stdout)
+        let unreadable = "Could not inspect background audio duration";
+        let duration = probe(&mut command, cancel, unreadable)?
             .trim()
             .parse::<f64>()
             .ok()
             .filter(|value| value.is_finite() && *value > 0.0)
-            .ok_or("Could not inspect background audio duration")?;
+            .ok_or(unreadable)?;
         let audio = project.creative.background_audio.as_ref().unwrap();
-        if !output.status.success() || audio.source_out_ns as f64 / 1e9 > duration + 0.001 {
+        if audio.source_out_ns as f64 / 1e9 > duration + 0.001 {
             return Err("Background audio trim exceeds the media duration".into());
         }
     }
@@ -1067,9 +1063,9 @@ fn render_project(
             .args(["-movflags", "+faststart", "-f", "mp4", "-y"])
             .arg(&temp);
         let log = scratch.join("ffmpeg.log");
-        run_ffmpeg(
+        run_media(
             &mut command,
-            &log,
+            Some(&log),
             Duration::from_secs(30 * 60),
             cancel,
             |line| {
@@ -1085,8 +1081,8 @@ fn render_project(
         if !fs::metadata(&temp).is_ok_and(|metadata| metadata.len() > 0) {
             return Err("FFmpeg made no video".into());
         }
-        let mut probe = crate::platform::background_tool("ffprobe");
-        probe
+        let mut command = crate::platform::background_tool("ffprobe");
+        command
             .args([
                 "-v",
                 "error",
@@ -1096,16 +1092,13 @@ fn render_project(
                 "default=noprint_wrappers=1",
             ])
             .arg(&temp);
-        let output = crate::platform::media_output(&mut probe, std::time::Duration::from_secs(10))
-            .map_err(|e| e.to_string())?;
-        let details = String::from_utf8_lossy(&output.stdout);
+        let details = probe(&mut command, cancel, "Rendered clip has no valid duration")?;
         let duration = details
             .lines()
             .find_map(|line| line.strip_prefix("duration=")?.parse::<f64>().ok())
             .filter(|duration| duration.is_finite() && *duration > 0.0)
             .ok_or("Rendered clip has no valid duration")?;
-        if !output.status.success()
-            || !details.lines().any(|line| line == "codec_type=video")
+        if !details.lines().any(|line| line == "codec_type=video")
             || details
                 .lines()
                 .filter(|line| *line == "codec_type=audio")
@@ -1120,8 +1113,14 @@ fn render_project(
             .args(["-v", "error", "-xerror", "-i"])
             .arg(&temp)
             .args(["-progress", "pipe:1", "-nostats", "-f", "null", "-"]);
-        run_ffmpeg(&mut verify, &log, Duration::from_secs(120), cancel, |_| {})
-            .map_err(|error| format!("The finished video could not be read back. {error}"))?;
+        run_media(
+            &mut verify,
+            Some(&log),
+            Duration::from_secs(120),
+            cancel,
+            |_| {},
+        )
+        .map_err(|error| format!("The finished video could not be read back. {error}"))?;
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
@@ -1151,16 +1150,22 @@ fn render_project(
 
 const CANCELLED: &str = "Cancelled";
 
-/// Run FFmpeg until it is done, takes too long or is cancelled, and say why it failed.
-fn run_ffmpeg(
+/// Run FFmpeg or ffprobe until it is done, takes too long or is cancelled, and say why it failed.
+fn run_media(
     command: &mut tokio::process::Command,
-    log: &Path,
+    log: Option<&Path>,
     limit: Duration,
     cancel: &AtomicBool,
     mut on_line: impl FnMut(&str),
 ) -> Result<(), String> {
     use tokio::io::AsyncBufReadExt;
-    let errors = fs::File::create(log).map_err(|e| e.to_string())?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.to_owned());
+    }
+    let errors = match log {
+        Some(log) => fs::File::create(log).map_err(|e| e.to_string())?.into(),
+        None => Stdio::null(),
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1172,7 +1177,8 @@ fn run_ffmpeg(
             .stderr(errors)
             .spawn()
             .map_err(|error| format!("Could not start FFmpeg: {error}"))?;
-        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        // Lines as bytes: a title in a file need not be text.
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).split(b'\n');
         let started = Instant::now();
         loop {
             // Killed and waited for, so that its file can be removed on Windows too.
@@ -1184,8 +1190,8 @@ fn run_ffmpeg(
                 let _ = child.kill().await;
                 return Err("FFmpeg took too long and was stopped".to_owned());
             }
-            match tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await {
-                Ok(Ok(Some(line))) => on_line(&line),
+            match tokio::time::timeout(Duration::from_millis(100), lines.next_segment()).await {
+                Ok(Ok(Some(line))) => on_line(String::from_utf8_lossy(&line).trim_end()),
                 Ok(Ok(None)) => break,
                 Ok(Err(error)) => return Err(error.to_string()),
                 Err(_) => {}
@@ -1197,7 +1203,7 @@ fn run_ffmpeg(
         return Ok(());
     }
     // The first complaint names the cause, the later ones what followed from it.
-    let errors = fs::read(log).unwrap_or_default();
+    let errors = log.and_then(|log| fs::read(log).ok()).unwrap_or_default();
     let errors = String::from_utf8_lossy(&errors);
     let cause: Vec<_> = errors
         .lines()
@@ -1215,6 +1221,25 @@ fn run_ffmpeg(
     } else {
         cause.join(" ").chars().take(200).collect()
     })
+}
+
+/// What ffprobe says about a file, unless it is cancelled first.
+fn probe(
+    command: &mut tokio::process::Command,
+    cancel: &AtomicBool,
+    failure: &str,
+) -> Result<String, String> {
+    let mut said = String::new();
+    let limit = Duration::from_secs(10);
+    let result = run_media(command, None, limit, cancel, |line| {
+        said.push_str(line);
+        said.push('\n');
+    });
+    match result {
+        Ok(()) => Ok(said),
+        Err(error) if error == CANCELLED => Err(error),
+        Err(_) => Err(failure.to_owned()),
+    }
 }
 
 /// What a video measures, and its frame rate.
@@ -1238,16 +1263,14 @@ impl Video {
     }
 }
 
-fn probe_video(media: &Path) -> Result<Video, String> {
+fn probe_video(media: &Path, cancel: &AtomicBool) -> Result<Video, String> {
     let mut command = crate::platform::background_tool("ffprobe");
     command
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
         .args(["stream=width,height,avg_frame_rate:stream_side_data=rotation"])
         .args(["-of", "default=noprint_wrappers=1"])
         .arg(media);
-    let output = crate::platform::media_output(&mut command, std::time::Duration::from_secs(10))
-        .map_err(|e| e.to_string())?;
-    let details = String::from_utf8_lossy(&output.stdout);
+    let details = probe(&mut command, cancel, "Could not read the size of the clip")?;
     let value = |key: &str| {
         let mut lines = details.lines().filter_map(|line| line.split_once('='));
         lines.find(|(name, _)| *name == key).map(|(_, value)| value)
@@ -1870,7 +1893,7 @@ mod tests {
                 extra: None,
             }],
         }
-        .with_audio_tracks()
+        .with_audio_tracks(&AtomicBool::new(false))
         .unwrap();
         assert_eq!(project.audio_tracks.len(), 3);
         assert!(project.audio_tracks[0].muted);
@@ -1901,7 +1924,7 @@ mod tests {
                 extra: None,
             }],
         }
-        .with_audio_tracks()
+        .with_audio_tracks(&AtomicBool::new(false))
         .unwrap();
         assert_ne!(visible, waveform(&silence_project).unwrap().unwrap());
 
@@ -1924,7 +1947,7 @@ mod tests {
                 extra: None,
             }],
         }
-        .with_audio_tracks()
+        .with_audio_tracks(&AtomicBool::new(false))
         .unwrap();
         assert_eq!(project.audio_tracks.len(), 1);
         assert!(!project.audio_tracks[0].muted);
@@ -1948,7 +1971,7 @@ mod tests {
                 extra: None,
             }],
         }
-        .with_audio_tracks()
+        .with_audio_tracks(&AtomicBool::new(false))
         .unwrap();
         assert_eq!(project.audio_tracks.len(), 2);
         assert!(!project.audio_tracks[0].muted);
@@ -2057,7 +2080,7 @@ mod tests {
                 extra: None,
             }],
         };
-        let project = project.with_audio_tracks().unwrap();
+        let project = project.with_audio_tracks(&AtomicBool::new(false)).unwrap();
         let first = render_trim(&project).unwrap();
         let second = render_trim(&project).unwrap();
         assert_ne!(first, second);
@@ -2340,7 +2363,7 @@ mod tests {
         assert!((duration - 4.0).abs() < 0.25, "{duration}");
         assert!(details.lines().any(|line| line == "codec_type=audio"));
         let preview_dir = root.join("preview-cache");
-        let preview = render_preview(&project, &preview_dir).unwrap();
+        let preview = render_preview(&project, &preview_dir, &AtomicBool::new(false)).unwrap();
         let mut preview_probe = Command::new("ffprobe");
         preview_probe
             .args([
@@ -2526,7 +2549,8 @@ mod tests {
         project.master_volume = 50;
         let quieter = render_trim(&project).unwrap();
         assert!((mean_volume(&quieter) - mean_volume(&rendered) + 6.0).abs() < 1.0);
-        let preview = render_preview(&project, &root.join("preview")).unwrap();
+        let preview =
+            render_preview(&project, &root.join("preview"), &AtomicBool::new(false)).unwrap();
         for at in [0.5, 1.15] {
             let preview_pixel = pixel_at(&preview, at);
             let export_pixel = pixel_at(&quieter, at);
@@ -2623,7 +2647,8 @@ mod tests {
             changed_pixels < 10,
             "literal %{{pts}} should not change across frames: {changed_pixels}"
         );
-        let preview = render_preview(&project, &root.join("preview")).unwrap();
+        let preview =
+            render_preview(&project, &root.join("preview"), &AtomicBool::new(false)).unwrap();
         assert!(frame_at(&preview, 0.8).iter().any(|channel| *channel > 80));
         assert!(frame_at(&preview, 1.2).iter().all(|channel| *channel < 8));
         let music = root.join("music.wav");
@@ -2765,7 +2790,8 @@ mod tests {
         // Half as wide as the video, and still square.
         let points = [(45, 45), (85, 85), (45, 95), (135, 45)];
         assert_eq!(seen(&video, (180, 320), &points), ['w', 'w', '-', '-']);
-        let preview = render_preview(&project, &root.join("cache")).unwrap();
+        let preview =
+            render_preview(&project, &root.join("cache"), &AtomicBool::new(false)).unwrap();
         assert_eq!(frame_at(&preview, 0.5).len(), 360 * 640 * 3);
         assert_eq!(fs::read(&project.media).unwrap(), original);
         fs::remove_dir_all(root).unwrap();
@@ -2806,7 +2832,7 @@ mod tests {
         command.args(["-v", "error", "-i", "nowhere.mp4", "-f", "null", "-"]);
         let limit = Duration::from_secs(20);
         let never = AtomicBool::new(false);
-        let error = run_ffmpeg(&mut command, &root.join("log"), limit, &never, |_| {});
+        let error = run_media(&mut command, Some(&root.join("log")), limit, &never, |_| {});
         let error = error.unwrap_err();
         assert!(error.contains("nowhere.mp4"), "{error}");
         fs::remove_dir_all(root).unwrap();
@@ -2858,7 +2884,7 @@ mod tests {
         let limit = std::time::Duration::from_secs(20);
         let output = crate::platform::media_output(&mut command, limit).unwrap();
         assert!(output.status.success(), "{output:?}");
-        let video = probe_video(&media).unwrap();
+        let video = probe_video(&media, &AtomicBool::new(false)).unwrap();
         assert_eq!((video.width, video.height), (180, 320));
 
         let mut project = Project::open_or_create(media.clone(), 1_000_000_000)
@@ -2867,7 +2893,8 @@ mod tests {
         let column = [(90, 10), (90, 310)];
         let exported = render_trim(&project).unwrap();
         assert_eq!(seen(&exported, (180, 320), &column), ['b', 'r']);
-        let preview = render_preview(&project, &root.join("cache")).unwrap();
+        let preview =
+            render_preview(&project, &root.join("cache"), &AtomicBool::new(false)).unwrap();
         assert_eq!(
             seen(&preview, (360, 640), &[(180, 20), (180, 620)]),
             ['b', 'r']
@@ -2892,6 +2919,29 @@ mod tests {
         let pixel = |x: usize, y: usize| &frame[(y * 320 + x) * 3..][..3];
         assert!(pixel(160, 10)[2] > 180 && pixel(160, 170)[0] > 180);
         assert!(pixel(20, 90).iter().all(|channel| *channel < 40));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A source that never answers, as a file on a lost network drive would not.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_does_not_wait_for_ffprobe() {
+        let root = test_folder("stuck");
+        let mut project = striped_project(&root);
+        project.media = root.join("stuck.mp4");
+        let pipe = std::ffi::CString::new(project.media.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            let result = render(&project, Export::default(), &cancel, &|_| {});
+            assert_eq!(result, Err(CANCELLED.into()));
+        });
+        assert!(started.elapsed() < Duration::from_secs(3));
         fs::remove_dir_all(root).unwrap();
     }
 }
