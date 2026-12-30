@@ -35,6 +35,8 @@
 - A warning about damaged settings stays when instant replay turns on by itself.
 - Games are recognized when Steam, a library or a game folder sits behind a link on Linux, or when Steam is installed outside Program Files on Windows.
 - On Windows, a game that another signed-in person plays no longer turns on your instant replay.
+- Declining the desktop's shortcut dialog no longer brings it back every 20 seconds, and Open shortcut settings asks again.
+- After the window crashed, the tray and a second start say so instead of claiming that a recording is being finished.
 
 ## 0.1.0-alpha.1 (not released yet)
 
