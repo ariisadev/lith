@@ -4287,9 +4287,9 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         let index = recorder.dir.join("segments-000000-000009.csv");
-        fs::write(&index, "seg_000000000.ts,2.0,2.0\n").unwrap();
+        fs::write(&index, "seg_000000000.ts,2.0,1.0\n").unwrap();
         let error = completed_segments(&recorder.dir, 10).unwrap_err();
-        assert!(error.to_string().ends_with("seg_000000000.ts,2.0,2.0"));
+        assert!(error.to_string().ends_with("seg_000000000.ts,2.0,1.0"));
         std::thread::sleep(Duration::from_millis(700));
         assert!(recorder.is_active());
         assert_eq!(recorder.error.lock().unwrap().clone(), None);
