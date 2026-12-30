@@ -16,6 +16,10 @@ pub struct Behavior {
     pub keep_seconds: u16,
     /// Keep clips that were opened in Studio in memory and prepare playback ahead of time.
     pub keep_loaded: bool,
+    /// Turn instant replay on when a Steam game starts.
+    pub replay_with_games: bool,
+    /// And off again when it ends.
+    pub stop_with_games: bool,
 }
 
 impl Default for Behavior {
@@ -27,6 +31,8 @@ impl Default for Behavior {
             sound: true,
             keep_seconds: 60,
             keep_loaded: false,
+            replay_with_games: false,
+            stop_with_games: false,
         }
     }
 }

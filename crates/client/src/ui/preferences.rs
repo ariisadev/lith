@@ -18,6 +18,8 @@ pub struct Preferences {
     pub export_presets: Vec<String>,
     pub auto_game_detection: bool,
     pub behavior: Behavior,
+    /// Steam app ids of games that do not turn instant replay on.
+    pub never_replay_for: Vec<String>,
     /// Keeps the recording light steady instead of blinking.
     pub reduce_motion: bool,
 }
@@ -31,6 +33,7 @@ impl Default for Preferences {
             export_presets: ["8", "10", "25"].map(String::from).to_vec(),
             auto_game_detection: false,
             behavior: Behavior::default(),
+            never_replay_for: Vec::new(),
             reduce_motion: false,
         }
     }

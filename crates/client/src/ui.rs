@@ -19,7 +19,7 @@ use crate::smart_export;
 use crate::status::{Board, Request, Status};
 use crate::studio::{Extra, edit::Draft};
 use crate::updates;
-use clips::GameFilter;
+use clips::{GameFilter, When};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use iced::widget::{column, container, row, space, stack, text};
@@ -180,6 +180,7 @@ struct Form {
     accent: String,
     auto_game_detection: bool,
     behavior: Behavior,
+    never_replay_for: Vec<String>,
     reduce_motion: bool,
 }
 
@@ -213,6 +214,7 @@ impl From<&Preferences> for Form {
             accent: prefs.accent.clone(),
             auto_game_detection: prefs.auto_game_detection,
             behavior: prefs.behavior,
+            never_replay_for: prefs.never_replay_for.clone(),
             reduce_motion: prefs.reduce_motion,
         }
     }
@@ -246,6 +248,7 @@ impl Form {
         let prefs = Preferences {
             auto_game_detection: self.auto_game_detection,
             behavior: self.behavior,
+            never_replay_for: self.never_replay_for.clone(),
             reduce_motion: self.reduce_motion,
             settings: Settings {
                 output: self.output.clone().into(),
@@ -346,7 +349,11 @@ enum Message {
     Mode(String),
     Accent(String),
     AutoGameDetection(bool),
+    /// Changed on a settings page, or on the Games page where it is saved at once.
     Behavior(Behavior),
+    InstalledGames(Vec<crate::game_detection::Game>),
+    /// Leave a game out of the rule, or take it back in.
+    NeverReplayFor(String),
     Apply,
     Applied(Result<Preferences, String>),
     Scanned(u64, Result<Vec<Clip>, String>),
@@ -361,6 +368,7 @@ enum Message {
     Game(GameFilter),
     OpenGame(GameFilter),
     FavoritesOnly(bool),
+    When(When),
     Favorite(bool),
     FavoriteClip(PathBuf, bool),
     ShowAll,
@@ -520,6 +528,10 @@ struct App {
     /// Several clips are being chosen.
     selecting: bool,
     marked: BTreeSet<PathBuf>,
+    /// The clip that the keys are on while several are being chosen.
+    cursor: Option<PathBuf>,
+    /// Installed Steam games, once the Games page asked for them.
+    installed_games: Option<Vec<crate::game_detection::Game>>,
     notice: String,
     clips: Vec<Clip>,
     previews: HashMap<PathBuf, Result<Preview, String>>,
@@ -530,6 +542,7 @@ struct App {
     sort: String,
     game: GameFilter,
     favorites_only: bool,
+    when: When,
     visible_clips: usize,
     rename: String,
     category: String,
@@ -588,6 +601,8 @@ impl App {
             advanced: false,
             selecting: false,
             marked: BTreeSet::new(),
+            cursor: None,
+            installed_games: None,
             notice: String::new(),
             clips: Vec::new(),
             previews: HashMap::new(),
@@ -597,6 +612,7 @@ impl App {
             sort: "Newest".into(),
             game: GameFilter::All,
             favorites_only: false,
+            when: When::Any,
             visible_clips: 50,
             rename: String::new(),
             category: String::new(),
@@ -986,7 +1002,13 @@ impl App {
                     };
                     if let Some((index, path)) = step.and_then(|step| self.adjacent_clip(step)) {
                         self.visible_clips = self.visible_clips.max(index + 1);
-                        let select = self.update(Message::Select(path));
+                        // While choosing, the arrows only move; Space marks.
+                        let select = if self.selecting {
+                            self.cursor = Some(path);
+                            Task::none()
+                        } else {
+                            self.update(Message::Select(path))
+                        };
                         // Selecting can narrow the grid, so locate the row afterwards.
                         let offset = AbsoluteOffset {
                             x: None,
@@ -996,6 +1018,12 @@ impl App {
                             select,
                             iced::widget::operation::scroll_to("clip-grid", offset),
                         ]);
+                    }
+                    if key == Key::Named(Named::Space)
+                        && self.selecting
+                        && let Some(path) = self.cursor.clone()
+                    {
+                        return self.update(Message::Select(path));
                     }
                     if key == Key::Named(Named::Enter)
                         && !self.confirm_delete
@@ -1103,6 +1131,15 @@ impl App {
                 self.confirm_delete = false;
                 self.selecting = false;
                 self.marked.clear();
+                if tab == Tab::Games {
+                    return Task::batch([
+                        keep,
+                        blocking(
+                            || Ok(crate::game_detection::installed()),
+                            |games| Message::InstalledGames(games.unwrap_or_default()),
+                        ),
+                    ]);
+                }
                 #[cfg(windows)]
                 if tab == Tab::Recording {
                     self.audio_devices = None;
@@ -1171,7 +1208,24 @@ impl App {
                 Field::Prefix => self.form.prefix = value,
                 Field::ExportPresets => self.form.export_presets = value,
             },
+            Message::Behavior(behavior) if self.tab == Tab::Games => {
+                if !self.saving {
+                    let mut prefs = self.prefs.clone();
+                    prefs.behavior = behavior;
+                    return self.save_preferences(prefs);
+                }
+            }
             Message::Behavior(v) => self.form.behavior = v,
+            Message::InstalledGames(games) => self.installed_games = Some(games),
+            Message::NeverReplayFor(app_id) if !self.saving => {
+                let mut prefs = self.prefs.clone();
+                let before = prefs.never_replay_for.len();
+                prefs.never_replay_for.retain(|other| *other != app_id);
+                if before == prefs.never_replay_for.len() {
+                    prefs.never_replay_for.push(app_id);
+                }
+                return self.save_preferences(prefs);
+            }
             Message::Advanced(open) => self.advanced = open,
             Message::ReduceMotion(on) => {
                 self.form.reduce_motion = on;
@@ -1286,6 +1340,8 @@ impl App {
                         let edited = self.form != Form::from(&self.prefs);
                         let auto_game_detection = prefs.auto_game_detection;
                         let muted = prefs.settings.microphone.muted;
+                        let behavior = prefs.behavior;
+                        let never = prefs.never_replay_for.clone();
                         self.prefs = prefs;
                         if !self.prefs.behavior.keep_loaded {
                             self.loaded.clear();
@@ -1293,6 +1349,9 @@ impl App {
                         if edited && !self.applying {
                             self.form.auto_game_detection = auto_game_detection;
                             self.form.microphone.muted = muted;
+                            self.form.behavior.replay_with_games = behavior.replay_with_games;
+                            self.form.behavior.stop_with_games = behavior.stop_with_games;
+                            self.form.never_replay_for = never;
                         } else {
                             self.form = Form::from(&self.prefs);
                         }
@@ -1318,17 +1377,21 @@ impl App {
                 self.loading = false;
                 match result {
                     Ok(clips) => {
+                        // By path, because thousands of clips can be marked.
+                        let by_path = |clips: &'_ [Clip]| -> HashMap<PathBuf, Clip> {
+                            clips
+                                .iter()
+                                .map(|clip| (clip.path.clone(), clip.clone()))
+                                .collect()
+                        };
+                        let (old, new) = (by_path(&self.clips), by_path(&clips));
                         self.previews.retain(|path, _| {
-                            let find = |clips: &[Clip]| {
-                                clips.iter().find(|clip| &clip.path == path).cloned()
-                            };
-                            find(&self.clips)
-                                .zip(find(&clips))
-                                .is_some_and(|(old, new)| old.same_file(&new))
+                            old.get(path)
+                                .zip(new.get(path))
+                                .is_some_and(|(old, new)| old.same_file(new))
                         });
                         self.clips = clips;
-                        self.thumbnails
-                            .retain(|path| self.clips.iter().any(|clip| &clip.path == path));
+                        self.thumbnails.retain(|path| new.contains_key(path));
                         if !self
                             .clips
                             .iter()
@@ -1339,12 +1402,11 @@ impl App {
                         if self
                             .selected
                             .as_ref()
-                            .is_some_and(|p| !self.clips.iter().any(|c| &c.path == p))
+                            .is_some_and(|path| !new.contains_key(path))
                         {
                             self.selected = None;
                         }
-                        self.marked
-                            .retain(|path| self.clips.iter().any(|clip| &clip.path == path));
+                        self.marked.retain(|path| new.contains_key(path));
                         return self.preview_next();
                     }
                     Err(e) => {
@@ -1381,7 +1443,9 @@ impl App {
                 self.selecting = on;
                 self.confirm_delete = false;
                 self.marked.clear();
+                self.cursor = None;
                 if let Some(open) = self.selected.take().filter(|_| on) {
+                    self.cursor = Some(open.clone());
                     self.marked.insert(open);
                 }
             }
@@ -1399,6 +1463,11 @@ impl App {
                 self.search.clear();
                 self.game = GameFilter::All;
                 self.favorites_only = false;
+                self.when = When::Any;
+            }
+            Message::When(when) => {
+                self.when = when;
+                self.visible_clips = 50;
             }
             Message::Game(game) => {
                 self.game = game;
@@ -1407,6 +1476,7 @@ impl App {
             Message::OpenGame(game) => {
                 self.search.clear();
                 self.favorites_only = false;
+                self.when = When::Any;
                 self.selected = None;
                 return Task::batch([
                     self.update(Message::Game(game)),
@@ -1430,6 +1500,7 @@ impl App {
                         let _ = self.update(Message::Selecting(true));
                     }
                     self.confirm_delete = false;
+                    self.cursor = Some(path.clone());
                     if !self.marked.remove(&path) {
                         self.marked.insert(path);
                     }
@@ -2009,7 +2080,14 @@ impl App {
         let clips = self.filtered_clips();
         let index = clips
             .iter()
-            .position(|clip| self.selected.as_ref() == Some(&clip.path))
+            .position(|clip| {
+                let from = if self.selecting {
+                    &self.cursor
+                } else {
+                    &self.selected
+                };
+                from.as_ref() == Some(&clip.path)
+            })
             .map_or(0, |index| {
                 index
                     .checked_add_signed(step)
@@ -2113,6 +2191,18 @@ mod tests {
     }
 
     #[test]
+    fn the_rule_saves_from_games_and_old_settings_load() {
+        let old: Preferences = toml::from_str("[behavior]\nnotify = false\n").unwrap();
+        assert!(!old.behavior.replay_with_games && !old.behavior.stop_with_games);
+        assert!(old.never_replay_for.is_empty() && !old.behavior.notify);
+        let mut app = app();
+        app.prefs.never_replay_for = vec!["570".into()];
+        app.form = Form::from(&app.prefs);
+        // A save from a settings page must not lose the excluded games.
+        assert_eq!(app.form.preferences().unwrap().never_replay_for, ["570"]);
+    }
+
+    #[test]
     fn enter_never_trashes_a_clip_and_marks_follow_the_selection() {
         let dir = std::env::temp_dir().join(format!("lith-ui-test-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -2145,6 +2235,18 @@ mod tests {
         assert_eq!(app.chosen_clips().len(), 1);
         let _ = app.update(Message::Selecting(false));
         assert!(app.marked.is_empty());
+
+        // The keyboard alone: arrows move without marking, Space marks.
+        let _ = app.update(Message::Selecting(true));
+        key(&mut app, Named::ArrowRight);
+        key(&mut app, Named::ArrowRight);
+        assert!(app.marked.is_empty() && app.cursor.as_ref() == Some(&paths[1]));
+        key(&mut app, Named::Space);
+        key(&mut app, Named::ArrowRight);
+        key(&mut app, Named::Space);
+        assert_eq!(app.chosen_clips().len(), 2);
+        key(&mut app, Named::Space);
+        assert_eq!(app.chosen_clips().len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

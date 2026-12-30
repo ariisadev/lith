@@ -1,9 +1,13 @@
 //! Opt-in local Steam game identification. Steam library discovery uses standard install roots;
 //! Proton matching is a working-directory heuristic for recognizable Wine processes.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_VDF_TOKENS: usize = 20_000;
@@ -456,14 +460,21 @@ fn tokenize_vdf(text: &str) -> Option<Vec<String>> {
     (depth == 0).then_some(tokens)
 }
 
-#[cfg(target_os = "linux")]
+/// The game that runs, if it is exactly one.
 pub fn detect_current_user(library_roots: &[PathBuf]) -> Option<Game> {
+    let mut running = running_games(&installed_games(library_roots));
+    (running.len() == 1).then(|| running.remove(0))
+}
+
+#[cfg(target_os = "linux")]
+fn running_games(games: &[Game]) -> Vec<Game> {
     use std::os::unix::fs::MetadataExt;
     let uid = unsafe { libc::geteuid() };
-    let games = installed_games(library_roots);
-    let mut found: Option<Game> = None;
-    let mut ambiguous = false;
-    for entry in fs::read_dir("/proc").ok()?.flatten() {
+    let mut found = Vec::new();
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in processes.flatten() {
         if !entry
             .file_name()
             .to_string_lossy()
@@ -491,35 +502,23 @@ pub fn detect_current_user(library_roots: &[PathBuf]) -> Option<Game> {
                     "wine" | "wine64" | "wine-preloader" | "wine64-preloader" | "wineserver"
                 )
             });
-        if is_wine {
-            if let Some(game) = cwd.as_deref().and_then(|path| detect_path(path, &games)) {
-                if found
-                    .as_ref()
-                    .is_some_and(|existing| existing.app_id != game.app_id)
-                {
-                    ambiguous = true;
-                }
-                found = Some(game);
-            }
-        } else if let Some(game) = executable
-            .as_deref()
-            .and_then(|path| detect_path(path, &games))
-        {
-            if found
-                .as_ref()
-                .is_some_and(|existing| existing.app_id != game.app_id)
-            {
-                ambiguous = true;
-            }
-            found = Some(game);
+        let path = if is_wine { cwd } else { executable };
+        if let Some(game) = path.as_deref().and_then(|path| detect_path(path, games)) {
+            add(&mut found, game);
         }
     }
-    (!ambiguous).then_some(found).flatten()
+    found
+}
+
+fn add(found: &mut Vec<Game>, game: Game) {
+    if found.iter().all(|other| other.app_id != game.app_id) {
+        found.push(game);
+    }
 }
 
 #[cfg(windows)]
 /// Windows processes without a queryable executable path are skipped.
-pub fn detect_current_user(library_roots: &[PathBuf]) -> Option<Game> {
+fn running_games(games: &[Game]) -> Vec<Game> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -530,17 +529,15 @@ pub fn detect_current_user(library_roots: &[PathBuf]) -> Option<Game> {
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
-    let games = installed_games(library_roots);
+    let mut found = Vec::new();
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
-        return None;
+        return found;
     }
     let mut process = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..unsafe { std::mem::zeroed() }
     };
-    let mut found: Option<Game> = None;
-    let mut ambiguous = false;
     let mut ok = unsafe { Process32FirstW(snapshot, &mut process) } != 0;
     while ok {
         let handle =
@@ -552,14 +549,8 @@ pub fn detect_current_user(library_roots: &[PathBuf]) -> Option<Game> {
                 != 0
             {
                 let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize]));
-                if let Some(game) = detect_path(&path, &games) {
-                    if found
-                        .as_ref()
-                        .is_some_and(|existing| existing.app_id != game.app_id)
-                    {
-                        ambiguous = true;
-                    }
-                    found = Some(game);
+                if let Some(game) = detect_path(&path, games) {
+                    add(&mut found, game);
                 }
             }
             unsafe { CloseHandle(handle) };
@@ -567,7 +558,122 @@ pub fn detect_current_user(library_roots: &[PathBuf]) -> Option<Game> {
         ok = unsafe { Process32NextW(snapshot, &mut process) } != 0;
     }
     unsafe { CloseHandle(snapshot) };
-    (!ambiguous).then_some(found).flatten()
+    found
+}
+
+/// Every Steam game installed here, by name.
+pub fn installed() -> Vec<Game> {
+    let mut games = installed_games(&steam_library_roots());
+    games.sort_by_cached_key(|game| game.name.to_lowercase());
+    games.dedup_by(|a, b| a.app_id == b.app_id);
+    games
+}
+
+/// How often running games are looked for.
+const EVERY: Duration = Duration::from_secs(5);
+/// Looks without a game until it counts as ended, so that a launcher handing over does not.
+const GONE: u8 = 2;
+
+/// What to do about instant replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Turn {
+    On(Game),
+    Off,
+}
+
+/// Decides when a game turns instant replay on and off. It acts once, when a game starts, and
+/// never against what was turned off by hand.
+#[derive(Default)]
+pub struct Rule {
+    running: BTreeMap<String, Seen>,
+    /// Replay is on because of a game.
+    ours: bool,
+    /// Replay was turned off by hand since the last look.
+    declined: bool,
+}
+
+struct Seen {
+    missed: u8,
+    /// Replay was turned off by hand while it ran.
+    declined: bool,
+}
+
+impl Rule {
+    pub fn turned_off_by_hand(&mut self) {
+        self.declined = true;
+        self.ours = false;
+    }
+
+    /// `on` is whether replay runs or is starting, and `stop` whether to turn it off at the end.
+    pub fn look(&mut self, games: &[Game], never: &[String], on: bool, stop: bool) -> Option<Turn> {
+        self.ours &= on;
+        for seen in self.running.values_mut() {
+            seen.missed += 1;
+        }
+        let mut started = None;
+        for game in games {
+            match self.running.get_mut(&game.app_id) {
+                Some(seen) => seen.missed = 0,
+                None => {
+                    let seen = Seen {
+                        missed: 0,
+                        declined: false,
+                    };
+                    self.running.insert(game.app_id.clone(), seen);
+                    if !never.contains(&game.app_id) {
+                        started.get_or_insert(game);
+                    }
+                }
+            }
+        }
+        self.running.retain(|_, seen| seen.missed < GONE);
+        if std::mem::take(&mut self.declined) {
+            self.running
+                .values_mut()
+                .for_each(|seen| seen.declined = true);
+        }
+        if let Some(game) = started
+            && !on
+            && self.running.values().all(|seen| !seen.declined)
+        {
+            self.ours = true;
+            return Some(Turn::On(game.clone()));
+        }
+        if self.ours && self.running.keys().all(|id| never.contains(id)) {
+            self.ours = false;
+            return stop.then_some(Turn::Off);
+        }
+        None
+    }
+}
+
+/// The rule together with the looking, which costs nothing while nobody asks for it.
+#[derive(Default)]
+pub struct Watch {
+    pub rule: Rule,
+    next: Option<Instant>,
+    looking: Option<JoinHandle<Vec<Game>>>,
+}
+
+impl Watch {
+    /// The games that run, a few seconds after the last answer. It can be dropped and asked again.
+    pub async fn running(&mut self) -> Vec<Game> {
+        if self.looking.is_none() {
+            if let Some(next) = self.next {
+                tokio::time::sleep_until(next).await;
+            }
+            self.next = Some(Instant::now() + EVERY);
+            self.looking = Some(tokio::task::spawn_blocking(|| {
+                running_games(&installed_games(&steam_library_roots()))
+            }));
+        }
+        let games = match &mut self.looking {
+            Some(looking) => looking.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        self.looking = None;
+        games
+    }
 }
 
 #[cfg(test)]
@@ -644,6 +750,97 @@ mod tests {
                 "999"
             )
             .is_none()
+        );
+    }
+
+    fn game(id: &str) -> Game {
+        Game {
+            app_id: id.into(),
+            name: id.into(),
+            install_dir: PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn a_game_turns_replay_on_once_and_off_after_it_ends() {
+        let mut rule = Rule::default();
+        let games = [game("a")];
+        assert_eq!(rule.look(&[], &[], false, true), None);
+        assert_eq!(
+            rule.look(&games, &[], false, true),
+            Some(Turn::On(game("a")))
+        );
+        assert_eq!(rule.look(&games, &[], true, true), None);
+        // One look without it is a launcher handing over, not the end.
+        assert_eq!(rule.look(&[], &[], true, true), None);
+        assert_eq!(rule.look(&games, &[], true, true), None);
+        assert_eq!(rule.look(&[], &[], true, true), None);
+        assert_eq!(rule.look(&[], &[], true, true), Some(Turn::Off));
+        // A start that failed is not tried again while the game runs.
+        assert!(rule.look(&games, &[], false, true).is_some());
+        assert_eq!(rule.look(&games, &[], false, true), None);
+    }
+
+    #[test]
+    fn what_was_done_by_hand_is_left_alone() {
+        let mut rule = Rule::default();
+        let games = [game("a")];
+        let two = [game("a"), game("b")];
+        assert!(rule.look(&games, &[], false, true).is_some());
+        rule.turned_off_by_hand();
+        assert_eq!(rule.look(&games, &[], false, true), None);
+        // Not even for another game, until the first one has ended.
+        assert_eq!(rule.look(&two, &[], false, true), None);
+        for _ in 0..GONE {
+            assert_eq!(rule.look(&[], &[], false, true), None);
+        }
+        assert!(rule.look(&games, &[], false, true).is_some());
+        // Turned off and on again by hand: it stays on after the game.
+        rule.turned_off_by_hand();
+        for _ in 0..4 {
+            assert_eq!(rule.look(&[], &[], true, true), None);
+        }
+        // Replay that was on before the game is not turned off after it.
+        assert_eq!(rule.look(&games, &[], true, true), None);
+        for _ in 0..4 {
+            assert_eq!(rule.look(&[], &[], true, true), None);
+        }
+        // Turned off by hand just before a look first sees the game.
+        rule.turned_off_by_hand();
+        assert_eq!(rule.look(&games, &[], false, true), None);
+    }
+
+    #[test]
+    fn excluded_games_and_keeping_replay_on() {
+        let mut rule = Rule::default();
+        let never = ["a".to_owned()];
+        assert_eq!(rule.look(&[game("a")], &never, false, true), None);
+        let both = [game("a"), game("b")];
+        assert_eq!(
+            rule.look(&both, &never, false, true),
+            Some(Turn::On(game("b")))
+        );
+        // The excluded game does not keep replay on.
+        assert_eq!(rule.look(&[game("a")], &never, true, true), None);
+        assert_eq!(rule.look(&[game("a")], &never, true, true), Some(Turn::Off));
+        let mut rule = Rule::default();
+        assert!(rule.look(&[game("b")], &[], false, false).is_some());
+        for _ in 0..4 {
+            assert_eq!(rule.look(&[], &[], true, false), None);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn cost_of_looking() {
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            running_games(&installed_games(&steam_library_roots()));
+        }
+        println!(
+            "{} installed, {:.2} ms a look",
+            installed().len(),
+            start.elapsed().as_secs_f64() * 50.0
         );
     }
 }

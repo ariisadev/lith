@@ -1,5 +1,6 @@
 use super::motion::slide;
 use super::{App, Message, clip_name, library, library::Clip, style};
+use crate::desktop::Behavior;
 use iced::widget::{column, container, image, row, sensor, space, stack, text};
 use iced::{Alignment, Element, Length};
 use std::collections::BTreeMap;
@@ -33,6 +34,115 @@ impl GameFilter {
     }
 }
 
+/// How long ago clips may have been made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum When {
+    Any,
+    Today,
+    Week,
+    Month,
+}
+
+impl std::fmt::Display for When {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Any => "All time",
+            Self::Today => "Today",
+            Self::Week => "This week",
+            Self::Month => "This month",
+        })
+    }
+}
+
+impl When {
+    fn holds(self, day: (i32, u32, u32), today: (i32, u32, u32)) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Today => day == today,
+            // Weeks start on Monday.
+            Self::Week => {
+                let now = day_number(today);
+                (now - weekday(now)..=now).contains(&day_number(day))
+            }
+            Self::Month => (day.0, day.1) == (today.0, today.1),
+        }
+    }
+}
+
+/// Days since 1970-01-01, after Howard Hinnant's `days_from_civil`.
+fn day_number((year, month, day): (i32, u32, u32)) -> i64 {
+    let year = i64::from(year) - i64::from(month <= 2);
+    let (era, of_era) = (year.div_euclid(400), year.rem_euclid(400));
+    let of_year = (153 * ((i64::from(month) + 9) % 12) + 2) / 5 + i64::from(day) - 1;
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+/// Monday is 0.
+fn weekday(day_number: i64) -> i64 {
+    (day_number + 3).rem_euclid(7)
+}
+
+/// Whether a word of a search begins a word that names the day.
+fn names_day(word: &str, day: (i32, u32, u32), today: (i32, u32, u32)) -> bool {
+    const WEEKDAYS: [&str; 7] = [
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    let (year, month, date) = day;
+    let number = day_number(day);
+    let ago = match day_number(today) - number {
+        0 => "today",
+        1 => "yesterday",
+        _ => "",
+    };
+    [
+        ago,
+        WEEKDAYS[weekday(number) as usize],
+        MONTHS[(month as usize).clamp(1, 12) - 1],
+    ]
+    .iter()
+    .any(|name| name.starts_with(word))
+        || year.to_string() == word
+        || date.to_string() == word
+        || format!("{year:04}-{month:02}-{date:02}").starts_with(word)
+}
+
+/// Every word has to fit the name, the game or the date.
+fn found(clip: &Clip, words: &[String], today: (i32, u32, u32)) -> bool {
+    if words.is_empty() {
+        return true;
+    }
+    let shown = title(clip).to_lowercase();
+    let file = clip_name(&clip.path).to_lowercase();
+    let game = clip.category.as_deref().unwrap_or_default().to_lowercase();
+    words.iter().all(|word| {
+        shown.contains(word)
+            || game.contains(word)
+            // Names that Lith made up are full of digits that say nothing.
+            || !word.bytes().all(|byte| byte.is_ascii_digit()) && file.contains(word)
+            || names_day(word, clip.day, today)
+    })
+}
+
 pub(super) struct Game<'a> {
     pub filter: GameFilter,
     pub count: usize,
@@ -63,20 +173,17 @@ fn filter<'a>(
     search: &str,
     game: &GameFilter,
     favorites: bool,
+    (when, today): (When, (i32, u32, u32)),
     sort: &str,
 ) -> Vec<&'a Clip> {
-    let query = search.to_lowercase();
+    let words: Vec<_> = search.split_whitespace().map(str::to_lowercase).collect();
     let mut clips: Vec<_> = clips
         .iter()
         .filter(|clip| {
             (!favorites || clip.favorite)
                 && (*game == GameFilter::All || *game == GameFilter::of(clip))
-                && (clip_name(&clip.path).to_lowercase().contains(&query)
-                    || title(clip).to_lowercase().contains(&query)
-                    || clip
-                        .category
-                        .as_deref()
-                        .is_some_and(|category| category.to_lowercase().contains(&query)))
+                && when.holds(clip.day, today)
+                && found(clip, &words, today)
         })
         .collect();
     match sort {
@@ -103,6 +210,7 @@ impl App {
             &self.search,
             &self.game,
             self.favorites_only,
+            (self.when, library::local_day(now())),
             &self.sort,
         )
     }
@@ -168,6 +276,8 @@ impl App {
         let selecting = in_library && self.selecting;
         let marked = in_library && self.marked.contains(&clip.path);
         let open = in_library && !selecting && self.selected.as_ref() == Some(&clip.path);
+        // Where the arrow keys are while clips are being chosen.
+        let pointed = selecting && self.cursor.as_ref() == Some(&clip.path);
         let hovered = self.hovered.as_ref() == Some(&clip.path);
         let large = width > 420.0;
         let name = title(clip);
@@ -294,13 +404,17 @@ impl App {
                 true,
             ));
         }
-        if marked || open {
-            layers = layers.push(
-                container(space())
-                    .width(width)
-                    .height(height)
-                    .style(style::selection),
-            );
+        if marked || open || pointed {
+            layers = layers.push(container(space()).width(width).height(height).style(
+                move |theme: &iced::Theme| {
+                    let mut ring = style::selection(theme);
+                    // Lavender means chosen; where the keys are is not that.
+                    if pointed {
+                        ring.border.color = theme.palette().text;
+                    }
+                    ring
+                },
+            ));
         }
         iced::widget::mouse_area(layers)
             .on_press(Message::Select(clip.path.clone()))
@@ -428,7 +542,7 @@ impl App {
         } else {
             (
                 "No matching clips",
-                "Try another search, or show every clip again.",
+                "Try other words or another time, or show every clip again.",
                 Some(("Clear filters", Message::ClearFilters)),
             )
         };
@@ -452,7 +566,7 @@ impl App {
 
     fn filter_bar(&self) -> Element<'_, Message> {
         let search = stack![
-            style::input("Search by name or game", &self.search)
+            style::input("Search by name, game or date", &self.search)
                 .id("clip-search")
                 .padding(iced::Padding::from([11, 18]).left(44))
                 .on_input(Message::Search),
@@ -466,6 +580,12 @@ impl App {
             |sort| Message::Sort(sort.into()),
         )
         .width(122);
+        let when = style::select(
+            [When::Any, When::Today, When::Week, When::Month],
+            Some(self.when),
+            Message::When,
+        )
+        .width(138);
         let star = style::icon(
             style::STAR,
             15.0,
@@ -510,7 +630,7 @@ impl App {
                 iced::widget::scrollable::Scrollbar::hidden(),
             ))
             .width(Length::Fill);
-        column![row![search, sort].spacing(style::NEAR), chips]
+        column![row![search, when, sort].spacing(style::NEAR), chips]
             .spacing(12)
             .into()
     }
@@ -811,6 +931,73 @@ impl App {
         .into()
     }
 
+    /// The rule that turns instant replay on with a game, and the games it leaves alone.
+    fn game_rule(&self) -> Element<'_, Message> {
+        let behavior = self.prefs.behavior;
+        let row = |title, explanation, on: bool, message: Message| {
+            row![
+                column![text(title).font(style::MEDIUM), style::note(explanation)]
+                    .spacing(2)
+                    .width(Length::Fill),
+                super::controls::switch(on, (!self.saving).then_some(message)),
+            ]
+            .spacing(style::SECTION_GAP)
+            .align_y(Alignment::Center)
+        };
+        let mut rule = column![row(
+            "Turn on instant replay when a game starts",
+            "Lith looks for running Steam games every few seconds and tells you when it acts.",
+            behavior.replay_with_games,
+            Message::Behavior(Behavior {
+                replay_with_games: !behavior.replay_with_games,
+                ..behavior
+            }),
+        )]
+        .spacing(16);
+        if behavior.replay_with_games {
+            rule = rule.push(row(
+                "Turn it off when the game ends",
+                "Only if the game turned it on. What you turn on or off yourself stays.",
+                behavior.stop_with_games,
+                Message::Behavior(Behavior {
+                    stop_with_games: !behavior.stop_with_games,
+                    ..behavior
+                }),
+            ));
+            let games: Element<'_, Message> = match &self.installed_games {
+                None => style::note("Looking for installed games…").into(),
+                Some(games) if games.is_empty() => {
+                    style::note("No installed Steam games were found.").into()
+                }
+                Some(games) => iced::widget::Row::with_children(games.iter().map(|game| {
+                    let never = self.prefs.never_replay_for.contains(&game.app_id);
+                    chip(
+                        game.name.clone(),
+                        never,
+                        None,
+                        Message::NeverReplayFor(game.app_id.clone()),
+                    )
+                }))
+                .spacing(style::NEAR)
+                .wrap()
+                .vertical_spacing(style::NEAR)
+                .into(),
+            };
+            rule = rule.push(
+                column![
+                    text("Never for these games").font(style::MEDIUM),
+                    style::note("Press a game to leave it out."),
+                    games,
+                ]
+                .spacing(8),
+            );
+        }
+        container(rule)
+            .padding([18, 24])
+            .style(style::surface)
+            .into()
+    }
+
     pub(super) fn games_view(&self) -> Element<'_, Message> {
         let width = self.content_width();
         let columns = ((width / 340.0) as usize).max(1);
@@ -893,6 +1080,7 @@ impl App {
             )
             .padding([18, 24])
             .style(style::surface),
+            self.game_rule(),
             list,
         ]
         .spacing(24)
@@ -927,6 +1115,12 @@ fn chip<'a>(
         })
         .on_press(message)
         .into()
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
 }
 
 fn clip_count(count: usize) -> String {
@@ -1014,7 +1208,8 @@ mod tests {
         clips[2].category = Some("Quake".into());
         clips[2].favorite = true;
         let names = |search, game: &GameFilter, favorites, sort| -> String {
-            filter(&clips, search, game, favorites, sort)
+            let today = (2026, 12, 30);
+            filter(&clips, search, game, favorites, (When::Any, today), sort)
                 .iter()
                 .map(|clip| title(clip))
                 .collect()
@@ -1035,6 +1230,49 @@ mod tests {
         assert_eq!(games[0].filter, GameFilter::Uncategorized);
         assert_eq!((games[1].count, games[1].size), (2, 50));
         assert_eq!(title(games[1].latest), "c");
+    }
+
+    #[test]
+    fn search_takes_words_of_names_games_and_dates() {
+        let mut clip = Clip::at("/clips/lith-1766999000123-0.mp4");
+        clip.category = Some("Hades".into());
+        clip.day = (2026, 12, 29);
+        let today = (2026, 12, 30);
+        let finds = |search: &str| {
+            let words: Vec<_> = search.split_whitespace().map(str::to_owned).collect();
+            found(&clip, &words, today)
+        };
+        for search in [
+            "",
+            "had",
+            "yesterday",
+            "hades dec",
+            "tuesday 29",
+            "2026-12",
+            "lith",
+        ] {
+            assert!(finds(search), "{search}");
+        }
+        // "1766" is only in the made-up file name.
+        for search in ["today", "hades june", "2025", "1766", "ember"] {
+            assert!(!finds(search), "{search}");
+        }
+    }
+
+    #[test]
+    fn time_filters_follow_the_calendar() {
+        // A Wednesday.
+        let today = (2026, 12, 30);
+        assert_eq!(weekday(day_number(today)), 2);
+        assert_eq!(day_number((1970, 1, 1)), 0);
+        let holds = |when: When, day| when.holds(day, today);
+        assert!(holds(When::Today, today) && !holds(When::Today, (2026, 12, 29)));
+        assert!(holds(When::Week, (2026, 12, 28)) && !holds(When::Week, (2026, 12, 27)));
+        assert!(holds(When::Month, (2026, 12, 1)) && !holds(When::Month, (2026, 11, 30)));
+        assert!(!holds(When::Month, (2025, 12, 30)));
+        // A week reaches back into the year before.
+        assert!(When::Week.holds((2026, 12, 28), (2027, 1, 1)));
+        assert!(holds(When::Any, (2001, 1, 1)));
     }
 
     #[test]
