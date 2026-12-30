@@ -34,6 +34,9 @@
 - Delete can be confirmed by pressing Delete again.
 - Copied or restored clips keep their date instead of all reading "Just now".
 - Uninstalling on Linux also removes the entry that opens Lith at login.
+- Studio's ruler no longer repeats a time, and an upright video gets a taller preview.
+- Names that do not fit on a card or in Studio end with "…".
+- Diagnostics uses two columns where there is room, and some hints are in plainer words.
 - On Windows, pressing a shortcut twice within a second did nothing the second time.
 - On Linux, taskbars could not tell which program Lith's window belongs to.
 - Lith no longer stalls for most of a second when thousands of clips are selected.
