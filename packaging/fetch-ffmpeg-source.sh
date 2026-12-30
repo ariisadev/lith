@@ -12,8 +12,11 @@ grep -qF "$NAME-source.tar.00" "$sums" || {
     exit 1
 }
 mkdir -p "$1"
-cd "$1"
-gh release download "$SOURCE_RELEASE" --pattern "$NAME-source.tar.*" --pattern "$NAME.zip"
+folder=$(cd "$1" && pwd)
+# gh asks git which repository this is, so it has to run inside of it.
+(cd "$here" && gh release download "$SOURCE_RELEASE" --dir "$folder" \
+    --pattern "$NAME-source.tar.*" --pattern "$NAME.zip")
+cd "$folder"
 # Fails for a part that is missing as well.
 sha256sum --check --strict "$sums"
 echo "$SHA256  $NAME.zip" | sha256sum --check --strict

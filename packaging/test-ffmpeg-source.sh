@@ -6,7 +6,13 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 mkdir -p "$tmp/packaging/ffmpeg-source" "$tmp/bin" "$tmp/collect/ffmpeg-source"
 cp "$root/fetch-ffmpeg-source.sh" "$tmp/packaging/"
-printf '#!/bin/sh\ncp "$KEPT"/* .\n' > "$tmp/bin/gh"
+# Like the real one, it only works inside the repository.
+cat > "$tmp/bin/gh" <<'GH'
+#!/bin/sh
+[ -f ffmpeg.env ] || { echo "not a git repository" >&2; exit 1; }
+while [ "$1" != --dir ]; do shift; done
+cp "$KEPT"/* "$2"
+GH
 chmod +x "$tmp/bin/gh"
 
 # A kept release whose source says that it belongs to the FFmpeg commit $2.
