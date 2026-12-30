@@ -12,6 +12,8 @@ use tokio::sync::Notify;
 pub struct Status {
     pub state: String,
     pub notice: String,
+    /// Counts the notices, so that the same words said again are told apart.
+    pub notices: u64,
     /// Whether the notice reports a problem rather than routine progress.
     pub warning: bool,
     pub available_seconds: f64,
@@ -81,6 +83,7 @@ impl Status {
     /// Show a notice and keep it in the bounded log.
     pub fn note(&mut self, message: impl Into<String>) {
         self.notice = message.into();
+        self.notices = self.notices.wrapping_add(1);
         self.warning = false;
         if self.log.len() == LOG_LIMIT {
             self.log.pop_front();

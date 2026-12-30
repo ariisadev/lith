@@ -535,7 +535,7 @@ struct App {
     modifiers: keyboard::Modifiers,
     toast: Option<Toast>,
     /// The notices the toast already covered: this window's and the recorder's.
-    noticed: (String, String),
+    noticed: (String, String, u64),
     advanced: bool,
     /// Several clips are being chosen.
     selecting: bool,
@@ -759,11 +759,15 @@ impl App {
             Bar::Open => Bar::Leaving(Instant::now(), false),
             other => other,
         };
-        let now = (self.notice.clone(), self.shown.notice.clone());
+        let now = (
+            self.notice.clone(),
+            self.shown.notice.clone(),
+            self.shown.notices,
+        );
         if now == self.noticed {
             return;
         }
-        let recorder = now.1 != self.noticed.1;
+        let recorder = (&now.1, now.2) != (&self.noticed.1, self.noticed.2);
         let text = if recorder { &now.1 } else { &now.0 };
         self.toast =
             if text.is_empty() || recorder && self.shown.warning && self.tab == Tab::Overview {
@@ -1110,7 +1114,7 @@ impl App {
                 Err(error) => self.notice = format!("Could not open a folder window: {error}"),
             },
             Message::Status(shown) => {
-                if shown.notice != self.shown.notice {
+                if shown.notices != self.shown.notices || shown.notice != self.shown.notice {
                     self.notice.clear();
                 }
                 self.shown = *shown;
@@ -2516,6 +2520,21 @@ mod tests {
             let mut screen = harness::Screen::resume(view, WINDOW.width, WINDOW.height, tree);
             let pressed = screen.press(Named::Enter).0;
             assert!(pressed.is_empty(), "{focused}: {pressed:?}");
+        }
+    }
+
+    #[test]
+    fn the_recorder_saying_the_same_again_is_shown_again() {
+        let mut app = app();
+        let mut status = Status::default();
+        for press in 0..2 {
+            status.note("Instant replay is off, so nothing was saved");
+            let _ = app.update(Message::Status(Box::new(status.clone())));
+            app.notice_changes();
+            assert!(app.toast.is_some(), "press {press}");
+            // Dismissed and gone.
+            app.toast = None;
+            app.notice_changes();
         }
     }
 
