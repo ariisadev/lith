@@ -1731,13 +1731,20 @@ impl App {
                 style::body,
                 Some(Message::StudioBack)
             ),
-            text(title)
-                .size(style::SECTION)
-                .font(style::STRONG)
-                .wrapping(text::Wrapping::None),
-            container(saved.wrapping(text::Wrapping::None))
-                .width(Length::Fill)
-                .clip(true),
+            // Only the name and the note give way when the window is narrow.
+            container(
+                row![
+                    text(title)
+                        .size(style::SECTION)
+                        .font(style::STRONG)
+                        .wrapping(text::Wrapping::None),
+                    saved.wrapping(text::Wrapping::None),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+            )
+            .width(Length::Fill)
+            .clip(true),
             style::icon_button(
                 style::UNDO,
                 "Undo (Ctrl+Z)",
@@ -1774,9 +1781,12 @@ impl App {
         header
             .push(if let Some(progress) = &self.studio.progress {
                 let percent = *progress.lock().unwrap();
+                // The text says how far it is, so the bar goes first when space runs out.
+                let bar = (self.content_width() >= 640.0)
+                    .then(|| container(style::progress(0.0..=100.0, percent as f32)).width(110));
                 Element::from(
                     row![
-                        container(style::progress(0.0..=100.0, percent as f32)).width(110),
+                        bar,
                         text(format!("Exporting {percent}%"))
                             .size(style::SMALL)
                             .width(104),
@@ -2637,6 +2647,49 @@ fn apply(project: &mut Project, selected: Selected, change: Change, video_height
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_name_leaves_the_header_buttons_whole() {
+        use crate::ui::harness::Screen;
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(sender, Arc::default(), super::super::Preferences::default());
+        let media = PathBuf::from(format!("/clips/{}.mp4", "a very long name ".repeat(4)));
+        app.clips = vec![library::Clip::at(media.to_str().unwrap())];
+        app.tab = Tab::Studio;
+        app.studio.project = Some(Project::of_track(media.clone(), 1_000_000_000, 0));
+        // How wide each button's words are, and whether they end inside the window.
+        let measure = |app: &App, words: &[&str]| {
+            let view = app.view(iced::window::Id::unique());
+            let mut screen = Screen::new(view, app.window.width, app.window.height);
+            let seen = screen.seen();
+            words
+                .iter()
+                .map(|words| {
+                    let bounds = seen.text(words);
+                    assert!(
+                        bounds.x + bounds.width <= app.window.width,
+                        "{words} is cut"
+                    );
+                    bounds.width
+                })
+                .collect::<Vec<_>>()
+        };
+        for state in ["idle", "exported", "exporting"] {
+            app.studio.exported = (state == "exported").then(|| media.clone());
+            app.studio.progress = (state == "exporting").then(Default::default);
+            let words: &[&str] = match state {
+                "idle" => &["Format", "Export"],
+                "exported" => &["Play export", "Format", "Export"],
+                _ => &["Format", "Exporting 0%", "Cancel"],
+            };
+            app.window = iced::Size::new(3000.0, 760.0);
+            let whole = measure(&app, words);
+            for width in [640.0, 700.0, 1200.0] {
+                app.window.width = width;
+                assert_eq!(measure(&app, words), whole, "{state} at {width}");
+            }
+        }
+    }
 
     #[test]
     fn clip_operations_wait_for_autosave_and_handle_failed_writes() {
