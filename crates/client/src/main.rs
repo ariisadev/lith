@@ -15,6 +15,7 @@ mod status;
 mod studio;
 mod tray;
 mod ui;
+mod updates;
 
 use backend::Command;
 use status::{Board, Request, Status};

@@ -18,6 +18,7 @@ use crate::recorder::{AudioTrackMode, Settings};
 use crate::smart_export;
 use crate::status::{Board, Request, Status};
 use crate::studio::{Extra, edit::Draft};
+use crate::updates;
 use clips::GameFilter;
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
@@ -122,6 +123,19 @@ enum Tab {
     Settings,
     Diagnostics,
     Studio,
+}
+
+/// The search for a newer version, which only starts when asked for. The channel is not saved:
+/// it starts as the one that the running version came from.
+struct Search {
+    channel: updates::Channel,
+    state: Checked,
+}
+
+enum Checked {
+    Not,
+    Asking,
+    Done(Result<updates::Found, String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -351,6 +365,10 @@ enum Message {
     FavoriteClip(PathBuf, bool),
     ShowAll,
     CopyReport,
+    UpdateChannel(updates::Channel),
+    CheckUpdates,
+    UpdatesChecked(updates::Channel, Result<updates::Found, String>),
+    Browse(String),
     ContinuousRecording(bool),
     #[cfg(unix)]
     ForgetScreen,
@@ -530,6 +548,7 @@ struct App {
     /// Counts opened pages, so that each one moves into place.
     pages: u64,
     bar: Bar,
+    updates: Search,
     #[cfg(windows)]
     audio_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
     #[cfg(windows)]
@@ -594,6 +613,10 @@ impl App {
             hovered: None,
             pages: 0,
             bar: Bar::Hidden,
+            updates: Search {
+                channel: updates::Channel::installed(),
+                state: Checked::Not,
+            },
             #[cfg(windows)]
             audio_devices: None,
             #[cfg(windows)]
@@ -1598,6 +1621,27 @@ impl App {
                 return self.scan();
             }
             Message::Open(path) => return Task::perform(library::open(path), Message::Opened),
+            Message::UpdateChannel(channel) => {
+                self.updates = Search {
+                    channel,
+                    state: Checked::Not,
+                };
+            }
+            Message::CheckUpdates => {
+                let channel = self.updates.channel;
+                self.updates.state = Checked::Asking;
+                return Task::perform(updates::check(channel), move |result| {
+                    Message::UpdatesChecked(channel, result)
+                });
+            }
+            // The other channel may have been chosen in the meantime.
+            Message::UpdatesChecked(channel, result) if channel == self.updates.channel => {
+                self.updates.state = Checked::Done(result);
+            }
+            Message::UpdatesChecked(..) => {}
+            Message::Browse(address) => {
+                return Task::perform(library::browse(address), Message::Opened);
+            }
             Message::Opened(Err(e)) => self.notice = e,
             Message::Opened(Ok(())) => {}
             Message::ActionDone(result) => {

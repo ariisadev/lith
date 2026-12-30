@@ -177,6 +177,8 @@ Cut clips on a timeline, and drag in text, pictures or music. Edits save themsel
 
 Lith runs from the tray with its window closed and tells you when a replay is saved. On Linux it can also open at login. It also has dark and light themes.
 
+Lith does not go online by itself. Only **Settings → About → Look for updates** asks GitHub for the list of releases, without sending anything about you.
+
 ## Settings and controls
 
 The defaults are 30 seconds at 30 FPS. Changes under **Recording** apply the next time you turn on instant replay.
