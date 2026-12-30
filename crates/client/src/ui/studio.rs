@@ -1652,11 +1652,19 @@ impl App {
         let width = self.content_width();
         let beside = width >= 780.0;
         let hint = if only_clip(project) { HINT } else { 0.0 };
-        let tracks = timeline::height(project).min(250.0) + 24.0 + hint;
+        // An upright video is narrow unless it is tall, so its tracks take less and scroll.
+        let (wide, high) = self.studio.frame().size;
+        let upright = high > wide;
+        let lanes = timeline::height(project).min(if upright { 150.0 } else { 250.0 });
+        let tracks = lanes + 24.0 + hint;
         // Whatever the bars and tracks leave belongs to the picture.
         let free = self.window.height - 20.0 - 2.0 * 18.0 - 40.0 - 56.0 - tracks - 3.0 * 14.0;
         let height = if beside {
             free.max(200.0)
+        } else if upright {
+            // As much as leaves the play button in sight.
+            let below = (width * 9.0 / 16.0).min(360.0);
+            (self.window.height - 200.0).min(480.0).max(below)
         } else {
             (width * 9.0 / 16.0).min(360.0)
         };
@@ -1697,7 +1705,7 @@ impl App {
             self.studio_header(project),
             middle,
             self.transport(width),
-            self.tracks(project, width)
+            self.tracks(project, width, lanes)
         ]
         .spacing(14);
         if !beside {
@@ -2100,7 +2108,7 @@ impl App {
         .into()
     }
 
-    fn tracks<'a>(&'a self, project: &'a Project, width: f32) -> Element<'a, Message> {
+    fn tracks<'a>(&'a self, project: &'a Project, width: f32, height: f32) -> Element<'a, Message> {
         let studio = &self.studio;
         let visible = width - HEADS - 24.0;
         let lanes = Timeline {
@@ -2154,7 +2162,7 @@ impl App {
                 ]
                 .height(timeline::height(project)),
             )
-            .height(timeline::height(project).min(250.0))
+            .height(height)
         ];
         if only_clip(project) {
             let words = "Drop videos, pictures or music here to add them";
@@ -2644,6 +2652,34 @@ fn apply(project: &mut Project, selected: Selected, change: Change, video_height
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upright_video_gets_a_taller_preview() {
+        use crate::ui::harness::Screen;
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(sender, Arc::default(), super::super::Preferences::default());
+        app.tab = Tab::Studio;
+        let mut project = Project::of_track("clip.mp4".into(), 1_000_000_000, 0);
+        // Two sound tracks, as with a microphone: the timeline is then at its tallest.
+        let mut second = project.audio_tracks[0].clone();
+        second.stream = 1;
+        project.audio_tracks.push(second);
+        let stage = |app: &App| {
+            let view = app.view(iced::window::Id::unique());
+            let mut screen = Screen::new(view, app.window.width, app.window.height);
+            let places = screen.operate::<Places>(Box::new(Places::default()));
+            places.and_then(|places| places.stage).expect("the preview")
+        };
+        app.studio.project = Some(project.clone());
+        let wide = stage(&app).height;
+        project.framing = Some(Framing::new(Aspect::Tall));
+        app.studio.project = Some(project);
+        assert!(stage(&app).height > wide + 50.0, "{wide}");
+        // In the smallest window it still ends above the lower edge, with the controls under it.
+        app.window = iced::Size::new(640.0, 480.0);
+        let preview = stage(&app);
+        assert!(preview.y + preview.height + 60.0 < 480.0, "{preview:?}");
+    }
 
     #[test]
     fn a_long_name_leaves_the_header_buttons_whole() {
