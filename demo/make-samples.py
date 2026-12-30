@@ -879,8 +879,8 @@ def project(version, name, length, parts, rest=""):
 
 
 def projects(out):
-    first, gate, duel = CLIPS[0][0], CLIPS[4][0], CLIPS[5][0]
-    length = {name: duration_ns(out / "clips" / f"{name}.mp4") for name in (first, gate, duel)}
+    first, gate, duel, ring = CLIPS[0][0], CLIPS[4][0], CLIPS[5][0], CLIPS[8][0]
+    length = {name: duration_ns(out / "clips" / f"{name}.mp4") for name in (first, gate, duel, ring)}
     night = project(2, first, length[first], [
         part(0, 1, 5), part(4, 8, 12), part(8, 3, 8, (gate, length[gate])),
     ], f"""
@@ -913,6 +913,29 @@ fade_out_ns = 2500000000
 """)
     (out / "projects" / f"{first}.lithproj").write_text(night)
     (out / "projects" / f"{duel}.lithproj").write_text(project(1, duel, length[duel], [part(0, 1.5, 6.5)]))
+    # Upright for a phone, with the planet in the middle.
+    upright = project(3, ring, length[ring], [part(0, 2, 10)], """
+[[creative.overlays]]
+kind = "text"
+text = "Special delivery"
+start_ns = 500000000
+end_ns = 4500000000
+x = 1100
+y = 1400
+font_size = 96
+
+[framing]
+aspect = "tall"
+fit = false
+zoom = 100
+x = 7000
+y = 5000
+
+[export]
+size = 1080
+quality = "good"
+""")
+    (out / "projects" / f"{ring}.lithproj").write_text(upright)
 
 
 def main():

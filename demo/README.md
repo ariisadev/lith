@@ -27,7 +27,9 @@ running, quit it first: both would ask for the same shortcuts.
 4. **Clips.** Type in the search box, try **All time / Today / This week**, then the chips for
    *Favorites*, *Skyline Rally*, *Ember Keep* and *Orbit Courier*. **Games** shows them by game.
 5. **Studio.** Open *Last lap drift on the neon straight* and press **Edit**: three parts from two
-   videos, a title, a sticker and music that fades. *Duel under the red moon* is a simple trim.
+   videos, a title, a sticker and music that fades. *Delivery to the amber
+   ring* is an upright 9:16 video for a phone (see **Format**), and *Duel under the red moon* is a
+   simple trim.
 6. **Export.** In Studio, **Export** makes a new video in your clips. To make a copy under a size
    limit, click a clip, scroll its details, choose 8, 10 or 25 MB and press **Make copy**.
 7. **Diagnostics.** The encoder in use, dropped frames and recent problems, with **Copy report**.
