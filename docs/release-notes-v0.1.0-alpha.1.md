@@ -14,7 +14,7 @@ This is a first alpha. Expect bugs, and do not rely on it for footage you cannot
 
 ## Downloads
 
-- **Linux:** needs a Wayland desktop with screen sharing, PipeWire, and FFmpeg with `libx264`. Built on Ubuntu 24.04, so older systems may not run it. Extract it and run `./lith/packaging/install.sh`, or start `./lith/target/release/lith-client` without installing it.
+- **Linux (x86-64):** needs Debian 12, Ubuntu 24.04 or something newer, a Wayland desktop with screen sharing, PipeWire, and FFmpeg 5.1 or newer with `libx264`. Ubuntu 22.04 has an older FFmpeg, with which Lith starts but cannot save clips. Fedora's own `ffmpeg-free` lacks `libx264`. Extract it and run `./lith/packaging/install.sh`, or start `./lith/target/release/lith-client` without installing it.
 - **Windows (experimental):** extract the whole ZIP and run `lith-client.exe`. FFmpeg is included. Windows may warn that the publisher is unknown.
 
 Lith adds itself to your application menu, or to the Start menu, when it first runs. If you delete that entry, it stays away.
@@ -23,7 +23,7 @@ Compare each download with its `SHA256SUMS` file.
 
 ## Known limits
 
-- **The Windows version is experimental.** It starts and passes its tests on Windows, but nobody has recorded a real game with it yet. Sound may crackle while a replay is saved; please report it if it does. It has no tray: closing the window quits Lith.
+- **The Windows version is experimental.** It has had one outside test on a real PC. While Lith records, Windows draws a yellow border around the screen. Desktop sound was reported to sound as if recorded in a room, on a PC with DTS Headphone:X turned on; the cause is not known yet. Sound may also crackle while a replay is saved. Please report either. It has no tray: closing the window quits Lith.
 - On Windows, AMD and Intel graphics cannot encode, so the processor does. NVIDIA encoding has not been tested on a real card.
 - Lith records one screen at a time. On Windows it is the main one.
 - Clip lengths are approximate, because footage is stored in pieces of about two seconds.

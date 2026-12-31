@@ -121,6 +121,12 @@ pub fn check_tools() -> Result<String, String> {
         let output = media_output(background_tool(name).arg("-version"), limit)
             .map_err(|error| error.to_string())?;
         let version = String::from_utf8_lossy(&output.stdout);
+        if name == "ffmpeg" && too_old(&version) {
+            return Err(
+                "This FFmpeg is too old, so Lith cannot save clips with it. Install version 5.1 or newer."
+                    .into(),
+            );
+        }
         let version = version.lines().next().unwrap_or("unknown version");
         found += &format!("{}: {version}\n", tool_path(name).display());
     }
@@ -139,6 +145,19 @@ pub fn check_tools() -> Result<String, String> {
         }
     }
     Ok(found)
+}
+
+/// Whether this is FFmpeg before 5.1. The version of its library tells, because builds from Git
+/// have no version number of their own. An unknown answer is no reason to complain.
+fn too_old(version: &str) -> bool {
+    let library = version
+        .lines()
+        .find_map(|line| line.strip_prefix("libavutil"))
+        .and_then(|numbers| {
+            let mut numbers = numbers.split('.').map(|part| part.trim().parse::<u32>());
+            Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+        });
+    library.is_some_and(|library| library < (57, 28))
 }
 
 pub fn media_spawn_error(executable: &str, error: io::Error) -> io::Error {
@@ -450,6 +469,20 @@ mod tests {
         }
         let found = check_tools().unwrap();
         assert!(found.contains("ffprobe version"), "{found}");
+    }
+
+    #[test]
+    fn an_ffmpeg_that_cannot_save_clips_is_noticed() {
+        for (library, old) in [
+            ("libavutil      56. 70.100 / 56. 70.100", true),
+            ("libavutil      57. 17.100 / 57. 17.100", true),
+            ("libavutil      57. 28.100 / 57. 28.100", false),
+            ("libavutil      61.  1.100 / 61.  1.100", false),
+            ("something else", false),
+        ] {
+            let version = format!("ffmpeg version N-1-gabc\nbuilt with gcc\n{library}\n");
+            assert_eq!(too_old(&version), old, "{library}");
+        }
     }
 
     #[test]
