@@ -13,6 +13,7 @@
 - Studio exports in other shapes: 9:16, 1:1 and 16:9, filled with zoom and position or fitted over black or a blurred copy of the picture, in a chosen size and quality. A project that uses a shape cannot be opened by an older Lith.
 - A running Studio export can be cancelled, and a failed one says what FFmpeg reported. It keeps running when another clip is opened, and quitting asks before stopping it.
 - Tray icon on Windows: closing the window keeps instant replay running, starting Lith again brings the window back, and the menu saves, records and quits.
+- An installer for Windows, beside the ZIP: Start menu entry, optional desktop shortcut, and an uninstaller that keeps clips and settings.
 - Settings open a folder window on Windows as well, open the clip folder in the file manager, and refuse a folder that Lith cannot write to.
 - Notifications on Windows when a replay is saved, and when recording stops while the window is closed.
 - Windows: the yellow border around the recorded screen can be hidden under Recording. It is off until you turn it on, needs Windows 11, and Windows may ask for permission.

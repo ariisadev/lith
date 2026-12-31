@@ -48,7 +48,7 @@ Lith aims to be a local alternative to Medal and NVIDIA ShadowPlay. It does not 
 Download the newest version from the [releases page](https://github.com/ariisadev/lith/releases), and compare it with its `SHA256SUMS` file.
 
 - **Linux:** extract `lith-linux-x86_64.tar.gz` and run `./lith/packaging/install.sh`. See below for what Lith needs.
-- **Windows (experimental):** extract the whole `lith-windows-x64.zip` and run `lith-client.exe`. FFmpeg is included. Windows may warn that the publisher is unknown. Nobody has tested it with a real game yet.
+- **Windows (experimental):** run `lith-windows-x64-setup.exe`, or extract the whole `lith-windows-x64.zip` and run `lith-client.exe` without installing it. FFmpeg is included. Windows may warn that the publisher is unknown. Nobody has tested it with a real game yet.
 
 Lith adds itself to your application menu, or to the Start menu, when it first runs. If you delete that entry, it stays away.
 
@@ -139,6 +139,7 @@ Testing it? Follow the [Windows test checklist](docs/windows-testing.md).
 - **Audio:** choose an output device under **Recording**. Lith records what that device plays, and reopens it if it disconnects or the default changes. That includes the sound Lith plays when a replay is saved; you can turn it off under **Settings → Startup and alerts**.
 - **Sound problems:** **Diagnostics** counts short gaps, lost blocks and interruptions by the device, and shows how long the last save took.
 - **Shortcuts:** set them under **Settings → Shortcuts**. If another program uses one, choose a different one.
+- **Installer:** it installs Lith for you alone, without administrator rights, into `%LOCALAPPDATA%\Programs\Lith`. A newer one updates it. Uninstall it in Windows' settings; your clips, your settings and the replay buffer stay. To build it from the ZIP on Linux, install `nsis` and run `packaging/package-windows-installer.sh`.
 - **Files:** settings are in `%APPDATA%\Lith`, the replay buffer in `%LOCALAPPDATA%\Lith\Replay`, and clips in `%USERPROFILE%\Videos\Lith`.
 - **Logs:** `ffmpeg.log` (the encoder's messages) and `crash.log` (Lith's own crashes), both in `%LOCALAPPDATA%\Lith`.
 - **FFmpeg licensing:** FFmpeg is a separate program under the GPL, version 3. Its licence, its origin and where to find its source code are in the `ffmpeg` folder. If you pass the ZIP file on, those duties pass on to you.
