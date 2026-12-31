@@ -8,5 +8,6 @@ license = "GPL-3.0-or-later"
 
 [target.'cfg(windows)'.dependencies]
 windows-capture = "=2.0.0"
-# Already part of windows-capture, which cannot ask for the permission to hide the border.
-windows = { version = "0.62", features = ["Graphics_Capture", "Security_Authorization_AppCapabilityAccess"] }
+# Already part of windows-capture, which cannot ask for the permission to hide the border, nor name
+# the programs of games that protect themselves.
+windows = { version = "0.62", features = ["Graphics_Capture", "Security_Authorization_AppCapabilityAccess", "Win32_Graphics_Dwm", "Win32_System_Threading"] }

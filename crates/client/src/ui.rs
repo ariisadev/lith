@@ -185,6 +185,7 @@ struct Form {
     microphone_volume: String,
     audio_tracks: AudioTrackMode,
     hide_border: bool,
+    app: Option<String>,
     prefix: String,
     export_presets: String,
     mode: String,
@@ -220,6 +221,7 @@ impl From<&Preferences> for Form {
             microphone_volume: s.microphone.volume.to_string(),
             audio_tracks: s.audio_tracks,
             hide_border: s.hide_border,
+            app: s.app.clone(),
             prefix: s.filename_prefix.clone(),
             export_presets: prefs.export_presets.join(", "),
             mode: prefs.mode.clone(),
@@ -270,6 +272,7 @@ impl Form {
                 width,
                 height,
                 hide_border: self.hide_border,
+                app: self.app.clone(),
                 encoder: self.encoder.clone(),
                 shortcut: self.shortcut.trim().to_owned(),
                 toggle_shortcut: self.toggle_shortcut.trim().to_owned(),
@@ -314,6 +317,12 @@ enum Message {
     PickFolder,
     #[cfg(windows)]
     HideBorder(bool),
+    #[cfg(windows)]
+    RefreshSources,
+    #[cfg(windows)]
+    Sources(Result<Vec<settings::Source>, String>),
+    #[cfg(windows)]
+    Source(settings::Source),
     #[cfg(target_os = "linux")]
     FolderPicked(Result<Option<PathBuf>, String>),
     Dismiss,
@@ -595,6 +604,8 @@ struct App {
     bar: Bar,
     updates: Search,
     #[cfg(windows)]
+    sources: Option<Result<Vec<settings::Source>, String>>,
+    #[cfg(windows)]
     audio_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
     #[cfg(windows)]
     microphone_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
@@ -671,6 +682,8 @@ impl App {
                 channel: updates::Channel::installed(),
                 state: Checked::Not,
             },
+            #[cfg(windows)]
+            sources: None,
             #[cfg(windows)]
             audio_devices: None,
             #[cfg(windows)]
@@ -1232,10 +1245,12 @@ impl App {
                 }
                 #[cfg(windows)]
                 if tab == Tab::Recording {
+                    self.sources = None;
                     self.audio_devices = None;
                     self.microphone_devices = None;
                     return Task::batch([
                         keep,
+                        blocking(settings::sources, Message::Sources),
                         blocking(
                             crate::recorder::windows_audio::devices,
                             Message::AudioDevices,
@@ -1343,6 +1358,23 @@ impl App {
             Message::AudioTracks(v) => self.form.audio_tracks = v,
             #[cfg(windows)]
             Message::HideBorder(v) => self.form.hide_border = v,
+            #[cfg(windows)]
+            Message::RefreshSources => {
+                self.sources = None;
+                return blocking(settings::sources, Message::Sources);
+            }
+            #[cfg(windows)]
+            Message::Sources(sources) => {
+                self.sources = Some(sources.map(|mut sources| {
+                    // The chosen app stays in the list while it is closed.
+                    if let Some(app) = &self.form.app {
+                        settings::keep_source(&mut sources, app);
+                    }
+                    sources
+                }));
+            }
+            #[cfg(windows)]
+            Message::Source(source) => self.form.app = source.app,
             #[cfg(windows)]
             Message::RefreshAudio => {
                 self.audio_devices = None;

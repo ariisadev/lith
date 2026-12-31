@@ -61,6 +61,15 @@ Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
 
 ## The rest
 
+### One app instead of the screen
+
+- [ ] Open a game or a video player in a window. **Recording → What to record**, choose it, save, turn replay on. Put another window in front of it, wait 10 seconds, save. **Expected:** the clip shows only the app, also where the other window covered it.
+- [ ] Drag the app's window to another size for a few seconds. **Expected:** replay stays on, says that the size changed, and a clip from after that is fine.
+- [ ] Minimize the app for 10 seconds, bring it back, save. **Expected:** the picture stands still for that time and moves again, and sound goes on.
+- [ ] Close the app. **Expected:** recording stops and says that the window was closed. **F9** still saves what was recorded. The clip never shows the desktop.
+- [ ] Turn replay on while the app is closed. **Expected:** Lith says that it has no open window.
+- [ ] Choose a game with anti-cheat, if you have one, and record it in borderless and in exclusive full screen.
+
 ### The yellow border
 
 - [ ] Turn replay on. **Expected:** Windows draws a yellow border around the screen, and the tray icon has a dot.
