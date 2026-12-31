@@ -16,6 +16,8 @@ pub struct Preferences {
     pub mode: String,
     pub accent: String,
     pub export_presets: Vec<String>,
+    /// On for new installations. Settings from before this existed keep it off.
+    #[serde(default)]
     pub auto_game_detection: bool,
     pub behavior: Behavior,
     /// Steam app ids of games that do not turn instant replay on.
@@ -31,7 +33,7 @@ impl Default for Preferences {
             mode: "System".into(),
             accent: "Lavender".into(),
             export_presets: ["8", "10", "25"].map(String::from).to_vec(),
-            auto_game_detection: false,
+            auto_game_detection: true,
             behavior: Behavior::default(),
             never_replay_for: Vec::new(),
             reduce_motion: false,
@@ -176,7 +178,11 @@ fn load_from(path: &Path) -> (Preferences, Option<String>) {
 
 /// Every setting that is valid by itself, and whether there was any.
 fn rescue(data: &str) -> (Preferences, bool) {
-    let defaults = Preferences::default();
+    let defaults = Preferences {
+        // Whoever has settings may have turned this off.
+        auto_game_detection: false,
+        ..Preferences::default()
+    };
     let (Ok(found), Ok(mut table)) = (
         toml::from_str::<toml::Table>(data),
         toml::Table::try_from(&defaults),
@@ -294,6 +300,24 @@ mod tests {
         assert_eq!(loaded.behavior, prefs.behavior);
         loaded.settings.filename_prefix = "../bad".into();
         assert!(loaded.validate().is_err());
+    }
+
+    #[test]
+    fn only_new_installations_recognize_games_unasked() {
+        let dir = std::env::temp_dir().join(format!("lith-games-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("settings.toml");
+        assert!(load_from(&file).0.auto_game_detection);
+        // Turned off, saved before the setting existed, and a damaged file without it.
+        for old in [
+            "auto_game_detection = false",
+            "mode = \"Dark\"",
+            "accent = \"Pink\"\nmode = \"Dark\"",
+        ] {
+            fs::write(&file, old).unwrap();
+            assert!(!load_from(&file).0.auto_game_detection, "{old}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

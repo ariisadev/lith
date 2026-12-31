@@ -83,6 +83,49 @@ pub async fn notify(title: &str, body: &str) {
     }
 }
 
+/// Whether the system asks programs not to move things about.
+#[cfg(target_os = "linux")]
+pub async fn reduced_motion() -> bool {
+    let read = async {
+        let settings = ashpd::desktop::settings::Settings::new().await?;
+        // Newer portals have one setting for all desktops, GNOME has had its own for longer.
+        match settings
+            .read::<u32>("org.freedesktop.appearance", "reduced-motion")
+            .await
+        {
+            Ok(reduced) => Ok::<_, ashpd::Error>(reduced == 1),
+            Err(_) => settings
+                .read::<bool>("org.gnome.desktop.interface", "enable-animations")
+                .await
+                .map(|animations| !animations),
+        }
+    };
+    // A desktop that has neither does not ask for anything.
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), read).await,
+        Ok(Ok(true))
+    )
+}
+
+/// Whether the system asks programs not to move things about.
+#[cfg(windows)]
+pub async fn reduced_motion() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut animations: windows_sys::core::BOOL = 1;
+    // SAFETY: this action writes one BOOL to the given address.
+    let known = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&raw mut animations).cast(),
+            0,
+        )
+    };
+    known != 0 && animations == 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
     Video,
@@ -201,6 +244,51 @@ pub async fn pick_file(kind: FileKind) -> Result<Option<std::path::PathBuf>, Str
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// Ask for a folder with the system's own window. Nothing is returned if the user cancels.
+#[cfg(windows)]
+pub async fn pick_folder() -> Result<Option<std::path::PathBuf>, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+        SIGDN_FILESYSPATH,
+    };
+    use windows::core::{HRESULT, w};
+    // A thread of its own, because the window needs COM set up in another way than Tokio's have it.
+    let (send, answer) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let picked = || -> windows::core::Result<std::path::PathBuf> {
+            unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+                let options = dialog.GetOptions()?;
+                dialog.SetOptions(
+                    options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
+                )?;
+                dialog.SetTitle(w!("Clip folder"))?;
+                dialog.Show(None)?;
+                let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let path = std::ffi::OsString::from_wide(name.as_wide());
+                CoTaskMemFree(Some(name.0.cast()));
+                Ok(path.into())
+            }
+        };
+        let _ = send.send(match picked() {
+            Ok(path) => Ok(Some(path)),
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => Ok(None),
+            Err(error) => Err(error.message()),
+        });
+    });
+    answer
+        .await
+        .unwrap_or_else(|_| Err("Windows closed the folder window".into()))
 }
 
 const NOTE: f32 = 0.09;

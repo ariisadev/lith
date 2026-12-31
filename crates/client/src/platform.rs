@@ -17,6 +17,17 @@ pub fn private_dir_builder() -> fs::DirBuilder {
     builder
 }
 
+/// Make a folder for clips if it is not there, and find out whether clips can be written to it.
+pub fn usable_folder(folder: &Path) -> Result<(), String> {
+    let failed = |error| format!("Lith cannot save clips in {}: {error}", folder.display());
+    fs::create_dir_all(folder).map_err(failed)?;
+    // Only writing tells: permissions, read-only disks and Windows' folder protection all count.
+    let probe = folder.join(format!(".lith-check-{}", std::process::id()));
+    let written = fs::write(&probe, b"Lith");
+    let _ = fs::remove_file(&probe);
+    written.map_err(failed)
+}
+
 /// Where Lith's own copy of an FFmpeg program lies beside the program in `folder`, if it has one.
 fn bundled(folder: &Path, name: &str) -> Option<std::path::PathBuf> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
@@ -408,6 +419,32 @@ pub fn process_may_be_alive(pid: u32) -> bool {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn a_clip_folder_is_made_and_has_to_take_files() {
+        let dir = std::env::temp_dir().join(format!("lith-folder-{}", std::process::id()));
+        let clips = dir.join("new").join("Clips");
+        usable_folder(&clips).unwrap();
+        assert_eq!(fs::read_dir(&clips).unwrap().count(), 0, "nothing is left");
+        let file = dir.join("file");
+        fs::write(&file, b"kept").unwrap();
+        for wrong in [file.clone(), file.join("Clips")] {
+            assert!(usable_folder(&wrong).unwrap_err().contains("cannot save"));
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"kept");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |mode| fs::set_permissions(&clips, fs::Permissions::from_mode(mode));
+            set(0o500).unwrap();
+            // Nothing is closed to root.
+            if fs::write(clips.join("test"), b"").is_err() {
+                assert!(usable_folder(&clips).is_err());
+            }
+            set(0o700).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn logs_append_until_the_size_limit() {

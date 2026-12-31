@@ -34,6 +34,8 @@ use windows_audio::AudioInput;
 const SEGMENT_SECONDS: u32 = 2;
 pub const BUFFER_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BACKLOG_SECONDS: u64 = 2;
+/// How long a picture has to keep a new size before it gets an encoder.
+const SETTLE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -44,7 +46,12 @@ pub struct Settings {
     pub bitrate: u32,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Ask Windows to leave out the yellow border around what is recorded.
+    pub hide_border: bool,
+    /// On Windows, the program whose window is recorded instead of the screen.
+    pub app: Option<String>,
     pub encoder: String,
+    pub codec: String,
     pub shortcut: String,
     pub toggle_shortcut: String,
     pub audio: bool,
@@ -199,7 +206,10 @@ impl Default for Settings {
             bitrate: 6000,
             width: None,
             height: None,
+            hide_border: false,
+            app: None,
             encoder: "Auto".into(),
+            codec: "Auto".into(),
             shortcut: "F9".into(),
             toggle_shortcut: "Alt+F9".into(),
             audio: true,
@@ -249,6 +259,7 @@ impl Settings {
             })
             || self.width.is_some() != self.height.is_some()
             || self.output.as_os_str().is_empty()
+            || self.app.as_deref().is_some_and(str::is_empty)
             || (self.audio
                 && monitor_audio_mode(self)
                 && (self.audio_source.trim().is_empty() || self.audio_source.contains('\0')))
@@ -260,6 +271,7 @@ impl Settings {
                 self.encoder.as_str(),
                 "Auto" | "Software" | "VAAPI" | "NVENC" | "AMF" | "QSV"
             )
+            || !matches!(self.codec.as_str(), "Auto" | "H264" | "HEVC")
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -458,10 +470,9 @@ fn spawn_encoder(
                 input.format,
                 "-ar",
                 &input.rate.to_string(),
-                "-ac",
-                &input.channels.to_string(),
-                "-i",
             ])
+            .args(channel_args(input.channels))
+            .arg("-i")
             .arg(&input.path);
         audio_indices.push(audio_indices.len() as u32 + 1);
     }
@@ -521,6 +532,15 @@ fn spawn_encoder(
         unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 1024 * 1024) };
     }
     Ok(child)
+}
+
+/// FFmpeg takes four channels for a centre and one rear speaker. Windows means two rear ones, which
+/// would otherwise end up in the middle of the clip.
+fn channel_args(channels: u16) -> [String; 2] {
+    match channels {
+        4 => ["-ch_layout".into(), "quad".into()],
+        _ => ["-ac".into(), channels.to_string()],
+    }
 }
 
 fn audio_output_args(
@@ -1279,8 +1299,16 @@ impl AudioInputs {
                     }
                 );
             }
+            // Surround and headphone effects show in the number of channels.
             #[cfg(not(target_os = "linux"))]
-            let _ = settings;
+            {
+                let _ = settings;
+                format!(
+                    "Desktop · {} ({} channels, {} Hz)",
+                    input.name, input.channels, input.rate
+                )
+            }
+            #[cfg(target_os = "linux")]
             format!("Desktop · {}", input.name)
         });
         let microphone = self
@@ -1475,7 +1503,13 @@ fn writer(
         let inputs = AudioInputs::open(&dir, &settings, shared);
         let current = inputs.titles(settings.audio_tracks);
         let picture = size.or(video.format.map(|format| (format.width, format.height)));
-        let plan = Plan::new(&encoder, picture.unwrap_or_default(), fit);
+        let plan = Plan::new(&encoder, picture.unwrap_or_default(), fit, &settings.codec);
+        if settings.codec == "HEVC" && plan.codec != Codec::Hevc {
+            let mut warning = shared.warning.lock().unwrap();
+            warning.get_or_insert_with(|| {
+                format!("{selected} cannot record in HEVC here, so H.264 is used")
+            });
+        }
         // Pieces of two codecs, sizes or sets of tracks cannot be joined.
         if titles.as_ref().is_some_and(|previous| *previous != current)
             || previous
@@ -1512,6 +1546,7 @@ fn writer(
                 (previous, titles) = (None, None);
                 *shared.warning.lock().unwrap() =
                     Some("Capture size changed; new replays start from here.".into());
+                settle(&receiver, &mut video, shared)?;
                 None
             }
             End::SoundChanged(reason) => {
@@ -1577,6 +1612,33 @@ fn first_format(
     Ok(None)
 }
 
+/// Wait until the picture keeps its size. A window that is dragged larger changes it with every
+/// picture, and each size needs an encoder of its own.
+fn settle(
+    receiver: &mpsc::Receiver<FrameMessage>,
+    video: &mut Video,
+    shared: &Shared,
+) -> io::Result<()> {
+    let mut until = Instant::now() + SETTLE;
+    while !shared.stop.load(Ordering::Relaxed) {
+        match receiver.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(FrameMessage::Format(next)) => {
+                note_format(next, shared)?;
+                video.format = Some(next);
+                video.last_frame = None;
+                until = Instant::now() + SETTLE;
+            }
+            Ok(FrameMessage::Frame(_, frame)) => {
+                shared.queued.release();
+                video.last_frame = Some(Arc::new(frame));
+            }
+            // The encoder loop notices the end by itself.
+            Ok(FrameMessage::Stop) | Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
 fn note_format(format: Format, shared: &Shared) -> io::Result<()> {
     if format.width < 2 || format.height < 2 || format.width > 7680 || format.height > 4320 {
         return Err(io::Error::new(
@@ -1596,9 +1658,10 @@ fn note_format(format: Format, shared: &Shared) -> io::Result<()> {
 /// The encoder as Diagnostics shows it, with anything that is not as usual.
 fn describe_encoder(name: &str, plan: &Plan, picture: Option<(u32, u32)>) -> String {
     let mut words = name.to_owned();
-    if plan.codec == Codec::Hevc {
-        words += ", HEVC";
-    }
+    words += match plan.codec {
+        Codec::H264 => ", H.264",
+        Codec::Hevc => ", HEVC",
+    };
     if picture.is_some_and(|(width, height)| width > plan.width + 1 || height > plan.height + 1) {
         words += &format!(", fitted to {}×{}", plan.width, plan.height);
     }
@@ -1938,9 +2001,33 @@ impl FfmpegRecorder {
 
     #[cfg(windows)]
     pub fn start(settings: Settings, buffer: Option<Buffer>) -> io::Result<Self> {
-        Self::start_with(settings, buffer, |sender, stop, _, fps, queued| {
-            shared::capture::windows::capture_primary(fps, sender, queued, stop)
-        })
+        use shared::capture::windows;
+        let refused = settings
+            .hide_border
+            .then(|| windows::allow_borderless().err())
+            .flatten();
+        let border = !settings.hide_border || refused.is_some();
+        let app = settings.app.clone();
+        let warn = |shared: &Shared, reason: String| {
+            *shared.warning.lock().unwrap() = Some(format!(
+                "Recording with the yellow border, because {reason}"
+            ));
+        };
+        // Windows can still refuse when the capture starts, on its own thread.
+        let (hand_over, shared) = mpsc::sync_channel::<Shared>(1);
+        let recorder = Self::start_with(settings, buffer, move |sender, stop, _, fps, queued| {
+            let kept = |reason| {
+                if let Ok(shared) = shared.recv() {
+                    warn(&shared, reason);
+                }
+            };
+            windows::capture(fps, app.as_deref(), border, kept, sender, queued, stop)
+        })?;
+        if let Some(reason) = refused {
+            warn(&recorder.shared, reason);
+        }
+        let _ = hand_over.send(recorder.shared.clone());
+        Ok(recorder)
     }
 
     fn start_with(
@@ -1997,6 +2084,8 @@ impl FfmpegRecorder {
                 settings.width,
                 settings.height,
                 settings.encoder.clone(),
+                settings.codec.clone(),
+                settings.app.clone(),
             )
         };
         let old = buffer.report.clone();
@@ -3781,6 +3870,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_wish_for_hevc_is_met_or_answered() {
+        let card = crate::encoder::detect("Auto").unwrap().0;
+        let able = crate::encoder::able().contains(&(card.as_str(), true));
+        for (encoder, codec) in [
+            ("Software", "h264"),
+            ("Auto", if able { "hevc" } else { "h264" }),
+        ] {
+            let buffer = scratch_dir(&format!("codec-{encoder}"));
+            let settings = Settings {
+                output: buffer.0.join("clips"),
+                duration: 8,
+                fps: 30,
+                encoder: encoder.into(),
+                width: Some(1280),
+                height: Some(720),
+                codec: "HEVC".into(),
+                audio: false,
+                ..Settings::default()
+            };
+            let mut recorder = FfmpegRecorder::start_in(
+                settings,
+                buffer.0.clone(),
+                counting_capture(0, Arc::default()),
+            );
+            wait_until("a finished piece", &recorder, || {
+                recorder.report().available_seconds > 0.0
+            });
+            let clip = recorder.snapshot().unwrap().save().unwrap();
+            assert_plays(&clip);
+            let probe = Command::new("ffprobe")
+                .args(["-v", "error", "-show_entries", "stream=codec_name"])
+                .args(["-of", "csv=p=0"])
+                .arg(&clip)
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), codec);
+            let (shown, warning) = (recorder.report().encoder, recorder.take_warning());
+            if codec == "hevc" {
+                assert!(shown.contains("HEVC") && warning.is_none(), "{shown}");
+            } else {
+                assert!(shown.contains("H.264"), "{shown}");
+                assert!(warning.unwrap().contains("cannot record in HEVC"));
+            }
+            recorder.stop();
+        }
+    }
+
+    #[test]
     fn capture_size_change_continues_in_a_separate_series() {
         let buffer = scratch_dir("resize");
         let settings = Settings {
@@ -3866,6 +4003,70 @@ pub(crate) mod tests {
         resize.store(true, Ordering::Relaxed);
         // Until the new size has a finished segment, saving still returns the old replay.
         wait_width("480");
+        recorder.stop();
+    }
+
+    #[test]
+    fn a_window_that_is_being_resized_gets_one_encoder_at_the_end() {
+        let buffer = scratch_dir("drag");
+        let settings = Settings {
+            output: buffer.0.join("clips"),
+            duration: 8,
+            fps: 30,
+            encoder: "Software".into(),
+            audio: false,
+            ..Settings::default()
+        };
+        fs::create_dir(&settings.output).unwrap();
+        let mut recorder = FfmpegRecorder::start_in(
+            settings,
+            buffer.0.clone(),
+            |sender, stop, _, fps, queued| {
+                let began = Instant::now();
+                let mut sent = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    // Three seconds of one size, then two seconds of dragging, odd sizes too.
+                    let dragged = began.elapsed().as_secs_f64().clamp(3.0, 5.0) - 3.0;
+                    let width = 320 + (dragged * 50.0) as u32;
+                    let format = Format {
+                        width,
+                        height: 180,
+                        pixel: "bgr0",
+                    };
+                    // As both systems do it: a size that finds no room is sent again.
+                    if width != sent && sender.try_send(FrameMessage::Format(format)).is_ok() {
+                        sent = width;
+                    }
+                    if width == sent && queued.claim(format.size()) {
+                        let frame = vec![90; format.size()];
+                        let _ = sender.try_send(FrameMessage::Frame(Instant::now(), frame.into()));
+                    }
+                    std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(fps)));
+                }
+                Ok(())
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let clip = loop {
+            assert_eq!(recorder.error.lock().unwrap().clone(), None);
+            assert!(Instant::now() < deadline, "no clip in the last size");
+            std::thread::sleep(Duration::from_millis(100));
+            let report = recorder.report();
+            if report.series > 0 && report.format.is_some_and(|format| format.width == 420) {
+                let clip = recorder.snapshot().unwrap().save().unwrap();
+                let size = Command::new("ffprobe")
+                    .args(["-v", "error", "-show_entries", "stream=width", "-of"])
+                    .args(["csv=p=0"])
+                    .arg(&clip)
+                    .output()
+                    .unwrap();
+                if String::from_utf8_lossy(&size.stdout).trim() == "420" {
+                    break clip;
+                }
+            }
+        };
+        assert_plays(&clip);
+        assert_eq!(recorder.report().series, 1, "one new encoder for the drag");
         recorder.stop();
     }
 
@@ -3988,6 +4189,45 @@ pub(crate) mod tests {
         recorder.stop();
         eprintln!("video cue {video:.3}s, audio cue {audio:.3}s");
         assert!((video - audio).abs() < 0.1, "video {video}, audio {audio}");
+    }
+
+    #[test]
+    fn every_speaker_stays_on_its_side_of_the_clip() {
+        // In the order Windows delivers them, with the side each one belongs to.
+        for sides in ["LR", "LRLR", "LRC-LR", "LRC-LRLR"] {
+            for (speaker, side) in sides.chars().enumerate() {
+                let sound: Vec<u8> = (0..4800)
+                    .flat_map(|time| {
+                        (0..sides.len()).map(move |channel| match channel == speaker {
+                            true => (time as f32 * 0.06).sin() / 2.0,
+                            false => 0.0,
+                        })
+                    })
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                let mut child = Command::new("ffmpeg")
+                    .args(["-v", "error", "-f", "f32le", "-ar", "48000"])
+                    .args(channel_args(sides.len() as u16))
+                    .args(["-i", "-", "-ac", "2", "-f", "f32le", "-"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut stdin = child.stdin.take().unwrap();
+                let writer = std::thread::spawn(move || stdin.write_all(&sound).unwrap());
+                let output = child.wait_with_output().unwrap();
+                writer.join().unwrap();
+                assert!(output.status.success());
+                let mut loudest = [0.0_f32; 2];
+                for (index, sample) in output.stdout.as_chunks::<4>().0.iter().enumerate() {
+                    let loud = &mut loudest[index % 2];
+                    *loud = loud.max(f32::from_le_bytes(*sample).abs());
+                }
+                let heard = loudest.map(|loud| loud > 0.1);
+                let expected = [matches!(side, 'L' | 'C'), matches!(side, 'R' | 'C')];
+                assert_eq!(heard, expected, "speaker {speaker} of {sides}");
+            }
+        }
     }
 
     #[test]

@@ -62,6 +62,10 @@ pub fn run(
                     window,
                     scan,
                     iced::system::theme().map(Message::SystemTheme),
+                    Task::future(async {
+                        motion::set_system_still(crate::desktop::reduced_motion().await);
+                    })
+                    .discard(),
                 ]),
             )
         },
@@ -156,6 +160,7 @@ enum Field {
     Resolution,
     Output,
     Encoder,
+    Codec,
     Shortcut,
     AudioSource,
     MicrophoneSource,
@@ -173,6 +178,7 @@ struct Form {
     resolution: String,
     output: String,
     encoder: String,
+    codec: String,
     shortcut: String,
     toggle_shortcut: String,
     audio: bool,
@@ -184,6 +190,8 @@ struct Form {
     microphone: crate::recorder::MicrophoneSettings,
     microphone_volume: String,
     audio_tracks: AudioTrackMode,
+    hide_border: bool,
+    app: Option<String>,
     prefix: String,
     export_presets: String,
     mode: String,
@@ -207,6 +215,7 @@ impl From<&Preferences> for Form {
                 .map_or_else(|| "Source".into(), |(w, h)| format!("{w}x{h}")),
             output: s.output.display().to_string(),
             encoder: s.encoder.clone(),
+            codec: s.codec.clone(),
             shortcut: s.shortcut.clone(),
             toggle_shortcut: s.toggle_shortcut.clone(),
             audio: s.audio,
@@ -218,6 +227,8 @@ impl From<&Preferences> for Form {
             microphone: s.microphone.clone(),
             microphone_volume: s.microphone.volume.to_string(),
             audio_tracks: s.audio_tracks,
+            hide_border: s.hide_border,
+            app: s.app.clone(),
             prefix: s.filename_prefix.clone(),
             export_presets: prefs.export_presets.join(", "),
             mode: prefs.mode.clone(),
@@ -267,7 +278,10 @@ impl Form {
                 bitrate: self.bitrate.parse().map_err(|_| "Invalid bitrate")?,
                 width,
                 height,
+                hide_border: self.hide_border,
+                app: self.app.clone(),
                 encoder: self.encoder.clone(),
+                codec: self.codec.clone(),
                 shortcut: self.shortcut.trim().to_owned(),
                 toggle_shortcut: self.toggle_shortcut.trim().to_owned(),
                 audio: self.audio,
@@ -307,13 +321,20 @@ enum Message {
     Focused(bool),
     Hover(PathBuf),
     Unhover(PathBuf),
-    #[cfg(target_os = "linux")]
     PickFolder,
-    #[cfg(target_os = "linux")]
+    #[cfg(windows)]
+    HideBorder(bool),
+    #[cfg(windows)]
+    RefreshSources,
+    #[cfg(windows)]
+    Sources(Result<Vec<settings::Source>, String>),
+    #[cfg(windows)]
+    Source(settings::Source),
     FolderPicked(Result<Option<PathBuf>, String>),
     Dismiss,
     DiscardChanges,
     Advanced(bool),
+    Able(Vec<(&'static str, bool)>),
     ReduceMotion(bool),
     #[cfg(unix)]
     CopyCommand(&'static str),
@@ -543,6 +564,8 @@ struct App {
     noticed: (String, String, u64),
     bars_height: f32,
     advanced: bool,
+    /// The encoders that work here, and whether each can do HEVC. None until somebody looked.
+    able: Option<Vec<(&'static str, bool)>>,
     /// Several clips are being chosen.
     selecting: bool,
     marked: BTreeSet<PathBuf>,
@@ -587,8 +610,12 @@ struct App {
     hovered: Option<PathBuf>,
     /// Counts opened pages, so that each one moves into place.
     pages: u64,
+    /// How far the page last moved because the sidebar changed its width.
+    shift: f32,
     bar: Bar,
     updates: Search,
+    #[cfg(windows)]
+    sources: Option<Result<Vec<settings::Source>, String>>,
     #[cfg(windows)]
     audio_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
     #[cfg(windows)]
@@ -627,6 +654,7 @@ impl App {
             noticed: Default::default(),
             bars_height: 0.0,
             advanced: false,
+            able: None,
             selecting: false,
             marked: BTreeSet::new(),
             cursor: None,
@@ -661,11 +689,14 @@ impl App {
             loaded: Default::default(),
             hovered: None,
             pages: 0,
+            shift: 0.0,
             bar: Bar::Hidden,
             updates: Search {
                 channel: updates::Channel::installed(),
                 state: Checked::Not,
             },
+            #[cfg(windows)]
+            sources: None,
             #[cfg(windows)]
             audio_devices: None,
             #[cfg(windows)]
@@ -814,9 +845,15 @@ impl App {
         if self.tab == tab {
             return;
         }
+        let narrow = self.narrow();
         self.tab = tab;
         self.hovered = None;
         self.pages += 1;
+        match (narrow, self.narrow()) {
+            (false, true) => self.shift = SIDEBAR - RAIL,
+            (true, false) => self.shift = RAIL - SIDEBAR,
+            _ => {}
+        }
     }
 
     /// Clips that an action applies to: the marked ones, or the one that is open.
@@ -942,8 +979,13 @@ impl App {
         self.saving = true;
         let on = prefs.behavior.start_at_login;
         let change = (self.prefs.behavior.start_at_login != on).then_some(on);
+        // Only a new folder: one on a disk that is not connected must not block other settings.
+        let moved = self.prefs.settings.output != prefs.settings.output;
         blocking(
             move || {
+                if moved {
+                    crate::platform::usable_folder(&prefs.settings.output)?;
+                }
                 crate::desktop::save_with_login(
                     change,
                     crate::desktop::set_start_at_login,
@@ -1130,11 +1172,9 @@ impl App {
                     self.hovered = None;
                 }
             }
-            #[cfg(target_os = "linux")]
             Message::PickFolder => {
                 return Task::perform(crate::desktop::pick_folder(), Message::FolderPicked);
             }
-            #[cfg(target_os = "linux")]
             Message::FolderPicked(result) => match result {
                 Ok(Some(folder)) => self.form.output = folder.display().to_string(),
                 Ok(None) => {}
@@ -1227,10 +1267,12 @@ impl App {
                 }
                 #[cfg(windows)]
                 if tab == Tab::Recording {
+                    self.sources = None;
                     self.audio_devices = None;
                     self.microphone_devices = None;
                     return Task::batch([
                         keep,
+                        blocking(settings::sources, Message::Sources),
                         blocking(
                             crate::recorder::windows_audio::devices,
                             Message::AudioDevices,
@@ -1285,6 +1327,9 @@ impl App {
                 Field::Resolution => self.form.resolution = value,
                 Field::Output => self.form.output = value,
                 Field::Encoder => self.form.encoder = value,
+                // Shown with its reason, but it cannot be chosen.
+                Field::Codec if value == "AV1" => {}
+                Field::Codec => self.form.codec = value,
                 Field::Shortcut => self.form.shortcut = value,
                 Field::ToggleShortcut => self.form.toggle_shortcut = value,
                 Field::AudioSource => self.form.audio_source = value,
@@ -1311,7 +1356,17 @@ impl App {
                 }
                 return self.save_preferences(prefs);
             }
-            Message::Advanced(open) => self.advanced = open,
+            Message::Advanced(open) => {
+                self.advanced = open;
+                // Asked once, when somebody looks: it starts FFmpeg for each encoder.
+                if open && self.able.is_none() {
+                    return blocking(
+                        || Ok(crate::encoder::able()),
+                        |able| Message::Able(able.unwrap_or_default()),
+                    );
+                }
+            }
+            Message::Able(able) => self.able = Some(able),
             Message::ReduceMotion(on) => {
                 self.form.reduce_motion = on;
                 motion::set_still(on);
@@ -1336,6 +1391,25 @@ impl App {
                 let _ = self.sender.send(Command::SetMicrophone(on));
             }
             Message::AudioTracks(v) => self.form.audio_tracks = v,
+            #[cfg(windows)]
+            Message::HideBorder(v) => self.form.hide_border = v,
+            #[cfg(windows)]
+            Message::RefreshSources => {
+                self.sources = None;
+                return blocking(settings::sources, Message::Sources);
+            }
+            #[cfg(windows)]
+            Message::Sources(sources) => {
+                self.sources = Some(sources.map(|mut sources| {
+                    // The chosen app stays in the list while it is closed.
+                    if let Some(app) = &self.form.app {
+                        settings::keep_source(&mut sources, app);
+                    }
+                    sources
+                }));
+            }
+            #[cfg(windows)]
+            Message::Source(source) => self.form.app = source.app,
             #[cfg(windows)]
             Message::RefreshAudio => {
                 self.audio_devices = None;
@@ -1945,7 +2019,7 @@ impl App {
             .height(Length::Fill)
             .clip(true)
             .style(style::sheet);
-        container(row![self.sidebar(), sheet])
+        container(row![self.sidebar(), motion::shifted(sheet, self.shift)])
             .padding(iced::Padding::new(FRAME).left(0.0))
             .style(style::recessed)
             .into()
@@ -2005,31 +2079,36 @@ impl App {
             .into()
     }
 
-    fn sidebar(&self) -> Element<'_, Message> {
+    fn sidebar<'a>(&'a self) -> Element<'a, Message> {
         let narrow = self.narrow();
         let logo = style::logo(NAV_ITEM, !narrow);
-        let items = column![
-            self.nav_item("Overview", style::OVERVIEW, Tab::Overview, "1"),
-            self.nav_item("Clips", style::CLIPS, Tab::Clips, "2"),
-            self.nav_item("Games", style::GAMES, Tab::Games, "3"),
-            space().height(NAV_ITEM / 2.0),
-            self.nav_item("Recording", style::RECORDING, Tab::Recording, "4"),
-            self.nav_item("Settings", style::SETTINGS, Tab::Settings, "5"),
-            self.nav_item("Diagnostics", style::DIAGNOSTICS, Tab::Diagnostics, "6"),
-        ]
-        .spacing(NAV_GAP);
+        let list =
+            |item: &dyn Fn(&'static str, &'static [u8], Tab, char) -> Element<'a, Message>| {
+                column![
+                    item("Overview", style::OVERVIEW, Tab::Overview, '1'),
+                    item("Clips", style::CLIPS, Tab::Clips, '2'),
+                    item("Games", style::GAMES, Tab::Games, '3'),
+                    space().height(NAV_ITEM / 2.0),
+                    item("Recording", style::RECORDING, Tab::Recording, '4'),
+                    item("Settings", style::SETTINGS, Tab::Settings, '5'),
+                    item("Diagnostics", style::DIAGNOSTICS, Tab::Diagnostics, '6'),
+                ]
+                .spacing(NAV_GAP)
+            };
+        let items = list(&|label, icon, tab, key| self.nav_item(label, icon, tab, key));
+        // The same list again, as it looks on the pill.
+        let marked = list(&|label, icon, _, _| nav_label(label, icon, narrow, style::on_container));
         let width = if narrow { RAIL } else { SIDEBAR } - 30.0;
-        let pill = iced::widget::Canvas::new(motion::Marker {
+        let pill = motion::Highlight {
+            content: marked.into(),
             at: nav_top(self.tab),
             size: Size::new(width, NAV_ITEM),
-            vertical: true,
             color: style::container_color,
-        })
-        .width(width);
+            text_color: style::on_container,
+        };
         container(column![
             container(logo).padding(iced::Padding::ZERO.bottom(26)),
-            // A stack is as large as its first layer.
-            stack![pill.height(nav_top(Tab::Diagnostics) + NAV_ITEM), items],
+            stack![items, pill],
             space().height(Length::Fill),
             self.export_card(),
             self.recorder_card(),
@@ -2175,33 +2254,17 @@ impl App {
         label: &'static str,
         icon: &'static [u8],
         tab: Tab,
-        key: &str,
+        key: char,
     ) -> Element<'_, Message> {
         // A clip open in Studio still belongs to the library.
         let active = self.tab == tab || (self.tab == Tab::Studio && tab == Tab::Clips);
-        let color = if active {
-            style::on_container
-        } else {
-            style::muted
-        };
         let narrow = self.narrow();
-        let mut content = row![style::icon(icon, 22.0, color)]
-            .spacing(14)
-            .align_y(Alignment::Center);
-        if !narrow {
-            content = content.push(text(label).font(style::MEDIUM));
-        }
-        let content = container(content).center_y(Length::Fill);
-        let button = controls::button(if narrow {
-            content.center_x(Length::Fill)
-        } else {
-            content
-        })
-        .padding([0, if narrow { 0 } else { 18 }])
-        .width(Length::Fill)
-        .height(NAV_ITEM)
-        .style(move |theme, status| style::nav(theme, status, active))
-        .on_press(Message::Navigate(tab));
+        let button = controls::button(nav_label(label, icon, narrow, style::muted))
+            .padding(0)
+            .width(Length::Fill)
+            .height(NAV_ITEM)
+            .style(move |theme, status| style::nav(theme, status, active))
+            .on_press(Message::Navigate(tab));
         if narrow {
             style::tip(
                 button,
@@ -2233,6 +2296,31 @@ impl App {
                     .unwrap_or(index)
             });
         clips.get(index).map(|clip| (index, clip.path.clone()))
+    }
+}
+
+/// The icon and name of a place in the sidebar.
+fn nav_label<'a>(
+    label: &'a str,
+    icon: &'static [u8],
+    narrow: bool,
+    color: fn(&iced::Theme) -> iced::Color,
+) -> Element<'a, Message> {
+    let mut content = row![style::icon(icon, 22.0, color)]
+        .spacing(14)
+        .align_y(Alignment::Center);
+    if !narrow {
+        content = content.push(text(label).font(style::MEDIUM));
+    }
+    let content = container(content)
+        .padding([0, if narrow { 0 } else { 18 }])
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .height(NAV_ITEM);
+    if narrow {
+        content.align_x(Alignment::Center).into()
+    } else {
+        content.into()
     }
 }
 
