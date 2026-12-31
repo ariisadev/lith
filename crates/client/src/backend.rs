@@ -1168,13 +1168,16 @@ async fn start_capture(
     let result = tokio::select! {
         _ = &mut stop => Ok(None),
         result = async {
+            // Not every desktop can share single windows, and those refuse to be asked for them.
+            let offered = screencast.available_source_types().await.unwrap_or_default();
+            let sources = (offered & SourceType::Window) | SourceType::Monitor;
             let token = screen_token_path().and_then(|path| std::fs::read_to_string(path).ok());
-            screencast.select_sources(&session, CursorMode::Embedded, SourceType::Monitor.into(), false, token.as_deref(), PersistMode::ExplicitlyRevoked).await.map_err(|e| e.to_string())?.response().map_err(|e| e.to_string())?;
+            screencast.select_sources(&session, CursorMode::Embedded, sources, false, token.as_deref(), PersistMode::ExplicitlyRevoked).await.map_err(|e| e.to_string())?.response().map_err(|e| e.to_string())?;
             let response = screencast.start(&session, None).await.map_err(|e| e.to_string())?.response().map_err(|e| format!("Screen capture denied or cancelled: {e}"))?;
             if let Some(Err(error)) = response.restore_token().map(store_screen_token) {
                 eprintln!("Lith: screen choice was not saved: {error}");
             }
-            let node = response.streams().first().ok_or("No screen was selected")?.pipe_wire_node_id();
+            let node = response.streams().first().ok_or("Nothing was selected")?.pipe_wire_node_id();
             let fd = screencast.open_pipe_wire_remote(&session).await.map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&settings.output).map_err(|e| format!("The clip folder cannot be used: {e}"))?;
             // Taken only now, so footage survives a start that is refused or cancelled.
@@ -1200,6 +1203,9 @@ async fn start_capture(
     tokio::task::spawn_blocking(move || {
         // Before the footage is taken, which would be lost if this failed.
         settings.validate()?;
+        if let Some(app) = &settings.app {
+            shared::capture::windows::window_of(app)?;
+        }
         std::fs::create_dir_all(&settings.output)?;
         if stop.try_recv().is_ok() {
             return Ok(None);

@@ -25,6 +25,7 @@ pub(super) fn capture(
         *pw::keys::MEDIA_TYPE => "Video", *pw::keys::MEDIA_CATEGORY => "Capture", *pw::keys::MEDIA_ROLE => "Screen",
     }).map_err(pw_error)?;
     let mut pacer = Pacer::new(fps);
+    let unsent = std::rc::Rc::new(std::cell::Cell::new(false));
     let listener = stream
         .add_local_listener_with_user_data(None::<Format>)
         .state_changed({
@@ -47,6 +48,7 @@ pub(super) fn capture(
             }
         })
         .param_changed({
+            let unsent = unsent.clone();
             let gate = queued.clone();
             let sender = sender.clone();
             let error = error.clone();
@@ -90,13 +92,9 @@ pub(super) fn capture(
                     return;
                 }
                 *format = Some(next);
-                if sender
-                    .try_send(FrameMessage::Format(gate.delivered(next)))
-                    .is_err()
-                {
-                    *error.lock().unwrap() = Some("capture format update was lost".into());
-                    stop.store(true, Ordering::Relaxed);
-                }
+                // Full while the recorder is busy with earlier sizes of a window being resized.
+                let format = FrameMessage::Format(gate.delivered(next));
+                unsent.set(sender.try_send(format).is_err());
             }
         })
         .process(move |stream, format| {
@@ -104,6 +102,13 @@ pub(super) fn capture(
                 let Some(format) = *format else {
                     return;
                 };
+                if unsent.get() {
+                    let format = FrameMessage::Format(queued.delivered(format));
+                    unsent.set(sender.try_send(format).is_err());
+                    if unsent.get() {
+                        return;
+                    }
+                }
                 let now = Instant::now();
                 if !pacer.accepts(now) {
                     return;

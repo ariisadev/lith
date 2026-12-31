@@ -34,6 +34,8 @@ use windows_audio::AudioInput;
 const SEGMENT_SECONDS: u32 = 2;
 pub const BUFFER_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BACKLOG_SECONDS: u64 = 2;
+/// How long a picture has to keep a new size before it gets an encoder.
+const SETTLE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -46,6 +48,8 @@ pub struct Settings {
     pub height: Option<u32>,
     /// Ask Windows to leave out the yellow border around what is recorded.
     pub hide_border: bool,
+    /// On Windows, the program whose window is recorded instead of the screen.
+    pub app: Option<String>,
     pub encoder: String,
     pub shortcut: String,
     pub toggle_shortcut: String,
@@ -202,6 +206,7 @@ impl Default for Settings {
             width: None,
             height: None,
             hide_border: false,
+            app: None,
             encoder: "Auto".into(),
             shortcut: "F9".into(),
             toggle_shortcut: "Alt+F9".into(),
@@ -252,6 +257,7 @@ impl Settings {
             })
             || self.width.is_some() != self.height.is_some()
             || self.output.as_os_str().is_empty()
+            || self.app.as_deref().is_some_and(str::is_empty)
             || (self.audio
                 && monitor_audio_mode(self)
                 && (self.audio_source.trim().is_empty() || self.audio_source.contains('\0')))
@@ -1531,6 +1537,7 @@ fn writer(
                 (previous, titles) = (None, None);
                 *shared.warning.lock().unwrap() =
                     Some("Capture size changed; new replays start from here.".into());
+                settle(&receiver, &mut video, shared)?;
                 None
             }
             End::SoundChanged(reason) => {
@@ -1594,6 +1601,33 @@ fn first_format(
         }
     }
     Ok(None)
+}
+
+/// Wait until the picture keeps its size. A window that is dragged larger changes it with every
+/// picture, and each size needs an encoder of its own.
+fn settle(
+    receiver: &mpsc::Receiver<FrameMessage>,
+    video: &mut Video,
+    shared: &Shared,
+) -> io::Result<()> {
+    let mut until = Instant::now() + SETTLE;
+    while !shared.stop.load(Ordering::Relaxed) {
+        match receiver.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(FrameMessage::Format(next)) => {
+                note_format(next, shared)?;
+                video.format = Some(next);
+                video.last_frame = None;
+                until = Instant::now() + SETTLE;
+            }
+            Ok(FrameMessage::Frame(_, frame)) => {
+                shared.queued.release();
+                video.last_frame = Some(Arc::new(frame));
+            }
+            // The encoder loop notices the end by itself.
+            Ok(FrameMessage::Stop) | Err(_) => break,
+        }
+    }
+    Ok(())
 }
 
 fn note_format(format: Format, shared: &Shared) -> io::Result<()> {
@@ -1963,6 +1997,7 @@ impl FfmpegRecorder {
             .then(|| windows::allow_borderless().err())
             .flatten();
         let border = !settings.hide_border || refused.is_some();
+        let app = settings.app.clone();
         let warn = |shared: &Shared, reason: String| {
             *shared.warning.lock().unwrap() = Some(format!(
                 "Recording with the yellow border, because {reason}"
@@ -1976,7 +2011,7 @@ impl FfmpegRecorder {
                     warn(&shared, reason);
                 }
             };
-            windows::capture_primary(fps, border, kept, sender, queued, stop)
+            windows::capture(fps, app.as_deref(), border, kept, sender, queued, stop)
         })?;
         if let Some(reason) = refused {
             warn(&recorder.shared, reason);
@@ -2039,6 +2074,7 @@ impl FfmpegRecorder {
                 settings.width,
                 settings.height,
                 settings.encoder.clone(),
+                settings.app.clone(),
             )
         };
         let old = buffer.report.clone();
@@ -3908,6 +3944,70 @@ pub(crate) mod tests {
         resize.store(true, Ordering::Relaxed);
         // Until the new size has a finished segment, saving still returns the old replay.
         wait_width("480");
+        recorder.stop();
+    }
+
+    #[test]
+    fn a_window_that_is_being_resized_gets_one_encoder_at_the_end() {
+        let buffer = scratch_dir("drag");
+        let settings = Settings {
+            output: buffer.0.join("clips"),
+            duration: 8,
+            fps: 30,
+            encoder: "Software".into(),
+            audio: false,
+            ..Settings::default()
+        };
+        fs::create_dir(&settings.output).unwrap();
+        let mut recorder = FfmpegRecorder::start_in(
+            settings,
+            buffer.0.clone(),
+            |sender, stop, _, fps, queued| {
+                let began = Instant::now();
+                let mut sent = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    // Three seconds of one size, then two seconds of dragging, odd sizes too.
+                    let dragged = began.elapsed().as_secs_f64().clamp(3.0, 5.0) - 3.0;
+                    let width = 320 + (dragged * 50.0) as u32;
+                    let format = Format {
+                        width,
+                        height: 180,
+                        pixel: "bgr0",
+                    };
+                    // As both systems do it: a size that finds no room is sent again.
+                    if width != sent && sender.try_send(FrameMessage::Format(format)).is_ok() {
+                        sent = width;
+                    }
+                    if width == sent && queued.claim(format.size()) {
+                        let frame = vec![90; format.size()];
+                        let _ = sender.try_send(FrameMessage::Frame(Instant::now(), frame.into()));
+                    }
+                    std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(fps)));
+                }
+                Ok(())
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let clip = loop {
+            assert_eq!(recorder.error.lock().unwrap().clone(), None);
+            assert!(Instant::now() < deadline, "no clip in the last size");
+            std::thread::sleep(Duration::from_millis(100));
+            let report = recorder.report();
+            if report.series > 0 && report.format.is_some_and(|format| format.width == 420) {
+                let clip = recorder.snapshot().unwrap().save().unwrap();
+                let size = Command::new("ffprobe")
+                    .args(["-v", "error", "-show_entries", "stream=width", "-of"])
+                    .args(["csv=p=0"])
+                    .arg(&clip)
+                    .output()
+                    .unwrap();
+                if String::from_utf8_lossy(&size.stdout).trim() == "420" {
+                    break clip;
+                }
+            }
+        };
+        assert_plays(&clip);
+        assert_eq!(recorder.report().series, 1, "one new encoder for the drag");
         recorder.stop();
     }
 

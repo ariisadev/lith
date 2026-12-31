@@ -48,6 +48,63 @@ impl std::fmt::Display for Encoder {
     }
 }
 
+/// What can be recorded on Windows: the main screen, or the window of one program.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Source {
+    pub app: Option<String>,
+    title: String,
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(app) = &self.app else {
+            return f.write_str("Main display");
+        };
+        // The program comes first, because long titles are cut.
+        match self.title.is_empty() {
+            true => write!(f, "{app}, not open now"),
+            false => write!(f, "{app} · {}", self.title),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn sources() -> Result<Vec<Source>, String> {
+    let apps = shared::capture::windows::apps().map_err(|error| error.to_string())?;
+    let screen = Source {
+        app: None,
+        title: String::new(),
+    };
+    let apps = apps.into_iter().map(|(app, title)| Source {
+        app: Some(app),
+        title,
+    });
+    Ok(std::iter::once(screen).chain(apps).collect())
+}
+
+/// Make sure that a program is in the list, even if it has no window now.
+#[cfg(windows)]
+pub fn keep_source(sources: &mut Vec<Source>, app: &str) {
+    if !sources.iter().any(|source| source.is(Some(app))) {
+        sources.push(Source {
+            app: Some(app.to_owned()),
+            title: String::new(),
+        });
+    }
+}
+
+#[cfg(windows)]
+impl Source {
+    fn is(&self, app: Option<&str>) -> bool {
+        match (self.app.as_deref(), app) {
+            (Some(own), Some(app)) => own.eq_ignore_ascii_case(app),
+            (own, app) => own == app,
+        }
+    }
+}
+
 /// A stored value with the words shown for it.
 #[derive(Debug, Clone, PartialEq)]
 struct Choice {
@@ -213,12 +270,17 @@ impl App {
         .into()
     }
 
-    /// The screen being recorded, with a way to pick another where the desktop remembers one.
+    /// What is recorded, with a way to pick something else.
     fn capture_source(&self) -> Element<'_, Message> {
         #[cfg(windows)]
-        return style::note("Main display").into();
+        return devices(
+            &self.sources,
+            |source| source.is(self.form.app.as_deref()),
+            Message::Source,
+            Message::RefreshSources,
+        );
         #[cfg(unix)]
-        style::action("Choose another screen", style::secondary)
+        style::action("Choose something else", style::secondary)
             .on_press(Message::ForgetScreen)
             .into()
     }
@@ -274,11 +336,11 @@ impl App {
                 wide,
             ),
             style::setting(
-                "Screen",
+                "What to record",
                 if cfg!(windows) {
-                    "Lith records your main display."
+                    "Your main display, or one app's window. When that app is closed, recording stops; Lith never records the display instead."
                 } else {
-                    "Your desktop asks once which screen to share, and Lith remembers it."
+                    "Your desktop asks once which screen or window to share, and Lith remembers it."
                 },
                 self.capture_source(),
                 wide,
@@ -861,6 +923,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_closed_app_stays_chosen_and_never_becomes_the_display() {
+        let display = Source {
+            app: None,
+            title: String::new(),
+        };
+        let mut sources = vec![display.clone()];
+        keep_source(&mut sources, "game.exe");
+        keep_source(&mut sources, "GAME.exe");
+        let chosen: Vec<_> = sources
+            .iter()
+            .filter(|source| source.is(Some("Game.exe")))
+            .collect();
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].to_string(), "game.exe, not open now");
+        assert!(!display.is(Some("game.exe")) && display.is(None));
+        assert_eq!(display.to_string(), "Main display");
+    }
 
     #[test]
     fn history_is_limited_only_beyond_the_buffer_budget() {
