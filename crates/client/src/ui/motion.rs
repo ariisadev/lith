@@ -17,11 +17,21 @@ pub const QUICK: f32 = 42.0;
 /// Response of things that travel, such as panels: settled in about 240 ms.
 pub const SMOOTH: f32 = 25.0;
 
-/// Whether everything takes its final place at once.
+/// Whether everything takes its final place at once, by Lith's own setting.
 static STILL: AtomicBool = AtomicBool::new(false);
+/// The same, by the system's setting.
+static SYSTEM_STILL: AtomicBool = AtomicBool::new(false);
 
 pub fn set_still(still: bool) {
     STILL.store(still, Ordering::Relaxed);
+}
+
+pub fn set_system_still(still: bool) {
+    SYSTEM_STILL.store(still, Ordering::Relaxed);
+}
+
+fn still() -> bool {
+    STILL.load(Ordering::Relaxed) || SYSTEM_STILL.load(Ordering::Relaxed)
 }
 
 /// A critically damped spring: it can be sent elsewhere at any time and keeps its speed.
@@ -44,7 +54,7 @@ impl Glide {
     pub fn toward(&mut self, target: f32, response: f32, now: Instant) -> bool {
         let offset = self.value - target;
         // Close enough that no pixel or shade would change any more.
-        if STILL.load(Ordering::Relaxed) || offset.abs() < 0.002 && self.velocity.abs() < 0.05 {
+        if still() || offset.abs() < 0.002 && self.velocity.abs() < 0.05 {
             *self = Self::new(target);
             return false;
         }

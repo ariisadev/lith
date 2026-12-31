@@ -62,6 +62,10 @@ pub fn run(
                     window,
                     scan,
                     iced::system::theme().map(Message::SystemTheme),
+                    Task::future(async {
+                        motion::set_system_still(crate::desktop::reduced_motion().await);
+                    })
+                    .discard(),
                 ]),
             )
         },

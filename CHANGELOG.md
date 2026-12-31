@@ -20,6 +20,7 @@
 
 ### Changed
 
+- Lith keeps still if Windows or the Linux desktop is set to show fewer animations. **Reduce motion** does the same for Lith alone.
 - On Linux, recording at 4K takes about a quarter of the processor time it took, because pictures are handed to FFmpeg instead of being copied.
 - 8K screens are recorded at half their size. Every frame is kept, where most were lost before.
 - The tray says when Lith is closing and still finishes your recordings.
