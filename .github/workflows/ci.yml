@@ -23,11 +23,13 @@ jobs:
       - run: cargo build --locked --release -p lith-client
       - name: Report Linux runtime requirements
         run: |
-          required=$(objdump -T target/release/lith-client | sed -n 's/.*GLIBC_\([0-9.]*\).*/\1/p' | sort -Vu | tail -n 1)
+          # Weak symbols (a "w") are used if they exist and are not needed to start.
+          required=$(objdump -T target/release/lith-client | grep -v ' w ' | sed -n 's/.*GLIBC_\([0-9.]*\).*/\1/p' | sort -Vu | tail -n 1)
           echo "Highest required glibc symbol: $required"
           ldd target/release/lith-client
       - run: packaging/package-linux.sh
       - run: packaging/test-linux.sh
+      - run: packaging/test-linux-oldest.sh
       - run: packaging/test-ffmpeg-source.sh
       - run: cd target && sha256sum lith-linux-*.tar.gz > SHA256SUMS-linux.txt
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
