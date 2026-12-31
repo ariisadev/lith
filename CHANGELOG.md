@@ -8,12 +8,16 @@
 - Windows can open Lith at login, in the tray and without a window. It is off until you turn it on in Settings.
 - Screens wider than 4096 pixels are recorded in full size, in HEVC, if the graphics card can do that. Otherwise the picture is made to fit, as before.
 - Experimental: AMD (AMF) and Intel (Quick Sync) graphics cards can be chosen on Windows. **Automatic** does not use them yet.
+- Settings let you choose H.264 or HEVC, apart from the encoder. They show what this PC can do, and which encoder and format are in use. AV1 is listed with the reason that it is not possible yet.
 - `lith-client --check` lists every encoder and the largest screen it takes.
 - Studio exports in other shapes: 9:16, 1:1 and 16:9, filled with zoom and position or fitted over black or a blurred copy of the picture, in a chosen size and quality. A project that uses a shape cannot be opened by an older Lith.
 - A running Studio export can be cancelled, and a failed one says what FFmpeg reported. It keeps running when another clip is opened, and quitting asks before stopping it.
 - Tray icon on Windows: closing the window keeps instant replay running, starting Lith again brings the window back, and the menu saves, records and quits.
+- Settings open a folder window on Windows as well, open the clip folder in the file manager, and refuse a folder that Lith cannot write to.
 - Notifications on Windows when a replay is saved, and when recording stops while the window is closed.
+- Windows: the yellow border around the recorded screen can be hidden under Recording. It is off until you turn it on, needs Windows 11, and Windows may ask for permission.
 - Settings show Lith's version and can look for a newer stable or alpha version. Lith asks GitHub only when you press the button, and you download it yourself.
+- Record one window instead of the whole screen. On Windows an app is chosen under Recording, on Linux the desktop offers its windows. When that window is closed, recording stops and never goes on with the screen.
 - Search the library by name, game and date words such as "yesterday", "march" or "2026-12-30", and show only clips of today, this week or this month.
 - While choosing several clips, the arrow keys move between them and Space marks one.
 - An option on the Games page turns instant replay on when a Steam game starts, and off again when it ends. It is off until you turn it on, games can be left out, and it does not turn replay back on after you turned it off.
@@ -21,15 +25,20 @@
 ### Changed
 
 - Lith keeps still if Windows or the Linux desktop is set to show fewer animations. **Reduce motion** does the same for Lith alone.
+- Windows: Diagnostics shows how many channels the recorded playback device has.
 - On Linux, recording at 4K takes about a quarter of the processor time it took, because pictures are handed to FFmpeg instead of being copied.
+- New installations sort new clips by the Steam game that is running. It stays off for everybody who already has settings, unless they turned it on.
 - 8K screens are recorded at half their size. Every frame is kept, where most were lost before.
+- The usual clip folder is made when Lith opens, not with the first clip.
 - The tray says when Lith is closing and still finishes your recordings.
+- When the recorded picture changes its size, Lith waits until the size stays the same for 0.3 seconds. A window that is dragged larger no longer starts an encoder for every step.
 - Thumbnails are kept on disk, up to 256 MB, so they show at once after a restart.
 
 ### Fixed
 
 - Names in the sidebar stay readable while the highlight moves past them.
 - Opening and leaving Studio moves the page to its new place instead of jumping there.
+- Windows: on devices with four channels, the two rear speakers were recorded in the middle instead of on their own sides.
 - Tab scrolls to the control it moves to, and pick lists, sliders, app checkboxes and game cards work by keyboard.
 - The focus ring shows on the Overview panel and the bars over the page.
 - A long clip name no longer squeezes Export out of Studio's header.

@@ -165,7 +165,7 @@ You can close the window while you play. Lith keeps running in the tray; right-c
 - **Instant replay:** save the last 2 seconds to 10 minutes. High quality settings can shorten the longest replays.
 - **Continuous recording:** record a whole session while instant replay keeps running.
 - **Sound your way:** desktop audio and your microphone, mixed or as separate tracks. On Linux you can record only the applications you choose.
-- **Graphics card encoding:** VAAPI or NVENC on Linux and NVENC on Windows when available, the processor otherwise. Screens wider than 4096 pixels are recorded in HEVC if the card can do that.
+- **Graphics card encoding:** VAAPI or NVENC on Linux and NVENC on Windows when available, the processor otherwise. H.264 by default, HEVC if you choose it and the card can do it, and for screens wider than 4096 pixels.
 - **Safe footage:** Lith restarts a failed encoder, keeps your footage when the disk is full, and turns a recording that a crash interrupted into a clip.
 
 ### Clips
@@ -283,7 +283,7 @@ Some Linux desktops do not let applications register global shortcuts. Add short
 
 Known limits:
 
-- Lith records one screen at a time.
+- Lith records one screen or one window at a time. On Windows the screen is the main one.
 - Clip lengths are approximate, because footage is stored in pieces of about two seconds.
 - There is no live microphone level meter.
 

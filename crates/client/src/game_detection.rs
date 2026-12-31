@@ -1,4 +1,4 @@
-//! Opt-in local Steam game identification. Steam library discovery uses standard install roots;
+//! Local Steam game identification. Steam library discovery uses standard install roots;
 //! Proton matching is a working-directory heuristic for recognizable Wine processes.
 
 use std::collections::BTreeMap;

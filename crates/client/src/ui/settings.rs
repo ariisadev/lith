@@ -14,37 +14,79 @@ const NOTES: usize = 1200;
 const LENGTHS: &[&str] = &["15", "30", "60", "120", "300", "600"];
 const RESOLUTIONS: &[&str] = &["Source", "2560x1440", "1920x1080", "1280x720"];
 
-/// An encoder's stored name, shown in words.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Encoder(&'static str);
-
-const ENCODERS: &[Encoder] = if cfg!(windows) {
-    &[
-        Encoder("Auto"),
-        Encoder("NVENC"),
-        Encoder("AMF"),
-        Encoder("QSV"),
-        Encoder("Software"),
-    ]
+const ENCODERS: &[&str] = if cfg!(windows) {
+    &["Auto", "NVENC", "AMF", "QSV", "Software"]
 } else {
-    &[
-        Encoder("Auto"),
-        Encoder("VAAPI"),
-        Encoder("NVENC"),
-        Encoder("Software"),
-    ]
+    &["Auto", "VAAPI", "NVENC", "Software"]
 };
+/// AV1 is listed to say why it is missing.
+const CODECS: &[&str] = &["Auto", "H264", "HEVC", "AV1"];
 
-impl std::fmt::Display for Encoder {
+fn encoder_words(name: &str) -> &str {
+    match name {
+        "VAAPI" => "AMD or Intel graphics (VAAPI)",
+        "NVENC" => "NVIDIA graphics (NVENC)",
+        "AMF" => "AMD graphics (experimental)",
+        "QSV" => "Intel graphics (experimental)",
+        "Software" => "Processor",
+        _ => "Automatic",
+    }
+}
+
+/// What can be recorded on Windows: the main screen, or the window of one program.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Source {
+    pub app: Option<String>,
+    title: String,
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for Source {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self.0 {
-            "VAAPI" => "AMD or Intel graphics (VAAPI)",
-            "NVENC" => "NVIDIA graphics (NVENC)",
-            "AMF" => "AMD graphics (experimental)",
-            "QSV" => "Intel graphics (experimental)",
-            "Software" => "Processor",
-            _ => "Automatic",
-        })
+        let Some(app) = &self.app else {
+            return f.write_str("Main display");
+        };
+        // The program comes first, because long titles are cut.
+        match self.title.is_empty() {
+            true => write!(f, "{app}, not open now"),
+            false => write!(f, "{app} · {}", self.title),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn sources() -> Result<Vec<Source>, String> {
+    let apps = shared::capture::windows::apps().map_err(|error| error.to_string())?;
+    let screen = Source {
+        app: None,
+        title: String::new(),
+    };
+    let apps = apps.into_iter().map(|(app, title)| Source {
+        app: Some(app),
+        title,
+    });
+    Ok(std::iter::once(screen).chain(apps).collect())
+}
+
+/// Make sure that a program is in the list, even if it has no window now.
+#[cfg(windows)]
+pub fn keep_source(sources: &mut Vec<Source>, app: &str) {
+    if !sources.iter().any(|source| source.is(Some(app))) {
+        sources.push(Source {
+            app: Some(app.to_owned()),
+            title: String::new(),
+        });
+    }
+}
+
+#[cfg(windows)]
+impl Source {
+    fn is(&self, app: Option<&str>) -> bool {
+        match (self.app.as_deref(), app) {
+            (Some(own), Some(app)) => own.eq_ignore_ascii_case(app),
+            (own, app) => own == app,
+        }
     }
 }
 
@@ -141,24 +183,20 @@ impl App {
             .into()
     }
 
-    /// The clip folder, with the desktop's own window to choose it where there is one.
+    /// The clip folder, with the desktop's own windows to choose it and to look into it.
     fn folder_field(&self) -> Element<'_, Message> {
         let field = self.field("Folder path", &self.form.output, Field::Output);
-        #[cfg(target_os = "linux")]
-        return row![
+        column![
             field,
-            style::icon_button(
-                style::FOLDER,
-                "Choose a folder",
-                style::body,
-                Some(Message::PickFolder)
-            )
+            row![
+                style::action("Choose…", style::secondary).on_press(Message::PickFolder),
+                style::action("Open folder", style::secondary)
+                    .on_press(Message::Open(self.prefs.settings.output.clone())),
+            ]
+            .spacing(style::NEAR),
         ]
-        .spacing(4)
-        .align_y(Alignment::Center)
-        .into();
-        #[cfg(not(target_os = "linux"))]
-        field
+        .spacing(style::NEAR)
+        .into()
     }
 
     /// Shown while a page holds changes that are not saved yet, and shortly after they are.
@@ -217,12 +255,17 @@ impl App {
         .into()
     }
 
-    /// The screen being recorded, with a way to pick another where the desktop remembers one.
+    /// What is recorded, with a way to pick something else.
     fn capture_source(&self) -> Element<'_, Message> {
         #[cfg(windows)]
-        return style::note("Main display").into();
+        return devices(
+            &self.sources,
+            |source| source.is(self.form.app.as_deref()),
+            Message::Source,
+            Message::RefreshSources,
+        );
         #[cfg(unix)]
-        style::action("Choose another screen", style::secondary)
+        style::action("Choose something else", style::secondary)
             .on_press(Message::ForgetScreen)
             .into()
     }
@@ -278,16 +321,25 @@ impl App {
                 wide,
             ),
             style::setting(
-                "Screen",
+                "What to record",
                 if cfg!(windows) {
-                    "Lith records your main display."
+                    "Your main display, or one app's window. When that app is closed, recording stops; Lith never records the display instead."
                 } else {
-                    "Your desktop asks once which screen to share, and Lith remembers it."
+                    "Your desktop asks once which screen or window to share, and Lith remembers it."
                 },
                 self.capture_source(),
                 wide,
             ),
         ];
+
+        #[cfg(windows)]
+        let replay = replay.into_iter().chain([style::switch(
+            "Hide the yellow border",
+            "Windows draws it around what is being recorded, and may ask whether Lith may hide it. \
+             The tray icon and this window still show when Lith records.",
+            form.hide_border,
+            Message::HideBorder,
+        )]);
 
         let mut sound = vec![style::switch(
             "Record desktop sound",
@@ -377,6 +429,21 @@ impl App {
             .on_press(Message::Advanced(!self.advanced)),
         );
         if self.advanced {
+            let can = |name: &str| {
+                let able = self.able.as_deref()?;
+                able.iter().find(|able| able.0 == name).map(|able| able.1)
+            };
+            let no_hevc = self.able.is_some() && can(&form.encoder) != Some(true);
+            let codec_hint = if no_hevc {
+                "Automatic uses H.264, which plays everywhere. HEVC needs a graphics card that can record it, and the encoder chosen above cannot. AV1 does not fit the way Lith keeps footage safe from a crash."
+            } else {
+                "Automatic uses H.264, which plays everywhere, and HEVC only for screens above 4096 pixels. HEVC looks better at the same size, but some players and browsers cannot open it. AV1 does not fit the way Lith keeps footage safe from a crash."
+            };
+            let codec_hint = if self.shown.encoder.is_empty() {
+                codec_hint.to_owned()
+            } else {
+                format!("In use: {}. {codec_hint}", self.shown.encoder)
+            };
             let video = [
                 style::setting(
                     "Record with",
@@ -385,20 +452,41 @@ impl App {
                     } else {
                         "Automatic uses your graphics card when it can, which costs games the least."
                     },
-                    style::select(
+                    choice(
                         ENCODERS,
-                        ENCODERS
-                            .iter()
-                            .find(|encoder| encoder.0 == form.encoder)
-                            .copied(),
-                        |encoder: Encoder| Message::Field(Field::Encoder, encoder.0.into()),
-                    )
-                    .width(Length::Fill),
+                        &form.encoder,
+                        |name| {
+                            let words = encoder_words(name);
+                            if self.able.is_some() && can(name).is_none() {
+                                format!("{words} · not found here")
+                            } else {
+                                words.into()
+                            }
+                        },
+                        Field::Encoder,
+                    ),
+                    wide,
+                ),
+                style::setting(
+                    "Video format",
+                    codec_hint,
+                    choice(
+                        CODECS,
+                        &form.codec,
+                        |codec| match codec {
+                            "Auto" => "Automatic".into(),
+                            "H264" => "H.264".into(),
+                            "HEVC" if no_hevc => "HEVC (H.265) · not available".into(),
+                            "HEVC" => "HEVC (H.265)".into(),
+                            _ => format!("{codec} · not available"),
+                        },
+                        Field::Codec,
+                    ),
                     wide,
                 ),
                 style::setting(
                     "Resolution",
-                    "A smaller picture makes smaller files. Screens above 4096 pixels are recorded in HEVC, which some players cannot open. Without a graphics card that can do it, the picture is made smaller.",
+                    "A smaller picture makes smaller files. Screens above 4096 pixels are recorded in HEVC. If that is not possible or not wanted, the picture is made smaller.",
                     choice(
                         RESOLUTIONS,
                         &form.resolution,
@@ -856,6 +944,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_closed_app_stays_chosen_and_never_becomes_the_display() {
+        let display = Source {
+            app: None,
+            title: String::new(),
+        };
+        let mut sources = vec![display.clone()];
+        keep_source(&mut sources, "game.exe");
+        keep_source(&mut sources, "GAME.exe");
+        let chosen: Vec<_> = sources
+            .iter()
+            .filter(|source| source.is(Some("Game.exe")))
+            .collect();
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].to_string(), "game.exe, not open now");
+        assert!(!display.is(Some("game.exe")) && display.is(None));
+        assert_eq!(display.to_string(), "Main display");
+    }
 
     #[test]
     fn history_is_limited_only_beyond_the_buffer_budget() {
