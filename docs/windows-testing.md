@@ -108,6 +108,12 @@ Set **Speakers or headphones** to **Default playback device** and the microphone
 - [ ] Unplug and replug the microphone. Talk for 20 seconds and save. **Expected:** replay stays on and the voice is back.
 - [ ] Unplug and replug it five times within a minute, then save. **Expected:** replay stays on, and the clip also has footage from before.
 
+### Video format
+
+- [ ] Open Settings, **Advanced**. After a moment, **Record with** and **Video format** mark what this PC cannot do. Compare that with your graphics card.
+- [ ] Choose HEVC, save, start instant replay and save a clip. **In use** under **Video format** and **Encoder** in Diagnostics name HEVC, and the clip plays in Lith.
+- [ ] Choose **Processor** with HEVC. Lith says that it uses H.264, and the clip plays.
+
 ### Continuous recording
 
 - [ ] Press **Record everything**, leave it for 10 minutes, then stop. **Expected:** one clip of about 10 minutes that plays to the end, with sound still in sync.

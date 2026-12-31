@@ -8,6 +8,7 @@
 - Windows can open Lith at login, in the tray and without a window. It is off until you turn it on in Settings.
 - Screens wider than 4096 pixels are recorded in full size, in HEVC, if the graphics card can do that. Otherwise the picture is made to fit, as before.
 - Experimental: AMD (AMF) and Intel (Quick Sync) graphics cards can be chosen on Windows. **Automatic** does not use them yet.
+- Settings let you choose H.264 or HEVC, apart from the encoder. They show what this PC can do, and which encoder and format are in use. AV1 is listed with the reason that it is not possible yet.
 - `lith-client --check` lists every encoder and the largest screen it takes.
 - Studio exports in other shapes: 9:16, 1:1 and 16:9, filled with zoom and position or fitted over black or a blurred copy of the picture, in a chosen size and quality. A project that uses a shape cannot be opened by an older Lith.
 - A running Studio export can be cancelled, and a failed one says what FFmpeg reported. It keeps running when another clip is opened, and quitting asks before stopping it.
