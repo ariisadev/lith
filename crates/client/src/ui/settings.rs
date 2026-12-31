@@ -857,7 +857,7 @@ impl App {
             ),
             style::switch(
                 "Reduce motion",
-                "Keeps the recording light steady instead of blinking.",
+                "Nothing slides or blinks. Lith also does this if your system asked for less motion when it started.",
                 form.reduce_motion,
                 Message::ReduceMotion,
             ),

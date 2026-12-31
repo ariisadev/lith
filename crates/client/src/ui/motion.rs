@@ -17,11 +17,21 @@ pub const QUICK: f32 = 42.0;
 /// Response of things that travel, such as panels: settled in about 240 ms.
 pub const SMOOTH: f32 = 25.0;
 
-/// Whether everything takes its final place at once.
+/// Whether everything takes its final place at once, by Lith's own setting.
 static STILL: AtomicBool = AtomicBool::new(false);
+/// The same, by the system's setting.
+static SYSTEM_STILL: AtomicBool = AtomicBool::new(false);
 
 pub fn set_still(still: bool) {
     STILL.store(still, Ordering::Relaxed);
+}
+
+pub fn set_system_still(still: bool) {
+    SYSTEM_STILL.store(still, Ordering::Relaxed);
+}
+
+fn still() -> bool {
+    STILL.load(Ordering::Relaxed) || SYSTEM_STILL.load(Ordering::Relaxed)
 }
 
 /// A critically damped spring: it can be sent elsewhere at any time and keeps its speed.
@@ -44,7 +54,7 @@ impl Glide {
     pub fn toward(&mut self, target: f32, response: f32, now: Instant) -> bool {
         let offset = self.value - target;
         // Close enough that no pixel or shade would change any more.
-        if STILL.load(Ordering::Relaxed) || offset.abs() < 0.002 && self.velocity.abs() < 0.05 {
+        if still() || offset.abs() < 0.002 && self.velocity.abs() < 0.05 {
             *self = Self::new(target);
             return false;
         }
@@ -77,6 +87,8 @@ pub struct Slide<'a> {
     from: Vector,
     key: u64,
     shown: bool,
+    /// Whether a new key turns the way around where the content is, instead of starting anew.
+    turns: bool,
 }
 
 struct SlideState {
@@ -95,6 +107,19 @@ pub fn slide<'a>(
         from,
         key,
         shown,
+        turns: false,
+    })
+}
+
+/// Content whose layout just moved by `-shift` glides there from where it was. The opposite
+/// shift turns it around, and none leaves it at rest.
+pub fn shifted<'a>(content: impl Into<Element<'a, Message>>, shift: f32) -> Element<'a, Message> {
+    Element::new(Slide {
+        content: content.into(),
+        from: Vector::new(shift, 0.0),
+        key: shift.to_bits().into(),
+        shown: true,
+        turns: true,
     })
 }
 
@@ -106,7 +131,7 @@ impl Widget<Message, Theme, Renderer> for Slide<'_> {
     fn state(&self) -> tree::State {
         tree::State::new(SlideState {
             key: self.key,
-            away: Glide::new(1.0),
+            away: Glide::new(if self.from == Vector::ZERO { 0.0 } else { 1.0 }),
         })
     }
 
@@ -118,7 +143,11 @@ impl Widget<Message, Theme, Renderer> for Slide<'_> {
         let state = tree.state.downcast_mut::<SlideState>();
         if state.key != self.key {
             state.key = self.key;
-            state.away = Glide::new(1.0);
+            state.away = Glide::new(if self.turns {
+                1.0 - state.away.value
+            } else {
+                1.0
+            });
         }
         tree.diff_children(std::slice::from_ref(&self.content));
     }
@@ -210,9 +239,12 @@ impl Widget<Message, Theme, Renderer> for Slide<'_> {
             draw(renderer, viewport);
         } else {
             let shift = self.from * away;
-            // What is about to come into view is drawn as well.
-            let viewport = *viewport - shift;
-            renderer.with_translation(shift, |renderer| draw(renderer, &viewport));
+            // What is about to come into view is drawn as well. A layer of its own covers what it
+            // passes over, including text.
+            let seen = *viewport - shift;
+            renderer.with_layer(*viewport, |renderer| {
+                renderer.with_translation(shift, |renderer| draw(renderer, &seen));
+            });
         }
     }
 
@@ -257,13 +289,12 @@ fn pill(frame: &mut Frame, area: Rectangle, color: Color) {
     frame.fill(&shape, color);
 }
 
-/// A pill behind one of several equal places. It slides when another one is chosen.
+/// A pill behind one of several equal places in a row. It slides when another one is chosen.
 pub struct Marker {
-    /// Offset of the marked place along the longer side.
+    /// Offset of the marked place from the left.
     pub at: f32,
     /// Size of one place.
     pub size: Size,
-    pub vertical: bool,
     pub color: fn(&Theme) -> Color,
 }
 
@@ -300,17 +331,126 @@ impl<M> canvas::Program<M> for Marker {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let at = state.0.map_or(self.at, |glide| glide.value);
-        let position = if self.vertical {
-            Point::new(0.0, at)
-        } else {
-            Point::new(at, 0.0)
-        };
         pill(
             &mut frame,
-            Rectangle::new(position, self.size),
+            Rectangle::new(Point::new(at, 0.0), self.size),
             (self.color)(theme),
         );
         vec![frame.into_geometry()]
+    }
+}
+
+/// A pill that slides over a list of equal places, like [`Marker`], and shows `content` where it
+/// is: the same list in the colours that are readable on it. So no label changes its colour before
+/// the pill is there or after it has left.
+pub struct Highlight<'a> {
+    pub(super) content: Element<'a, Message>,
+    /// Offset of the marked place from the top.
+    pub at: f32,
+    pub size: Size,
+    pub color: fn(&Theme) -> Color,
+    pub text_color: fn(&Theme) -> Color,
+}
+
+impl Highlight<'_> {
+    fn area(&self, tree: &Tree, bounds: Rectangle) -> Rectangle {
+        let at = tree.state.downcast_ref::<MarkerState>().0;
+        let at = at.map_or(self.at, |glide| glide.value);
+        Rectangle::new(bounds.position() + Vector::new(0.0, at), self.size)
+    }
+}
+
+impl Widget<Message, Theme, Renderer> for Highlight<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<MarkerState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(MarkerState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        _: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Renderer,
+        _: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _: &Rectangle,
+    ) {
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            let state = tree.state.downcast_mut::<MarkerState>();
+            let glide = state.0.get_or_insert(Glide::new(self.at));
+            if glide.toward(self.at, SMOOTH, *now) {
+                shell.request_redraw();
+            }
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _: &Rectangle,
+    ) {
+        let style = renderer::Style {
+            text_color: (self.text_color)(theme),
+        };
+        let area = self.area(tree, layout.bounds());
+        renderer.with_layer(area, |renderer| {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: area,
+                    border: iced::border::rounded(area.width.min(area.height) / 2.0),
+                    ..renderer::Quad::default()
+                },
+                (self.color)(theme),
+            );
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                &style,
+                layout,
+                cursor,
+                &area,
+            );
+        });
+    }
+}
+
+impl<'a> From<Highlight<'a>> for Element<'a, Message> {
+    fn from(highlight: Highlight<'a>) -> Self {
+        Element::new(highlight)
     }
 }
 
@@ -386,6 +526,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_shift_starts_where_the_content_was_and_turns_around_there() {
+        let place = |tree: &Tree, layout: f32, shift: f32| {
+            layout + shift * tree.state.downcast_ref::<SlideState>().away.value
+        };
+        let content = |shift| shifted(iced::widget::space(), shift);
+        let mut tree = Tree::new(content(0.0));
+        assert_eq!(place(&tree, 212.0, 0.0), 212.0);
+        tree.state.downcast_mut::<SlideState>().away = Glide::new(0.0);
+        // The layout jumps from 212 to 76, the picture does not.
+        tree.diff(content(136.0));
+        assert_eq!(place(&tree, 76.0, 136.0), 212.0);
+        // Back again while it is a quarter of the way from its goal.
+        tree.state.downcast_mut::<SlideState>().away = Glide::new(0.25);
+        tree.diff(content(-136.0));
+        assert_eq!(place(&tree, 212.0, -136.0), 76.0 + 34.0);
     }
 
     #[test]

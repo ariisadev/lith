@@ -510,7 +510,6 @@ pub fn segments<'a, T: PartialEq + 'a>(
             iced::widget::Canvas::new(Marker {
                 at: width * index as f32,
                 size: iced::Size::new(width, size.height),
-                vertical: false,
                 color: accent,
             })
             .width(size.width)
@@ -1179,16 +1178,12 @@ pub fn plain(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// Navigation items; the pill behind the current one is drawn separately so that it can slide.
+/// Navigation items; the pill on the current one is drawn over them so that it can slide.
 pub fn nav(theme: &Theme, status: button::Status, active: bool) -> button::Style {
     button::Style {
         background: (!active && pressed_or_hovered(status))
             .then(|| theme.palette().text.scale_alpha(0.07).into()),
-        text_color: if active {
-            on_container(theme)
-        } else {
-            theme.palette().text
-        },
+        text_color: theme.palette().text,
         border: shape(status),
         ..Default::default()
     }

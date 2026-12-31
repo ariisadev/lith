@@ -83,6 +83,49 @@ pub async fn notify(title: &str, body: &str) {
     }
 }
 
+/// Whether the system asks programs not to move things about.
+#[cfg(target_os = "linux")]
+pub async fn reduced_motion() -> bool {
+    let read = async {
+        let settings = ashpd::desktop::settings::Settings::new().await?;
+        // Newer portals have one setting for all desktops, GNOME has had its own for longer.
+        match settings
+            .read::<u32>("org.freedesktop.appearance", "reduced-motion")
+            .await
+        {
+            Ok(reduced) => Ok::<_, ashpd::Error>(reduced == 1),
+            Err(_) => settings
+                .read::<bool>("org.gnome.desktop.interface", "enable-animations")
+                .await
+                .map(|animations| !animations),
+        }
+    };
+    // A desktop that has neither does not ask for anything.
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), read).await,
+        Ok(Ok(true))
+    )
+}
+
+/// Whether the system asks programs not to move things about.
+#[cfg(windows)]
+pub async fn reduced_motion() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut animations: windows_sys::core::BOOL = 1;
+    // SAFETY: this action writes one BOOL to the given address.
+    let known = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&raw mut animations).cast(),
+            0,
+        )
+    };
+    known != 0 && animations == 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
     Video,

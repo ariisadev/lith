@@ -24,6 +24,7 @@
 
 ### Changed
 
+- Lith keeps still if Windows or the Linux desktop is set to show fewer animations. **Reduce motion** does the same for Lith alone.
 - Windows: Diagnostics shows how many channels the recorded playback device has.
 - On Linux, recording at 4K takes about a quarter of the processor time it took, because pictures are handed to FFmpeg instead of being copied.
 - New installations sort new clips by the Steam game that is running. It stays off for everybody who already has settings, unless they turned it on.
@@ -35,6 +36,8 @@
 
 ### Fixed
 
+- Names in the sidebar stay readable while the highlight moves past them.
+- Opening and leaving Studio moves the page to its new place instead of jumping there.
 - Windows: on devices with four channels, the two rear speakers were recorded in the middle instead of on their own sides.
 - Tab scrolls to the control it moves to, and pick lists, sliders, app checkboxes and game cards work by keyboard.
 - The focus ring shows on the Overview panel and the bars over the page.

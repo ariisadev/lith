@@ -62,6 +62,10 @@ pub fn run(
                     window,
                     scan,
                     iced::system::theme().map(Message::SystemTheme),
+                    Task::future(async {
+                        motion::set_system_still(crate::desktop::reduced_motion().await);
+                    })
+                    .discard(),
                 ]),
             )
         },
@@ -606,6 +610,8 @@ struct App {
     hovered: Option<PathBuf>,
     /// Counts opened pages, so that each one moves into place.
     pages: u64,
+    /// How far the page last moved because the sidebar changed its width.
+    shift: f32,
     bar: Bar,
     updates: Search,
     #[cfg(windows)]
@@ -683,6 +689,7 @@ impl App {
             loaded: Default::default(),
             hovered: None,
             pages: 0,
+            shift: 0.0,
             bar: Bar::Hidden,
             updates: Search {
                 channel: updates::Channel::installed(),
@@ -838,9 +845,15 @@ impl App {
         if self.tab == tab {
             return;
         }
+        let narrow = self.narrow();
         self.tab = tab;
         self.hovered = None;
         self.pages += 1;
+        match (narrow, self.narrow()) {
+            (false, true) => self.shift = SIDEBAR - RAIL,
+            (true, false) => self.shift = RAIL - SIDEBAR,
+            _ => {}
+        }
     }
 
     /// Clips that an action applies to: the marked ones, or the one that is open.
@@ -2006,7 +2019,7 @@ impl App {
             .height(Length::Fill)
             .clip(true)
             .style(style::sheet);
-        container(row![self.sidebar(), sheet])
+        container(row![self.sidebar(), motion::shifted(sheet, self.shift)])
             .padding(iced::Padding::new(FRAME).left(0.0))
             .style(style::recessed)
             .into()
@@ -2066,31 +2079,36 @@ impl App {
             .into()
     }
 
-    fn sidebar(&self) -> Element<'_, Message> {
+    fn sidebar<'a>(&'a self) -> Element<'a, Message> {
         let narrow = self.narrow();
         let logo = style::logo(NAV_ITEM, !narrow);
-        let items = column![
-            self.nav_item("Overview", style::OVERVIEW, Tab::Overview, "1"),
-            self.nav_item("Clips", style::CLIPS, Tab::Clips, "2"),
-            self.nav_item("Games", style::GAMES, Tab::Games, "3"),
-            space().height(NAV_ITEM / 2.0),
-            self.nav_item("Recording", style::RECORDING, Tab::Recording, "4"),
-            self.nav_item("Settings", style::SETTINGS, Tab::Settings, "5"),
-            self.nav_item("Diagnostics", style::DIAGNOSTICS, Tab::Diagnostics, "6"),
-        ]
-        .spacing(NAV_GAP);
+        let list =
+            |item: &dyn Fn(&'static str, &'static [u8], Tab, char) -> Element<'a, Message>| {
+                column![
+                    item("Overview", style::OVERVIEW, Tab::Overview, '1'),
+                    item("Clips", style::CLIPS, Tab::Clips, '2'),
+                    item("Games", style::GAMES, Tab::Games, '3'),
+                    space().height(NAV_ITEM / 2.0),
+                    item("Recording", style::RECORDING, Tab::Recording, '4'),
+                    item("Settings", style::SETTINGS, Tab::Settings, '5'),
+                    item("Diagnostics", style::DIAGNOSTICS, Tab::Diagnostics, '6'),
+                ]
+                .spacing(NAV_GAP)
+            };
+        let items = list(&|label, icon, tab, key| self.nav_item(label, icon, tab, key));
+        // The same list again, as it looks on the pill.
+        let marked = list(&|label, icon, _, _| nav_label(label, icon, narrow, style::on_container));
         let width = if narrow { RAIL } else { SIDEBAR } - 30.0;
-        let pill = iced::widget::Canvas::new(motion::Marker {
+        let pill = motion::Highlight {
+            content: marked.into(),
             at: nav_top(self.tab),
             size: Size::new(width, NAV_ITEM),
-            vertical: true,
             color: style::container_color,
-        })
-        .width(width);
+            text_color: style::on_container,
+        };
         container(column![
             container(logo).padding(iced::Padding::ZERO.bottom(26)),
-            // A stack is as large as its first layer.
-            stack![pill.height(nav_top(Tab::Diagnostics) + NAV_ITEM), items],
+            stack![items, pill],
             space().height(Length::Fill),
             self.export_card(),
             self.recorder_card(),
@@ -2236,33 +2254,17 @@ impl App {
         label: &'static str,
         icon: &'static [u8],
         tab: Tab,
-        key: &str,
+        key: char,
     ) -> Element<'_, Message> {
         // A clip open in Studio still belongs to the library.
         let active = self.tab == tab || (self.tab == Tab::Studio && tab == Tab::Clips);
-        let color = if active {
-            style::on_container
-        } else {
-            style::muted
-        };
         let narrow = self.narrow();
-        let mut content = row![style::icon(icon, 22.0, color)]
-            .spacing(14)
-            .align_y(Alignment::Center);
-        if !narrow {
-            content = content.push(text(label).font(style::MEDIUM));
-        }
-        let content = container(content).center_y(Length::Fill);
-        let button = controls::button(if narrow {
-            content.center_x(Length::Fill)
-        } else {
-            content
-        })
-        .padding([0, if narrow { 0 } else { 18 }])
-        .width(Length::Fill)
-        .height(NAV_ITEM)
-        .style(move |theme, status| style::nav(theme, status, active))
-        .on_press(Message::Navigate(tab));
+        let button = controls::button(nav_label(label, icon, narrow, style::muted))
+            .padding(0)
+            .width(Length::Fill)
+            .height(NAV_ITEM)
+            .style(move |theme, status| style::nav(theme, status, active))
+            .on_press(Message::Navigate(tab));
         if narrow {
             style::tip(
                 button,
@@ -2294,6 +2296,31 @@ impl App {
                     .unwrap_or(index)
             });
         clips.get(index).map(|clip| (index, clip.path.clone()))
+    }
+}
+
+/// The icon and name of a place in the sidebar.
+fn nav_label<'a>(
+    label: &'a str,
+    icon: &'static [u8],
+    narrow: bool,
+    color: fn(&iced::Theme) -> iced::Color,
+) -> Element<'a, Message> {
+    let mut content = row![style::icon(icon, 22.0, color)]
+        .spacing(14)
+        .align_y(Alignment::Center);
+    if !narrow {
+        content = content.push(text(label).font(style::MEDIUM));
+    }
+    let content = container(content)
+        .padding([0, if narrow { 0 } else { 18 }])
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .height(NAV_ITEM);
+    if narrow {
+        content.align_x(Alignment::Center).into()
+    } else {
+        content.into()
     }
 }
 
