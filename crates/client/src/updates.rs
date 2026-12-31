@@ -16,6 +16,18 @@ const PACKAGE: &str = if cfg!(windows) {
     "lith-linux-x86_64.tar.gz"
 };
 
+/// The file that updates this copy: the installer for a copy that it installed.
+fn package() -> &'static str {
+    let installed = cfg!(windows)
+        && std::env::current_exe()
+            .is_ok_and(|program| program.with_file_name("uninstall.exe").exists());
+    if installed {
+        "lith-windows-x64-setup.exe"
+    } else {
+        PACKAGE
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channel {
     Stable,
@@ -197,7 +209,7 @@ async fn fetch(address: &str) -> Result<String, String> {
 }
 
 pub async fn check(channel: Channel) -> Result<Found, String> {
-    choose(&fetch(RELEASES).await?, &installed(), channel, PACKAGE)
+    choose(&fetch(RELEASES).await?, &installed(), channel, package())
 }
 
 #[cfg(test)]

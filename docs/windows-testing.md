@@ -101,6 +101,14 @@ Pick an FPS with a frame counter. Use the same place or benchmark both times.
 - [ ] Press **Record everything**, wait 1 minute, then end `lith-client.exe` in Task Manager (**Details** tab, **End task**). Note whether `ffmpeg.exe` also goes away.
 - [ ] Open Lith. **Expected:** **Diagnostics** shows "Recovered" with a file name, and that clip plays up to nearly the moment you ended Lith.
 
+### Installer
+
+Quit Lith first. This does not touch the copy from the ZIP.
+
+- [ ] Run `lith-windows-x64-setup.exe` from the **lith-windows-x64-setup** artifact, and choose the desktop shortcut. **Expected:** Windows may warn about an unknown publisher but does not ask for an administrator, and Lith opens at the end.
+- [ ] Run it again while Lith is running. **Expected:** it asks you to quit Lith.
+- [ ] Turn on **Open Lith at login**, quit Lith and uninstall it under **Settings → Apps**. **Expected:** the program, both shortcuts and the login entry are gone. Your clips and settings are still there.
+
 ## Results
 
 | Test | Pass or fail | Notes |

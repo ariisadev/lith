@@ -147,7 +147,7 @@ pub fn media_spawn_error(executable: &str, error: io::Error) -> io::Error {
             error.kind(),
             if cfg!(windows) {
                 format!(
-                    "Could not find {executable}. FFmpeg comes with Lith, so extract the whole ZIP file again, or install FFmpeg and add it to PATH."
+                    "Could not find {executable}. FFmpeg comes with Lith, so extract the whole ZIP file or install Lith again, or install FFmpeg and add it to PATH."
                 )
             } else {
                 format!("Could not find {executable}. Install FFmpeg and add its binaries to PATH.")
