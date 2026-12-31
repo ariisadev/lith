@@ -2900,12 +2900,12 @@ mod tests {
             &flat,
         );
         let media = root.join("clip.mp4");
-        let mut command = Command::new("ffmpeg");
-        command.args(["-v", "error", "-display_rotation", "90", "-i"]);
-        command.arg(&flat).args(["-c", "copy"]).arg(&media);
-        let limit = std::time::Duration::from_secs(20);
-        let output = crate::platform::media_output(&mut command, limit).unwrap();
-        assert!(output.status.success(), "{output:?}");
+        // FFmpeg 5.1 cannot turn a file, so write the turn into the MP4's track header.
+        let mut bytes = fs::read(&flat).unwrap();
+        let header = bytes.windows(4).position(|name| name == b"tkhd").unwrap();
+        let turn = [0, -0x10000, 0, 0x10000, 0, 0, 0, 0, 0x4000_0000_i32];
+        bytes[header + 44..][..36].copy_from_slice(&turn.map(i32::to_be_bytes).concat());
+        fs::write(&media, bytes).unwrap();
         let video = probe_video(&media, &AtomicBool::new(false)).unwrap();
         assert_eq!((video.width, video.height), (180, 320));
 
