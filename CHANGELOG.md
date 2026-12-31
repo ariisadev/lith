@@ -20,6 +20,7 @@
 
 ### Changed
 
+- Windows: Diagnostics shows how many channels the recorded playback device has.
 - On Linux, recording at 4K takes about a quarter of the processor time it took, because pictures are handed to FFmpeg instead of being copied.
 - 8K screens are recorded at half their size. Every frame is kept, where most were lost before.
 - The tray says when Lith is closing and still finishes your recordings.
@@ -27,6 +28,7 @@
 
 ### Fixed
 
+- Windows: on devices with four channels, the two rear speakers were recorded in the middle instead of on their own sides.
 - Tab scrolls to the control it moves to, and pick lists, sliders, app checkboxes and game cards work by keyboard.
 - The focus ring shows on the Overview panel and the bars over the page.
 - A long clip name no longer squeezes Export out of Studio's header.
