@@ -461,10 +461,9 @@ fn spawn_encoder(
                 input.format,
                 "-ar",
                 &input.rate.to_string(),
-                "-ac",
-                &input.channels.to_string(),
-                "-i",
             ])
+            .args(channel_args(input.channels))
+            .arg("-i")
             .arg(&input.path);
         audio_indices.push(audio_indices.len() as u32 + 1);
     }
@@ -524,6 +523,15 @@ fn spawn_encoder(
         unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 1024 * 1024) };
     }
     Ok(child)
+}
+
+/// FFmpeg takes four channels for a centre and one rear speaker. Windows means two rear ones, which
+/// would otherwise end up in the middle of the clip.
+fn channel_args(channels: u16) -> [String; 2] {
+    match channels {
+        4 => ["-ch_layout".into(), "quad".into()],
+        _ => ["-ac".into(), channels.to_string()],
+    }
 }
 
 fn audio_output_args(
@@ -1282,8 +1290,16 @@ impl AudioInputs {
                     }
                 );
             }
+            // Surround and headphone effects show in the number of channels.
             #[cfg(not(target_os = "linux"))]
-            let _ = settings;
+            {
+                let _ = settings;
+                format!(
+                    "Desktop · {} ({} channels, {} Hz)",
+                    input.name, input.channels, input.rate
+                )
+            }
+            #[cfg(target_os = "linux")]
             format!("Desktop · {}", input.name)
         });
         let microphone = self
@@ -4014,6 +4030,45 @@ pub(crate) mod tests {
         recorder.stop();
         eprintln!("video cue {video:.3}s, audio cue {audio:.3}s");
         assert!((video - audio).abs() < 0.1, "video {video}, audio {audio}");
+    }
+
+    #[test]
+    fn every_speaker_stays_on_its_side_of_the_clip() {
+        // In the order Windows delivers them, with the side each one belongs to.
+        for sides in ["LR", "LRLR", "LRC-LR", "LRC-LRLR"] {
+            for (speaker, side) in sides.chars().enumerate() {
+                let sound: Vec<u8> = (0..4800)
+                    .flat_map(|time| {
+                        (0..sides.len()).map(move |channel| match channel == speaker {
+                            true => (time as f32 * 0.06).sin() / 2.0,
+                            false => 0.0,
+                        })
+                    })
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                let mut child = Command::new("ffmpeg")
+                    .args(["-v", "error", "-f", "f32le", "-ar", "48000"])
+                    .args(channel_args(sides.len() as u16))
+                    .args(["-i", "-", "-ac", "2", "-f", "f32le", "-"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut stdin = child.stdin.take().unwrap();
+                let writer = std::thread::spawn(move || stdin.write_all(&sound).unwrap());
+                let output = child.wait_with_output().unwrap();
+                writer.join().unwrap();
+                assert!(output.status.success());
+                let mut loudest = [0.0_f32; 2];
+                for (index, sample) in output.stdout.as_chunks::<4>().0.iter().enumerate() {
+                    let loud = &mut loudest[index % 2];
+                    *loud = loud.max(f32::from_le_bytes(*sample).abs());
+                }
+                let heard = loudest.map(|loud| loud > 0.1);
+                let expected = [matches!(side, 'L' | 'C'), matches!(side, 'R' | 'C')];
+                assert_eq!(heard, expected, "speaker {speaker} of {sides}");
+            }
+        }
     }
 
     #[test]

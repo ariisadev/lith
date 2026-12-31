@@ -12,6 +12,7 @@
 - Studio exports in other shapes: 9:16, 1:1 and 16:9, filled with zoom and position or fitted over black or a blurred copy of the picture, in a chosen size and quality. A project that uses a shape cannot be opened by an older Lith.
 - A running Studio export can be cancelled, and a failed one says what FFmpeg reported. It keeps running when another clip is opened, and quitting asks before stopping it.
 - Tray icon on Windows: closing the window keeps instant replay running, starting Lith again brings the window back, and the menu saves, records and quits.
+- Settings open a folder window on Windows as well, open the clip folder in the file manager, and refuse a folder that Lith cannot write to.
 - Notifications on Windows when a replay is saved, and when recording stops while the window is closed.
 - Windows: the yellow border around the recorded screen can be hidden under Recording. It is off until you turn it on, needs Windows 11, and Windows may ask for permission.
 - Settings show Lith's version and can look for a newer stable or alpha version. Lith asks GitHub only when you press the button, and you download it yourself.
@@ -21,13 +22,17 @@
 
 ### Changed
 
+- Windows: Diagnostics shows how many channels the recorded playback device has.
 - On Linux, recording at 4K takes about a quarter of the processor time it took, because pictures are handed to FFmpeg instead of being copied.
+- New installations sort new clips by the Steam game that is running. It stays off for everybody who already has settings, unless they turned it on.
 - 8K screens are recorded at half their size. Every frame is kept, where most were lost before.
+- The usual clip folder is made when Lith opens, not with the first clip.
 - The tray says when Lith is closing and still finishes your recordings.
 - Thumbnails are kept on disk, up to 256 MB, so they show at once after a restart.
 
 ### Fixed
 
+- Windows: on devices with four channels, the two rear speakers were recorded in the middle instead of on their own sides.
 - Tab scrolls to the control it moves to, and pick lists, sliders, app checkboxes and game cards work by keyboard.
 - The focus ring shows on the Overview panel and the bars over the page.
 - A long clip name no longer squeezes Export out of Studio's header.
