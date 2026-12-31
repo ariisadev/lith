@@ -257,13 +257,12 @@ fn pill(frame: &mut Frame, area: Rectangle, color: Color) {
     frame.fill(&shape, color);
 }
 
-/// A pill behind one of several equal places. It slides when another one is chosen.
+/// A pill behind one of several equal places in a row. It slides when another one is chosen.
 pub struct Marker {
-    /// Offset of the marked place along the longer side.
+    /// Offset of the marked place from the left.
     pub at: f32,
     /// Size of one place.
     pub size: Size,
-    pub vertical: bool,
     pub color: fn(&Theme) -> Color,
 }
 
@@ -300,17 +299,126 @@ impl<M> canvas::Program<M> for Marker {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let at = state.0.map_or(self.at, |glide| glide.value);
-        let position = if self.vertical {
-            Point::new(0.0, at)
-        } else {
-            Point::new(at, 0.0)
-        };
         pill(
             &mut frame,
-            Rectangle::new(position, self.size),
+            Rectangle::new(Point::new(at, 0.0), self.size),
             (self.color)(theme),
         );
         vec![frame.into_geometry()]
+    }
+}
+
+/// A pill that slides over a list of equal places, like [`Marker`], and shows `content` where it
+/// is: the same list in the colours that are readable on it. So no label changes its colour before
+/// the pill is there or after it has left.
+pub struct Highlight<'a> {
+    pub(super) content: Element<'a, Message>,
+    /// Offset of the marked place from the top.
+    pub at: f32,
+    pub size: Size,
+    pub color: fn(&Theme) -> Color,
+    pub text_color: fn(&Theme) -> Color,
+}
+
+impl Highlight<'_> {
+    fn area(&self, tree: &Tree, bounds: Rectangle) -> Rectangle {
+        let at = tree.state.downcast_ref::<MarkerState>().0;
+        let at = at.map_or(self.at, |glide| glide.value);
+        Rectangle::new(bounds.position() + Vector::new(0.0, at), self.size)
+    }
+}
+
+impl Widget<Message, Theme, Renderer> for Highlight<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<MarkerState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(MarkerState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        _: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Renderer,
+        _: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _: &Rectangle,
+    ) {
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            let state = tree.state.downcast_mut::<MarkerState>();
+            let glide = state.0.get_or_insert(Glide::new(self.at));
+            if glide.toward(self.at, SMOOTH, *now) {
+                shell.request_redraw();
+            }
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _: &Rectangle,
+    ) {
+        let style = renderer::Style {
+            text_color: (self.text_color)(theme),
+        };
+        let area = self.area(tree, layout.bounds());
+        renderer.with_layer(area, |renderer| {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: area,
+                    border: iced::border::rounded(area.width.min(area.height) / 2.0),
+                    ..renderer::Quad::default()
+                },
+                (self.color)(theme),
+            );
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                &style,
+                layout,
+                cursor,
+                &area,
+            );
+        });
+    }
+}
+
+impl<'a> From<Highlight<'a>> for Element<'a, Message> {
+    fn from(highlight: Highlight<'a>) -> Self {
+        Element::new(highlight)
     }
 }
 

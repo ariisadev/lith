@@ -27,6 +27,7 @@
 
 ### Fixed
 
+- Names in the sidebar stay readable while the highlight moves past them.
 - Tab scrolls to the control it moves to, and pick lists, sliders, app checkboxes and game cards work by keyboard.
 - The focus ring shows on the Overview panel and the bars over the page.
 - A long clip name no longer squeezes Export out of Studio's header.
