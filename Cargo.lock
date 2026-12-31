@@ -3509,6 +3509,7 @@ version = "0.1.0-alpha.1"
 name = "shared"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "windows 0.62.2",
  "windows-capture",
 ]
 

@@ -283,7 +283,7 @@ Some Linux desktops do not let applications register global shortcuts. Add short
 
 Known limits:
 
-- Lith records one screen at a time.
+- Lith records one screen or one window at a time. On Windows the screen is the main one.
 - Clip lengths are approximate, because footage is stored in pieces of about two seconds.
 - There is no live microphone level meter.
 
