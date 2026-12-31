@@ -61,6 +61,13 @@ Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
 
 ## The rest
 
+### Clip folder
+
+- [ ] Before the first recording, **Settings → Open folder** opens `Videos\Lith`.
+- [ ] **Choose…** opens Windows' folder window. Cancel it. **Expected:** nothing changes.
+- [ ] Choose a new folder on another drive, save, and record a clip. **Expected:** it is in that folder.
+- [ ] Type `C:\Windows\Lith` and save. **Expected:** Lith says that it cannot save clips there, and keeps the old folder.
+
 ### Sound, one at a time
 
 - [ ] Microphone off, desktop sound on. Turn replay off and on, play music, talk, save. **Expected:** music only.

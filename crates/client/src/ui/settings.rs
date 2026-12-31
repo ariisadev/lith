@@ -141,24 +141,20 @@ impl App {
             .into()
     }
 
-    /// The clip folder, with the desktop's own window to choose it where there is one.
+    /// The clip folder, with the desktop's own windows to choose it and to look into it.
     fn folder_field(&self) -> Element<'_, Message> {
         let field = self.field("Folder path", &self.form.output, Field::Output);
-        #[cfg(target_os = "linux")]
-        return row![
+        column![
             field,
-            style::icon_button(
-                style::FOLDER,
-                "Choose a folder",
-                style::body,
-                Some(Message::PickFolder)
-            )
+            row![
+                style::action("Choose…", style::secondary).on_press(Message::PickFolder),
+                style::action("Open folder", style::secondary)
+                    .on_press(Message::Open(self.prefs.settings.output.clone())),
+            ]
+            .spacing(style::NEAR),
         ]
-        .spacing(4)
-        .align_y(Alignment::Center)
-        .into();
-        #[cfg(not(target_os = "linux"))]
-        field
+        .spacing(style::NEAR)
+        .into()
     }
 
     /// Shown while a page holds changes that are not saved yet, and shortly after they are.

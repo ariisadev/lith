@@ -78,6 +78,11 @@ fn main() -> iced::Result {
         ..Status::default()
     }));
     let (mut preferences, problem) = ui::preferences::load();
+    // So that it can be opened and found before the first clip. A folder that somebody chose is not
+    // made here: it may be on a disk that is not connected.
+    if preferences.settings.output == recorder::Settings::default().output {
+        let _ = std::fs::create_dir_all(&preferences.settings.output);
+    }
     if let Some(problem) = problem {
         let mut status = board.lock();
         status.warn(problem);
