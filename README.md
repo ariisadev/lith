@@ -72,6 +72,7 @@ Lith, its icon and its menu entry are copied into `~/.local`. To remove them, ru
 
 - **To build on Debian or Ubuntu:** `build-essential pkg-config libclang-dev libpipewire-0.3-dev libspa-0.2-dev libasound2-dev`
 - **To run:** `ffmpeg` (including `ffprobe`), `pipewire`, `xdg-desktop-portal` and the portal backend for your desktop
+- **To look for updates:** `curl`
 - **For desktop audio:** `pipewire-pulse` or PulseAudio, and an FFmpeg with the `pulse` input
 - **To open clips and folders:** `xdg-open`, usually from `xdg-utils`
 
