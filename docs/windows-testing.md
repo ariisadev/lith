@@ -67,6 +67,16 @@ Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
 - [ ] Desktop sound off, microphone on. Same again. **Expected:** your voice only.
 - [ ] Both on again for the tests below.
 
+### Sound that seems to come from a room
+
+One PC with DTS Headphone:X recorded desktop sound that seemed to come from a room. The cause is not known. These clips tell the possible ones apart. Use the same 20 seconds of stereo music each time, with the microphone **off** in Lith.
+
+- [ ] Clip A: the headphone effect on, as you normally use it. Note the **Audio** line in **Diagnostics**, with its number of channels.
+- [ ] Clip B: the effect off (right-click the speaker icon in the taskbar, **Spatial sound**, **Off**; also turn it off in the DTS app). Turn replay off and on, and note the same line again.
+- [ ] Play A and B with the effect **off**. If only A sounds like a room, Windows hands Lith the sound with the effect already in it. If both sound clean now, the effect was applied a second time while playing the clip.
+- [ ] Clip C: the effect on and the microphone **on**, playing over speakers. If only C sounds like a room, the microphone hears the speakers.
+- [ ] If B sounds like a room as well, record the same music with another program, such as OBS, and compare.
+
 ### Device change while recording
 
 Set **Speakers or headphones** to **Default playback device** and the microphone to **Default microphone**.
@@ -112,6 +122,7 @@ Pick an FPS with a frame counter. Use the same place or benchmark both times.
 | Many saves | | |
 | Twice, close, reopen | | |
 | Sound one at a time | | |
+| Room sound, clips A, B, C | | Channels in A and B: |
 | Device change | | |
 | Continuous recording | | |
 | Game FPS: Lith off | | |
