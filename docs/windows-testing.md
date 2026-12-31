@@ -61,6 +61,13 @@ Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
 
 ## The rest
 
+### The yellow border
+
+- [ ] Turn replay on. **Expected:** Windows draws a yellow border around the screen, and the tray icon has a dot.
+- [ ] **Recording → Hide the yellow border**, save, turn replay off and on. Allow it if Windows asks. **Expected on Windows 11:** no border, and the tray icon and **Overview** still show that Lith records. Save a clip and play it.
+- [ ] If Windows asked: refuse it once (**Settings → Privacy & security → Screenshot borders**), and turn replay off and on. **Expected:** Lith records with the border and says why.
+- [ ] On Windows 10, if you have it: the same. **Expected:** Lith records with the border and says that this Windows always shows it.
+
 ### Clip folder
 
 - [ ] Before the first recording, **Settings → Open folder** opens `Videos\Lith`.

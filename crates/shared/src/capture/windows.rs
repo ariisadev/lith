@@ -4,9 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
+use windows::Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind};
+use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
-use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
@@ -24,7 +26,7 @@ impl CaptureSession {
     pub fn start_primary(fps: u32) -> io::Result<Self> {
         let queued = Arc::new(FrameGate::new(fps));
         let (sender, receiver) = queued.channel();
-        let control = start(fps, sender, queued.clone())?;
+        let control = start(fps, true, sender, queued.clone())?;
         Ok(Self {
             control: Some(control),
             receiver,
@@ -71,9 +73,29 @@ impl Drop for CaptureSession {
     }
 }
 
-/// Feed the recorder's existing bounded channel until capture stops or the source closes.
+/// Ask Windows for the permission to record without its yellow border. It may ask the user, and
+/// this waits for the answer. The error says why the border stays.
+pub fn allow_borderless() -> Result<(), String> {
+    if !GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
+        return Err("this version of Windows always shows it".into());
+    }
+    let access = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+        .and_then(|request| request.join())
+        .map_err(|error| error.message())?;
+    if access == AppCapabilityAccessStatus::Allowed {
+        Ok(())
+    } else {
+        Err("Windows has not been allowed to hide it".into())
+    }
+}
+
+/// Feed the recorder's existing bounded channel until capture stops or the source closes. Without
+/// `border`, `allow_borderless` has to be asked first. If Windows still insists on it, `kept` gets
+/// the reason.
 pub fn capture_primary(
     fps: u32,
+    border: bool,
+    kept: impl FnOnce(String),
     sender: SyncSender<FrameMessage>,
     queued: Arc<FrameGate>,
     stop: Arc<AtomicBool>,
@@ -81,7 +103,15 @@ pub fn capture_primary(
     if stop.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let control = start(fps, sender, queued)?;
+    let control = match start(fps, border, sender.clone(), queued.clone()) {
+        // A recording with a border is better than none.
+        Err(error) if !border => {
+            let control = start(fps, true, sender, queued)?;
+            kept(error.to_string());
+            control
+        }
+        result => result?,
+    };
     while !stop.load(Ordering::Relaxed) && !control.is_finished() {
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -94,6 +124,7 @@ pub fn capture_primary(
 
 fn start(
     fps: u32,
+    border: bool,
     sender: SyncSender<FrameMessage>,
     queued: Arc<FrameGate>,
 ) -> io::Result<CaptureControl<Handler, io::Error>> {
@@ -106,7 +137,11 @@ fn start(
     let settings = Settings::new(
         Monitor::primary().map_err(io::Error::other)?,
         CursorCaptureSettings::Default,
-        DrawBorderSettings::Default,
+        if border {
+            DrawBorderSettings::Default
+        } else {
+            DrawBorderSettings::WithoutBorder
+        },
         SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
