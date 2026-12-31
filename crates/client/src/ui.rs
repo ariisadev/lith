@@ -307,9 +307,7 @@ enum Message {
     Focused(bool),
     Hover(PathBuf),
     Unhover(PathBuf),
-    #[cfg(target_os = "linux")]
     PickFolder,
-    #[cfg(target_os = "linux")]
     FolderPicked(Result<Option<PathBuf>, String>),
     Dismiss,
     DiscardChanges,
@@ -942,8 +940,13 @@ impl App {
         self.saving = true;
         let on = prefs.behavior.start_at_login;
         let change = (self.prefs.behavior.start_at_login != on).then_some(on);
+        // Only a new folder: one on a disk that is not connected must not block other settings.
+        let moved = self.prefs.settings.output != prefs.settings.output;
         blocking(
             move || {
+                if moved {
+                    crate::platform::usable_folder(&prefs.settings.output)?;
+                }
                 crate::desktop::save_with_login(
                     change,
                     crate::desktop::set_start_at_login,
@@ -1130,11 +1133,9 @@ impl App {
                     self.hovered = None;
                 }
             }
-            #[cfg(target_os = "linux")]
             Message::PickFolder => {
                 return Task::perform(crate::desktop::pick_folder(), Message::FolderPicked);
             }
-            #[cfg(target_os = "linux")]
             Message::FolderPicked(result) => match result {
                 Ok(Some(folder)) => self.form.output = folder.display().to_string(),
                 Ok(None) => {}
