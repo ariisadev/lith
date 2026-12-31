@@ -56,7 +56,7 @@ You can also build both versions yourself with a current stable [Rust toolchain]
 
 ### Linux
 
-Lith needs a Wayland desktop with screen sharing support, PipeWire, and FFmpeg with `libx264`. Fedora's own `ffmpeg-free` lacks `libx264`. The downloaded version runs on x86-64 with glibc 2.35 or newer, such as Ubuntu 22.04, Debian 12 and later. Building it needs newer PipeWire headers than Ubuntu 22.04 has; Debian 12 and Ubuntu 24.04 work. To build it:
+Lith needs a Wayland desktop with screen sharing support, PipeWire, and FFmpeg 5.1 or newer with `libx264`. Fedora's own `ffmpeg-free` lacks `libx264`. The downloaded version is for x86-64 and runs on Debian 12, Ubuntu 24.04 and newer systems. Ubuntu 22.04 is too old: Lith starts there, but its FFmpeg cannot save clips. To build it:
 
 ```sh
 git clone https://github.com/ariisadev/lith.git

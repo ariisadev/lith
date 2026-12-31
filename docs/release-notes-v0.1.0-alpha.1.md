@@ -14,7 +14,7 @@ This is a first alpha. Expect bugs, and do not rely on it for footage you cannot
 
 ## Downloads
 
-- **Linux (x86-64):** needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later), a Wayland desktop with screen sharing, PipeWire, and FFmpeg with `libx264`. Fedora's own `ffmpeg-free` lacks `libx264`. Extract it and run `./lith/packaging/install.sh`, or start `./lith/target/release/lith-client` without installing it.
+- **Linux (x86-64):** needs Debian 12, Ubuntu 24.04 or something newer, a Wayland desktop with screen sharing, PipeWire, and FFmpeg 5.1 or newer with `libx264`. Ubuntu 22.04 has an older FFmpeg, with which Lith starts but cannot save clips. Fedora's own `ffmpeg-free` lacks `libx264`. Extract it and run `./lith/packaging/install.sh`, or start `./lith/target/release/lith-client` without installing it.
 - **Windows (experimental):** extract the whole ZIP and run `lith-client.exe`. FFmpeg is included. Windows may warn that the publisher is unknown.
 
 Lith adds itself to your application menu, or to the Start menu, when it first runs. If you delete that entry, it stays away.
