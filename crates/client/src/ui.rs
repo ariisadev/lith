@@ -587,6 +587,8 @@ struct App {
     hovered: Option<PathBuf>,
     /// Counts opened pages, so that each one moves into place.
     pages: u64,
+    /// How far the page last moved because the sidebar changed its width.
+    shift: f32,
     bar: Bar,
     updates: Search,
     #[cfg(windows)]
@@ -661,6 +663,7 @@ impl App {
             loaded: Default::default(),
             hovered: None,
             pages: 0,
+            shift: 0.0,
             bar: Bar::Hidden,
             updates: Search {
                 channel: updates::Channel::installed(),
@@ -814,9 +817,15 @@ impl App {
         if self.tab == tab {
             return;
         }
+        let narrow = self.narrow();
         self.tab = tab;
         self.hovered = None;
         self.pages += 1;
+        match (narrow, self.narrow()) {
+            (false, true) => self.shift = SIDEBAR - RAIL,
+            (true, false) => self.shift = RAIL - SIDEBAR,
+            _ => {}
+        }
     }
 
     /// Clips that an action applies to: the marked ones, or the one that is open.
@@ -1945,7 +1954,7 @@ impl App {
             .height(Length::Fill)
             .clip(true)
             .style(style::sheet);
-        container(row![self.sidebar(), sheet])
+        container(row![self.sidebar(), motion::shifted(sheet, self.shift)])
             .padding(iced::Padding::new(FRAME).left(0.0))
             .style(style::recessed)
             .into()
