@@ -36,6 +36,8 @@ Invoke-Setup 0
 $kept = (Join-Path $env:APPDATA 'Lith\setup-test'), (Join-Path $env:USERPROFILE 'Videos\Lith\setup-test.mp4'),
     (Join-Path $folder 'ffmpeg\setup-test.txt')
 foreach ($file in $kept) { New-Item -ItemType File -Path $file -Force | Out-Null }
+# A new Windows account has no login entries, and not even a place for them.
+if (-not (Test-Path -LiteralPath $run)) { New-Item -Path $run | Out-Null }
 Set-ItemProperty -LiteralPath $run -Name 'Lith' -Value "`"$program`" --background"
 Start-Process -FilePath (Join-Path $folder 'uninstall.exe') -ArgumentList '/S' -Wait
 # The uninstaller goes on as a copy of itself.
