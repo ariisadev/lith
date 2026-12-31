@@ -90,10 +90,12 @@ pub fn allow_borderless() -> Result<(), String> {
 }
 
 /// Feed the recorder's existing bounded channel until capture stops or the source closes. Without
-/// `border`, `allow_borderless` has to be asked first.
+/// `border`, `allow_borderless` has to be asked first. If Windows still insists on it, `kept` gets
+/// the reason.
 pub fn capture_primary(
     fps: u32,
     border: bool,
+    kept: impl FnOnce(String),
     sender: SyncSender<FrameMessage>,
     queued: Arc<FrameGate>,
     stop: Arc<AtomicBool>,
@@ -103,7 +105,11 @@ pub fn capture_primary(
     }
     let control = match start(fps, border, sender.clone(), queued.clone()) {
         // A recording with a border is better than none.
-        Err(_) if !border => start(fps, true, sender, queued)?,
+        Err(error) if !border => {
+            let control = start(fps, true, sender, queued)?;
+            kept(error.to_string());
+            control
+        }
         result => result?,
     };
     while !stop.load(Ordering::Relaxed) && !control.is_finished() {

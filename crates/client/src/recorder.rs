@@ -1947,14 +1947,25 @@ impl FfmpegRecorder {
             .then(|| windows::allow_borderless().err())
             .flatten();
         let border = !settings.hide_border || refused.is_some();
-        let recorder = Self::start_with(settings, buffer, move |sender, stop, _, fps, queued| {
-            windows::capture_primary(fps, border, sender, queued, stop)
-        })?;
-        if let Some(reason) = refused {
-            *recorder.shared.warning.lock().unwrap() = Some(format!(
+        let warn = |shared: &Shared, reason: String| {
+            *shared.warning.lock().unwrap() = Some(format!(
                 "Recording with the yellow border, because {reason}"
             ));
+        };
+        // Windows can still refuse when the capture starts, on its own thread.
+        let (hand_over, shared) = mpsc::sync_channel::<Shared>(1);
+        let recorder = Self::start_with(settings, buffer, move |sender, stop, _, fps, queued| {
+            let kept = |reason| {
+                if let Ok(shared) = shared.recv() {
+                    warn(&shared, reason);
+                }
+            };
+            windows::capture_primary(fps, border, kept, sender, queued, stop)
+        })?;
+        if let Some(reason) = refused {
+            warn(&recorder.shared, reason);
         }
+        let _ = hand_over.send(recorder.shared.clone());
         Ok(recorder)
     }
 
