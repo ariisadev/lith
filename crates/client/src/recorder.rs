@@ -45,6 +45,7 @@ pub struct Settings {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub encoder: String,
+    pub codec: String,
     pub shortcut: String,
     pub toggle_shortcut: String,
     pub audio: bool,
@@ -200,6 +201,7 @@ impl Default for Settings {
             width: None,
             height: None,
             encoder: "Auto".into(),
+            codec: "Auto".into(),
             shortcut: "F9".into(),
             toggle_shortcut: "Alt+F9".into(),
             audio: true,
@@ -260,6 +262,7 @@ impl Settings {
                 self.encoder.as_str(),
                 "Auto" | "Software" | "VAAPI" | "NVENC" | "AMF" | "QSV"
             )
+            || !matches!(self.codec.as_str(), "Auto" | "H264" | "HEVC")
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1475,7 +1478,13 @@ fn writer(
         let inputs = AudioInputs::open(&dir, &settings, shared);
         let current = inputs.titles(settings.audio_tracks);
         let picture = size.or(video.format.map(|format| (format.width, format.height)));
-        let plan = Plan::new(&encoder, picture.unwrap_or_default(), fit);
+        let plan = Plan::new(&encoder, picture.unwrap_or_default(), fit, &settings.codec);
+        if settings.codec == "HEVC" && plan.codec != Codec::Hevc {
+            let mut warning = shared.warning.lock().unwrap();
+            warning.get_or_insert_with(|| {
+                format!("{selected} cannot record in HEVC here, so H.264 is used")
+            });
+        }
         // Pieces of two codecs, sizes or sets of tracks cannot be joined.
         if titles.as_ref().is_some_and(|previous| *previous != current)
             || previous
@@ -1596,9 +1605,10 @@ fn note_format(format: Format, shared: &Shared) -> io::Result<()> {
 /// The encoder as Diagnostics shows it, with anything that is not as usual.
 fn describe_encoder(name: &str, plan: &Plan, picture: Option<(u32, u32)>) -> String {
     let mut words = name.to_owned();
-    if plan.codec == Codec::Hevc {
-        words += ", HEVC";
-    }
+    words += match plan.codec {
+        Codec::H264 => ", H.264",
+        Codec::Hevc => ", HEVC",
+    };
     if picture.is_some_and(|(width, height)| width > plan.width + 1 || height > plan.height + 1) {
         words += &format!(", fitted to {}×{}", plan.width, plan.height);
     }
@@ -1997,6 +2007,7 @@ impl FfmpegRecorder {
                 settings.width,
                 settings.height,
                 settings.encoder.clone(),
+                settings.codec.clone(),
             )
         };
         let old = buffer.report.clone();
@@ -3778,6 +3789,54 @@ pub(crate) mod tests {
             gate: Arc::default(),
         });
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_wish_for_hevc_is_met_or_answered() {
+        let card = crate::encoder::detect("Auto").unwrap().0;
+        let able = crate::encoder::able().contains(&(card.as_str(), true));
+        for (encoder, codec) in [
+            ("Software", "h264"),
+            ("Auto", if able { "hevc" } else { "h264" }),
+        ] {
+            let buffer = scratch_dir(&format!("codec-{encoder}"));
+            let settings = Settings {
+                output: buffer.0.join("clips"),
+                duration: 8,
+                fps: 30,
+                encoder: encoder.into(),
+                width: Some(1280),
+                height: Some(720),
+                codec: "HEVC".into(),
+                audio: false,
+                ..Settings::default()
+            };
+            let mut recorder = FfmpegRecorder::start_in(
+                settings,
+                buffer.0.clone(),
+                counting_capture(0, Arc::default()),
+            );
+            wait_until("a finished piece", &recorder, || {
+                recorder.report().available_seconds > 0.0
+            });
+            let clip = recorder.snapshot().unwrap().save().unwrap();
+            assert_plays(&clip);
+            let probe = Command::new("ffprobe")
+                .args(["-v", "error", "-show_entries", "stream=codec_name"])
+                .args(["-of", "csv=p=0"])
+                .arg(&clip)
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), codec);
+            let (shown, warning) = (recorder.report().encoder, recorder.take_warning());
+            if codec == "hevc" {
+                assert!(shown.contains("HEVC") && warning.is_none(), "{shown}");
+            } else {
+                assert!(shown.contains("H.264"), "{shown}");
+                assert!(warning.unwrap().contains("cannot record in HEVC"));
+            }
+            recorder.stop();
+        }
     }
 
     #[test]

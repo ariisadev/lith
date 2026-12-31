@@ -14,37 +14,22 @@ const NOTES: usize = 1200;
 const LENGTHS: &[&str] = &["15", "30", "60", "120", "300", "600"];
 const RESOLUTIONS: &[&str] = &["Source", "2560x1440", "1920x1080", "1280x720"];
 
-/// An encoder's stored name, shown in words.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Encoder(&'static str);
-
-const ENCODERS: &[Encoder] = if cfg!(windows) {
-    &[
-        Encoder("Auto"),
-        Encoder("NVENC"),
-        Encoder("AMF"),
-        Encoder("QSV"),
-        Encoder("Software"),
-    ]
+const ENCODERS: &[&str] = if cfg!(windows) {
+    &["Auto", "NVENC", "AMF", "QSV", "Software"]
 } else {
-    &[
-        Encoder("Auto"),
-        Encoder("VAAPI"),
-        Encoder("NVENC"),
-        Encoder("Software"),
-    ]
+    &["Auto", "VAAPI", "NVENC", "Software"]
 };
+/// AV1 is listed to say why it is missing.
+const CODECS: &[&str] = &["Auto", "H264", "HEVC", "AV1"];
 
-impl std::fmt::Display for Encoder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self.0 {
-            "VAAPI" => "AMD or Intel graphics (VAAPI)",
-            "NVENC" => "NVIDIA graphics (NVENC)",
-            "AMF" => "AMD graphics (experimental)",
-            "QSV" => "Intel graphics (experimental)",
-            "Software" => "Processor",
-            _ => "Automatic",
-        })
+fn encoder_words(name: &str) -> &str {
+    match name {
+        "VAAPI" => "AMD or Intel graphics (VAAPI)",
+        "NVENC" => "NVIDIA graphics (NVENC)",
+        "AMF" => "AMD graphics (experimental)",
+        "QSV" => "Intel graphics (experimental)",
+        "Software" => "Processor",
+        _ => "Automatic",
     }
 }
 
@@ -377,6 +362,21 @@ impl App {
             .on_press(Message::Advanced(!self.advanced)),
         );
         if self.advanced {
+            let can = |name: &str| {
+                let able = self.able.as_deref()?;
+                able.iter().find(|able| able.0 == name).map(|able| able.1)
+            };
+            let no_hevc = self.able.is_some() && can(&form.encoder) != Some(true);
+            let codec_hint = if no_hevc {
+                "Automatic uses H.264, which plays everywhere. HEVC needs a graphics card that can record it, and the encoder chosen above cannot. AV1 does not fit the way Lith keeps footage safe from a crash."
+            } else {
+                "Automatic uses H.264, which plays everywhere, and HEVC only for screens above 4096 pixels. HEVC looks better at the same size, but some players and browsers cannot open it. AV1 does not fit the way Lith keeps footage safe from a crash."
+            };
+            let codec_hint = if self.shown.encoder.is_empty() {
+                codec_hint.to_owned()
+            } else {
+                format!("In use: {}. {codec_hint}", self.shown.encoder)
+            };
             let video = [
                 style::setting(
                     "Record with",
@@ -385,20 +385,41 @@ impl App {
                     } else {
                         "Automatic uses your graphics card when it can, which costs games the least."
                     },
-                    style::select(
+                    choice(
                         ENCODERS,
-                        ENCODERS
-                            .iter()
-                            .find(|encoder| encoder.0 == form.encoder)
-                            .copied(),
-                        |encoder: Encoder| Message::Field(Field::Encoder, encoder.0.into()),
-                    )
-                    .width(Length::Fill),
+                        &form.encoder,
+                        |name| {
+                            let words = encoder_words(name);
+                            if self.able.is_some() && can(name).is_none() {
+                                format!("{words} · not found here")
+                            } else {
+                                words.into()
+                            }
+                        },
+                        Field::Encoder,
+                    ),
+                    wide,
+                ),
+                style::setting(
+                    "Video format",
+                    codec_hint,
+                    choice(
+                        CODECS,
+                        &form.codec,
+                        |codec| match codec {
+                            "Auto" => "Automatic".into(),
+                            "H264" => "H.264".into(),
+                            "HEVC" if no_hevc => "HEVC (H.265) · not available".into(),
+                            "HEVC" => "HEVC (H.265)".into(),
+                            _ => format!("{codec} · not available"),
+                        },
+                        Field::Codec,
+                    ),
                     wide,
                 ),
                 style::setting(
                     "Resolution",
-                    "A smaller picture makes smaller files. Screens above 4096 pixels are recorded in HEVC, which some players cannot open. Without a graphics card that can do it, the picture is made smaller.",
+                    "A smaller picture makes smaller files. Screens above 4096 pixels are recorded in HEVC. If that is not possible or not wanted, the picture is made smaller.",
                     choice(
                         RESOLUTIONS,
                         &form.resolution,

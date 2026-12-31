@@ -57,7 +57,7 @@ const LARGEST: u32 = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
     H264,
-    /// For screens that are too large for H.264 on a graphics card.
+    /// If it is asked for, and for screens that are too large for H.264 on a graphics card.
     Hevc,
 }
 
@@ -171,6 +171,28 @@ fn encodes(encoder: &[String], (width, height): (u32, u32)) -> io::Result<bool> 
     works(args)
 }
 
+/// The same graphics card, but for HEVC.
+fn hevc(encoder: &[String]) -> Vec<String> {
+    encoder
+        .iter()
+        .map(|arg| arg.replace("h264_", "hevc_"))
+        .collect()
+}
+
+/// The settings for an encoder that work on this PC, and whether each can do HEVC as well. Starts
+/// FFmpeg several times, so ask once and not while drawing.
+pub fn able() -> Vec<(&'static str, bool)> {
+    std::iter::once("Auto")
+        .chain(FAMILIES.iter().map(|family| family.name))
+        .filter_map(|name| {
+            let (found, args) = detect(name).ok()?;
+            // Not a small picture: AMD cards start at 384 pixels for HEVC.
+            let hevc = found != "Software" && encodes(&hevc(&args), (1280, 720)).unwrap_or(false);
+            Some((name, hevc))
+        })
+        .collect()
+}
+
 /// The encoder for a setting: its name and its arguments for H.264.
 pub fn detect(mode: &str) -> io::Result<(String, Vec<String>)> {
     let chosen = |family: &&Family| match mode {
@@ -206,9 +228,10 @@ pub struct Plan {
 
 impl Plan {
     /// Choose for a picture of this size. With `fit` it is made smaller if nothing takes it as it
-    /// is: a processor could, but not fast enough.
-    pub fn new(encoder: &[String], (width, height): (u32, u32), fit: bool) -> Self {
-        Self::choose(encoder, (width, height), fit, |args, size| {
+    /// is: a processor could, but not fast enough. `codec` is the setting. HEVC is for graphics
+    /// cards only, because on a processor it would take what the game needs.
+    pub fn new(encoder: &[String], size: (u32, u32), fit: bool, codec: &str) -> Self {
+        Self::choose(encoder, size, fit, codec, |args, size| {
             encodes(args, size).unwrap_or(false)
         })
     }
@@ -217,6 +240,7 @@ impl Plan {
         encoder: &[String],
         (width, height): (u32, u32),
         fit: bool,
+        codec: &str,
         encodes: impl Fn(&[String], (u32, u32)) -> bool,
     ) -> Self {
         // Encoders want even sizes.
@@ -229,20 +253,27 @@ impl Plan {
         };
         let (width, height) = (even(width), even(height));
         let longest = width.max(height);
+        let card = !encoder.iter().any(|arg| arg == "libx264");
+        let hevc = || {
+            let hevc = hevc(encoder);
+            (card && encodes(&hevc, (width, height)))
+                .then(|| plan(Codec::Hevc, &hevc, width, height))
+        };
+        if codec == "HEVC"
+            && let Some(plan) = hevc()
+        {
+            return plan;
+        }
         if !fit || longest <= LARGEST {
             return plan(Codec::H264, encoder, width, height);
         }
-        if !encoder.iter().any(|arg| arg == "libx264") {
-            if encodes(encoder, (width, height)) {
-                return plan(Codec::H264, encoder, width, height);
-            }
-            let hevc: Vec<_> = encoder
-                .iter()
-                .map(|arg| arg.replace("h264_", "hevc_"))
-                .collect();
-            if encodes(&hevc, (width, height)) {
-                return plan(Codec::Hevc, &hevc, width, height);
-            }
+        if card && encodes(encoder, (width, height)) {
+            return plan(Codec::H264, encoder, width, height);
+        }
+        if codec == "Auto"
+            && let Some(plan) = hevc()
+        {
+            return plan;
         }
         let fitted =
             |side: u32| even((u64::from(side) * u64::from(LARGEST) / u64::from(longest)) as u32);
@@ -346,7 +377,7 @@ pub fn survey() -> Vec<String> {
                 Ok(Some(args)) => {
                     let largest = [(7680, 4320), (5120, 2880), (4096, 2304)]
                         .into_iter()
-                        .map(|size| Plan::new(&args, size, true))
+                        .map(|size| Plan::new(&args, size, true, "Auto"))
                         .find(|plan| plan.width > LARGEST);
                     match largest {
                         _ if *family == SOFTWARE => "works".to_owned(),
@@ -388,7 +419,7 @@ mod tests {
             }
         };
         let plan = |encoder: &str, screen, fit, card: Card| {
-            let plan = Plan::choose(&args(encoder), screen, fit, card);
+            let plan = Plan::choose(&args(encoder), screen, fit, "Auto", card);
             assert!(
                 plan.args
                     .iter()
@@ -414,6 +445,32 @@ mod tests {
                 plan("h264_nvenc", screen, fit, able),
                 expected,
                 "{screen:?}"
+            );
+        }
+        // Asked for by name.
+        let wish = |encoder: &str, screen, codec: &str, card: Card| {
+            let plan = Plan::choose(&args(encoder), screen, true, codec, card);
+            (plan.codec, plan.width)
+        };
+        let none = card(4096, 0);
+        for (encoder, screen, codec, able, expected) in [
+            (
+                "h264_nvenc",
+                (1920, 1080),
+                "HEVC",
+                &usual as Card,
+                (Hevc, 1920),
+            ),
+            ("h264_nvenc", (1920, 1080), "HEVC", &none, (H264, 1920)),
+            ("h264_nvenc", (5120, 1440), "HEVC", &both, (Hevc, 5120)),
+            ("h264_nvenc", (5120, 1440), "H264", &usual, (H264, 4096)),
+            ("h264_nvenc", (5120, 1440), "H264", &both, (H264, 5120)),
+            ("libx264", (1920, 1080), "HEVC", &usual, (H264, 1920)),
+        ] {
+            assert_eq!(
+                wish(encoder, screen, codec, able),
+                expected,
+                "{encoder} {screen:?} {codec}"
             );
         }
         // The processor takes any size. It is only spared that if it was not chosen.

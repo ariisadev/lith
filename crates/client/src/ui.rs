@@ -156,6 +156,7 @@ enum Field {
     Resolution,
     Output,
     Encoder,
+    Codec,
     Shortcut,
     AudioSource,
     MicrophoneSource,
@@ -173,6 +174,7 @@ struct Form {
     resolution: String,
     output: String,
     encoder: String,
+    codec: String,
     shortcut: String,
     toggle_shortcut: String,
     audio: bool,
@@ -207,6 +209,7 @@ impl From<&Preferences> for Form {
                 .map_or_else(|| "Source".into(), |(w, h)| format!("{w}x{h}")),
             output: s.output.display().to_string(),
             encoder: s.encoder.clone(),
+            codec: s.codec.clone(),
             shortcut: s.shortcut.clone(),
             toggle_shortcut: s.toggle_shortcut.clone(),
             audio: s.audio,
@@ -268,6 +271,7 @@ impl Form {
                 width,
                 height,
                 encoder: self.encoder.clone(),
+                codec: self.codec.clone(),
                 shortcut: self.shortcut.trim().to_owned(),
                 toggle_shortcut: self.toggle_shortcut.trim().to_owned(),
                 audio: self.audio,
@@ -314,6 +318,7 @@ enum Message {
     Dismiss,
     DiscardChanges,
     Advanced(bool),
+    Able(Vec<(&'static str, bool)>),
     ReduceMotion(bool),
     #[cfg(unix)]
     CopyCommand(&'static str),
@@ -543,6 +548,8 @@ struct App {
     noticed: (String, String, u64),
     bars_height: f32,
     advanced: bool,
+    /// The encoders that work here, and whether each can do HEVC. None until somebody looked.
+    able: Option<Vec<(&'static str, bool)>>,
     /// Several clips are being chosen.
     selecting: bool,
     marked: BTreeSet<PathBuf>,
@@ -627,6 +634,7 @@ impl App {
             noticed: Default::default(),
             bars_height: 0.0,
             advanced: false,
+            able: None,
             selecting: false,
             marked: BTreeSet::new(),
             cursor: None,
@@ -1285,6 +1293,9 @@ impl App {
                 Field::Resolution => self.form.resolution = value,
                 Field::Output => self.form.output = value,
                 Field::Encoder => self.form.encoder = value,
+                // Shown with its reason, but it cannot be chosen.
+                Field::Codec if value == "AV1" => {}
+                Field::Codec => self.form.codec = value,
                 Field::Shortcut => self.form.shortcut = value,
                 Field::ToggleShortcut => self.form.toggle_shortcut = value,
                 Field::AudioSource => self.form.audio_source = value,
@@ -1311,7 +1322,17 @@ impl App {
                 }
                 return self.save_preferences(prefs);
             }
-            Message::Advanced(open) => self.advanced = open,
+            Message::Advanced(open) => {
+                self.advanced = open;
+                // Asked once, when somebody looks: it starts FFmpeg for each encoder.
+                if open && self.able.is_none() {
+                    return blocking(
+                        || Ok(crate::encoder::able()),
+                        |able| Message::Able(able.unwrap_or_default()),
+                    );
+                }
+            }
+            Message::Able(able) => self.able = Some(able),
             Message::ReduceMotion(on) => {
                 self.form.reduce_motion = on;
                 motion::set_still(on);
