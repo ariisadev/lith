@@ -13,6 +13,7 @@
 - A running Studio export can be cancelled, and a failed one says what FFmpeg reported. It keeps running when another clip is opened, and quitting asks before stopping it.
 - Tray icon on Windows: closing the window keeps instant replay running, starting Lith again brings the window back, and the menu saves, records and quits.
 - Notifications on Windows when a replay is saved, and when recording stops while the window is closed.
+- Windows: the yellow border around the recorded screen can be hidden under Recording. It is off until you turn it on, needs Windows 11, and Windows may ask for permission.
 - Settings show Lith's version and can look for a newer stable or alpha version. Lith asks GitHub only when you press the button, and you download it yourself.
 - Search the library by name, game and date words such as "yesterday", "march" or "2026-12-30", and show only clips of today, this week or this month.
 - While choosing several clips, the arrow keys move between them and Space marks one.

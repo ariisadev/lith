@@ -184,6 +184,7 @@ struct Form {
     microphone: crate::recorder::MicrophoneSettings,
     microphone_volume: String,
     audio_tracks: AudioTrackMode,
+    hide_border: bool,
     prefix: String,
     export_presets: String,
     mode: String,
@@ -218,6 +219,7 @@ impl From<&Preferences> for Form {
             microphone: s.microphone.clone(),
             microphone_volume: s.microphone.volume.to_string(),
             audio_tracks: s.audio_tracks,
+            hide_border: s.hide_border,
             prefix: s.filename_prefix.clone(),
             export_presets: prefs.export_presets.join(", "),
             mode: prefs.mode.clone(),
@@ -267,6 +269,7 @@ impl Form {
                 bitrate: self.bitrate.parse().map_err(|_| "Invalid bitrate")?,
                 width,
                 height,
+                hide_border: self.hide_border,
                 encoder: self.encoder.clone(),
                 shortcut: self.shortcut.trim().to_owned(),
                 toggle_shortcut: self.toggle_shortcut.trim().to_owned(),
@@ -309,6 +312,8 @@ enum Message {
     Unhover(PathBuf),
     #[cfg(target_os = "linux")]
     PickFolder,
+    #[cfg(windows)]
+    HideBorder(bool),
     #[cfg(target_os = "linux")]
     FolderPicked(Result<Option<PathBuf>, String>),
     Dismiss,
@@ -1336,6 +1341,8 @@ impl App {
                 let _ = self.sender.send(Command::SetMicrophone(on));
             }
             Message::AudioTracks(v) => self.form.audio_tracks = v,
+            #[cfg(windows)]
+            Message::HideBorder(v) => self.form.hide_border = v,
             #[cfg(windows)]
             Message::RefreshAudio => {
                 self.audio_devices = None;

@@ -44,6 +44,8 @@ pub struct Settings {
     pub bitrate: u32,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Ask Windows to leave out the yellow border around what is recorded.
+    pub hide_border: bool,
     pub encoder: String,
     pub shortcut: String,
     pub toggle_shortcut: String,
@@ -199,6 +201,7 @@ impl Default for Settings {
             bitrate: 6000,
             width: None,
             height: None,
+            hide_border: false,
             encoder: "Auto".into(),
             shortcut: "F9".into(),
             toggle_shortcut: "Alt+F9".into(),
@@ -1938,9 +1941,21 @@ impl FfmpegRecorder {
 
     #[cfg(windows)]
     pub fn start(settings: Settings, buffer: Option<Buffer>) -> io::Result<Self> {
-        Self::start_with(settings, buffer, |sender, stop, _, fps, queued| {
-            shared::capture::windows::capture_primary(fps, sender, queued, stop)
-        })
+        use shared::capture::windows;
+        let refused = settings
+            .hide_border
+            .then(|| windows::allow_borderless().err())
+            .flatten();
+        let border = !settings.hide_border || refused.is_some();
+        let recorder = Self::start_with(settings, buffer, move |sender, stop, _, fps, queued| {
+            windows::capture_primary(fps, border, sender, queued, stop)
+        })?;
+        if let Some(reason) = refused {
+            *recorder.shared.warning.lock().unwrap() = Some(format!(
+                "Recording with the yellow border, because {reason}"
+            ));
+        }
+        Ok(recorder)
     }
 
     fn start_with(

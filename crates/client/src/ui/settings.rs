@@ -289,6 +289,15 @@ impl App {
             ),
         ];
 
+        #[cfg(windows)]
+        let replay = replay.into_iter().chain([style::switch(
+            "Hide the yellow border",
+            "Windows draws it around what is being recorded, and may ask whether Lith may hide it. \
+             The tray icon and this window still show when Lith records.",
+            form.hide_border,
+            Message::HideBorder,
+        )]);
+
         let mut sound = vec![style::switch(
             "Record desktop sound",
             "Games, music and voices you hear.",
