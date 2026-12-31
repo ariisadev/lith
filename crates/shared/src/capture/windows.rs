@@ -169,11 +169,12 @@ fn cause(error: impl std::error::Error) -> io::Error {
 
 /// Feed the recorder's existing bounded channel until capture stops or the source closes. Records
 /// the main screen, or only the window of `app`. Without `border`, `allow_borderless` has to be
-/// asked first.
+/// asked first. If Windows still insists on it, `kept` gets the reason.
 pub fn capture(
     fps: u32,
     app: Option<&str>,
     border: bool,
+    kept: impl FnOnce(String),
     sender: SyncSender<FrameMessage>,
     queued: Arc<FrameGate>,
     stop: Arc<AtomicBool>,
@@ -183,7 +184,11 @@ pub fn capture(
     }
     let control = match start(fps, app, border, sender.clone(), queued.clone()) {
         // A recording with a border is better than none.
-        Err(_) if !border => start(fps, app, true, sender, queued)?,
+        Err(error) if !border => {
+            let control = start(fps, app, true, sender, queued)?;
+            kept(error.to_string());
+            control
+        }
         result => result?,
     };
     while !stop.load(Ordering::Relaxed) && !control.is_finished() {
