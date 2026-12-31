@@ -21,6 +21,7 @@
 ### Changed
 
 - On Linux, recording at 4K takes about a quarter of the processor time it took, because pictures are handed to FFmpeg instead of being copied.
+- New installations sort new clips by the Steam game that is running. It stays off for everybody who already has settings, unless they turned it on.
 - 8K screens are recorded at half their size. Every frame is kept, where most were lost before.
 - The tray says when Lith is closing and still finishes your recordings.
 - Thumbnails are kept on disk, up to 256 MB, so they show at once after a restart.
