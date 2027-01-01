@@ -362,4 +362,4 @@ Please open an issue before you write a larger change. Outside code needs a cont
 
 Lith is free software under the [GNU General Public License](LICENSE), version 3 or later. You may use, share and change it. If you distribute it or a program based on it, you must do so under the same licence and provide the source code. It comes without any warranty.
 
-Copyright © 2026 Ari ([ariisadev](https://github.com/ariisadev)). The interface uses the [Rubik](https://github.com/googlefonts/rubik) font under the [SIL Open Font License](crates/client/assets/fonts/OFL.txt). FFmpeg is a separate program with its own licence. The Windows package brings a copy along.
+Copyright © 2026-2027 Ari ([ariisadev](https://github.com/ariisadev)). The interface uses the [Rubik](https://github.com/googlefonts/rubik) font under the [SIL Open Font License](crates/client/assets/fonts/OFL.txt). FFmpeg is a separate program with its own licence. The Windows package brings a copy along.
