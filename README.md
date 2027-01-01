@@ -56,7 +56,7 @@ You can also build both versions yourself with a current stable [Rust toolchain]
 
 ### Linux
 
-Lith needs a Wayland desktop with screen sharing support, PipeWire, and FFmpeg with `libx264`. To build it:
+Lith needs a Wayland desktop with screen sharing support, PipeWire, and FFmpeg 5.1 or newer with `libx264`. Fedora's own `ffmpeg-free` lacks `libx264`. The downloaded version is for x86-64 and runs on Debian 12, Ubuntu 24.04 and newer systems. Ubuntu 22.04 is too old: Lith starts there, but its FFmpeg cannot save clips. To build it:
 
 ```sh
 git clone https://github.com/ariisadev/lith.git
@@ -72,6 +72,7 @@ Lith, its icon and its menu entry are copied into `~/.local`. To remove them, ru
 
 - **To build on Debian or Ubuntu:** `build-essential pkg-config libclang-dev libpipewire-0.3-dev libspa-0.2-dev libasound2-dev`
 - **To run:** `ffmpeg` (including `ffprobe`), `pipewire`, `xdg-desktop-portal` and the portal backend for your desktop
+- **To look for updates:** `curl`
 - **For desktop audio:** `pipewire-pulse` or PulseAudio, and an FFmpeg with the `pulse` input
 - **To open clips and folders:** `xdg-open`, usually from `xdg-utils`
 
