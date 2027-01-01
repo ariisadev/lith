@@ -13,7 +13,7 @@ docker run --rm -v "$archive:/lith.tar.gz:ro" -v "$tests:/tests:ro" -v "$root:$r
     -w "$root/crates/client" debian:12 sh -euc '
     apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-        ffmpeg libpipewire-0.3-0 libasound2 fonts-dejavu-core >/dev/null
+        curl ffmpeg libpipewire-0.3-0 libasound2 fonts-dejavu-core >/dev/null
     tar -xzf /lith.tar.gz -C /tmp
     /tmp/lith/target/release/lith-client --check
     useradd --create-home tester

@@ -16,8 +16,12 @@ pub struct Preferences {
     pub mode: String,
     pub accent: String,
     pub export_presets: Vec<String>,
+    /// On for new installations. Settings from before this existed keep it off.
+    #[serde(default)]
     pub auto_game_detection: bool,
     pub behavior: Behavior,
+    /// Steam app ids of games that do not turn instant replay on.
+    pub never_replay_for: Vec<String>,
     /// Keeps the recording light steady instead of blinking.
     pub reduce_motion: bool,
 }
@@ -29,8 +33,9 @@ impl Default for Preferences {
             mode: "System".into(),
             accent: "Lavender".into(),
             export_presets: ["8", "10", "25"].map(String::from).to_vec(),
-            auto_game_detection: false,
+            auto_game_detection: true,
             behavior: Behavior::default(),
+            never_replay_for: Vec::new(),
             reduce_motion: false,
         }
     }
@@ -173,7 +178,11 @@ fn load_from(path: &Path) -> (Preferences, Option<String>) {
 
 /// Every setting that is valid by itself, and whether there was any.
 fn rescue(data: &str) -> (Preferences, bool) {
-    let defaults = Preferences::default();
+    let defaults = Preferences {
+        // Whoever has settings may have turned this off.
+        auto_game_detection: false,
+        ..Preferences::default()
+    };
     let (Ok(found), Ok(mut table)) = (
         toml::from_str::<toml::Table>(data),
         toml::Table::try_from(&defaults),
@@ -256,6 +265,24 @@ fn save_to(path: &Path, prefs: &Preferences) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_focus_ring_stands_out_wherever_it_is_drawn() {
+        use crate::ui::style;
+        let contrast = |a: iced::Color, b: iced::Color| {
+            let (a, b) = (a.relative_luminance(), b.relative_luminance());
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for mode in ["Dark", "Light"] {
+            for accent in ["Lavender", "Blue", "Teal"] {
+                let theme = theme(mode, accent, false);
+                let page = theme.palette().background;
+                assert!(contrast(style::accent(&theme), page) >= 3.0);
+                let panel = style::container_color(&theme);
+                assert!(contrast(style::on_container(&theme), panel) >= 3.0);
+            }
+        }
+    }
     #[test]
     fn preferences_round_trip_and_validate() {
         let mut prefs = Preferences::default();
@@ -273,6 +300,24 @@ mod tests {
         assert_eq!(loaded.behavior, prefs.behavior);
         loaded.settings.filename_prefix = "../bad".into();
         assert!(loaded.validate().is_err());
+    }
+
+    #[test]
+    fn only_new_installations_recognize_games_unasked() {
+        let dir = std::env::temp_dir().join(format!("lith-games-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("settings.toml");
+        assert!(load_from(&file).0.auto_game_detection);
+        // Turned off, saved before the setting existed, and a damaged file without it.
+        for old in [
+            "auto_game_detection = false",
+            "mode = \"Dark\"",
+            "accent = \"Pink\"\nmode = \"Dark\"",
+        ] {
+            fs::write(&file, old).unwrap();
+            assert!(!load_from(&file).0.auto_game_detection, "{old}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

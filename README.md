@@ -48,7 +48,7 @@ Lith aims to be a local alternative to Medal and NVIDIA ShadowPlay. It does not 
 Download the newest version from the [releases page](https://github.com/ariisadev/lith/releases), and compare it with its `SHA256SUMS` file.
 
 - **Linux:** extract `lith-linux-x86_64.tar.gz` and run `./lith/packaging/install.sh`. See below for what Lith needs.
-- **Windows (experimental):** extract the whole `lith-windows-x64.zip` and run `lith-client.exe`. FFmpeg is included. Windows may warn that the publisher is unknown. Nobody has tested it with a real game yet.
+- **Windows (experimental):** run `lith-windows-x64-setup.exe`, or extract the whole `lith-windows-x64.zip` and run `lith-client.exe` without installing it. FFmpeg is included. Windows may warn that the publisher is unknown. Nobody has tested it with a real game yet.
 
 Lith adds itself to your application menu, or to the Start menu, when it first runs. If you delete that entry, it stays away.
 
@@ -72,6 +72,7 @@ Lith, its icon and its menu entry are copied into `~/.local`. To remove them, ru
 
 - **To build on Debian or Ubuntu:** `build-essential pkg-config libclang-dev libpipewire-0.3-dev libspa-0.2-dev libasound2-dev`
 - **To run:** `ffmpeg` (including `ffprobe`), `pipewire`, `xdg-desktop-portal` and the portal backend for your desktop
+- **To look for updates:** `curl`
 - **For desktop audio:** `pipewire-pulse` or PulseAudio, and an FFmpeg with the `pulse` input
 - **To open clips and folders:** `xdg-open`, usually from `xdg-utils`
 
@@ -103,7 +104,7 @@ This creates `target/lith-linux-x86_64.tar.gz` with the program, the install and
 The Windows version is experimental. It starts and records on a real PC, but it has had little testing.
 
 > [!IMPORTANT]
-> Graphics card encoding on Windows works with **NVIDIA (NVENC) only**. With AMD or Intel graphics, your processor does the encoding.
+> On Windows, **Automatic** uses graphics cards only from **NVIDIA (NVENC)**. AMD and Intel cards can be chosen under **Recording → Advanced**, but nobody has tested them yet. Without them your processor does the encoding.
 
 To build the ZIP file you also need the MSVC build tools. In PowerShell, inside the cloned folder:
 
@@ -127,7 +128,7 @@ This downloads a fixed version of FFmpeg, checks its checksum, packs everything 
 1. Extract the whole ZIP file, and keep its `ffmpeg` folder beside `lith-client.exe`. You do not have to install FFmpeg or the Visual C++ runtime.
 2. Run `lith-client.exe`. Windows may warn that the publisher is unknown.
 3. For the first test, choose **Processor** under **Recording → Advanced → Record with**. Lith records the primary display.
-4. Keep the window open. There is no tray icon on Windows yet, so closing the window quits Lith.
+4. You can close the window. Lith keeps running in the tray, where Windows may hide its icon behind the **^** arrow. Right-click the icon and choose **Quit Lith** to stop it.
 
 Testing it? Follow the [Windows test checklist](docs/windows-testing.md).
 
@@ -139,6 +140,7 @@ Testing it? Follow the [Windows test checklist](docs/windows-testing.md).
 - **Audio:** choose an output device under **Recording**. Lith records what that device plays, and reopens it if it disconnects or the default changes. That includes the sound Lith plays when a replay is saved; you can turn it off under **Settings → Startup and alerts**.
 - **Sound problems:** **Diagnostics** counts short gaps, lost blocks and interruptions by the device, and shows how long the last save took.
 - **Shortcuts:** set them under **Settings → Shortcuts**. If another program uses one, choose a different one.
+- **Installer:** it installs Lith for you alone, without administrator rights, into `%LOCALAPPDATA%\Programs\Lith`. A newer one updates it. Uninstall it in Windows' settings; your clips, your settings and the replay buffer stay. To build it from the ZIP on Linux, install `nsis` and run `packaging/package-windows-installer.sh`.
 - **Files:** settings are in `%APPDATA%\Lith`, the replay buffer in `%LOCALAPPDATA%\Lith\Replay`, and clips in `%USERPROFILE%\Videos\Lith`.
 - **Logs:** `ffmpeg.log` (the encoder's messages) and `crash.log` (Lith's own crashes), both in `%LOCALAPPDATA%\Lith`.
 - **FFmpeg licensing:** FFmpeg is a separate program under the GPL, version 3. Its licence, its origin and where to find its source code are in the `ffmpeg` folder. If you pass the ZIP file on, those duties pass on to you.
@@ -165,24 +167,26 @@ You can close the window while you play. Lith keeps running in the tray; right-c
 - **Instant replay:** save the last 2 seconds to 10 minutes. High quality settings can shorten the longest replays.
 - **Continuous recording:** record a whole session while instant replay keeps running.
 - **Sound your way:** desktop audio and your microphone, mixed or as separate tracks. On Linux you can record only the applications you choose.
-- **Graphics card encoding:** VAAPI or NVENC on Linux and NVENC on Windows when available, the processor otherwise.
-- **Crash recovery:** if the encoder fails, Lith restarts it and keeps the finished footage.
+- **Graphics card encoding:** VAAPI or NVENC on Linux and NVENC on Windows when available, the processor otherwise. H.264 by default, HEVC if you choose it and the card can do it, and for screens wider than 4096 pixels.
+- **Safe footage:** Lith restarts a failed encoder, keeps your footage when the disk is full, and turns a recording that a crash interrupted into a clip.
 
 ### Clips
 
-Search, sort, rename and favorite your clips, and group them by game. **Smart Export** makes a copy that fits under a file size limit, such as 10 MB.
+Search your clips by name, game or date, sort, rename and favorite them, and group them by game. If you like, instant replay turns itself on when a Steam game starts. **Smart Export** makes a copy that fits under a file size limit, such as 10 MB.
 
-<img src="docs/images/clips.png" alt="The Clips page: a search box, game filters and a grid of clip pictures">
+<img src="docs/images/clips.png" alt="The Clips page: a search box, a time filter, game filters and a grid of clip pictures">
 
 ### Studio
 
-Cut clips on a timeline, and drag in text, pictures or music. Edits save themselves and can be undone.
+Cut clips on a timeline, and drag in text, pictures or music. Export in the shape of the video or as 9:16, 1:1 or 16:9, in the size and quality you choose. Edits save themselves and can be undone.
 
 <img src="docs/images/studio.png" alt="Studio: a video preview above a timeline with text, picture, video and sound tracks">
 
 ### Out of the way
 
-On Linux, Lith runs from the tray with its window closed, can open at login, and tells you when a replay is saved. It also has dark and light themes.
+Lith runs from the tray with its window closed and tells you when a replay is saved. It can also open at login. It also has dark and light themes.
+
+Lith does not go online by itself. Only **Settings → About → Look for updates** asks GitHub for the list of releases, without sending anything about you.
 
 ## Settings and controls
 
@@ -199,7 +203,7 @@ The defaults are 30 seconds at 30 FPS. Changes under **Recording** apply the nex
 
 The microphone is off until you turn it on.
 
-Under **Settings → Startup and alerts**, Lith can turn on instant replay when it opens and play a sound for each saved replay. A sound also warns you if recording fails. On Linux it can open at login and show notifications too. Alert sounds end up in recordings of desktop audio.
+Under **Settings → Startup and alerts**, Lith can turn on instant replay when it opens and play a sound for each saved replay. A sound also warns you if recording fails. It can also open at login and show notifications. Alert sounds end up in recordings of desktop audio.
 
 <details>
 <summary>Keyboard shortcuts inside Lith</summary>
@@ -232,7 +236,7 @@ Deleted clips go to your desktop's trash, where you can restore them.
 | `lith-client save` | Save the current replay and print the clip's path |
 | `lith-client toggle` | Turn instant replay on or off |
 | `lith-client --background` | Start hidden in the tray (used when opening at login) |
-| `lith-client --check` | Check `ffmpeg`, `ffprobe` and the available H.264 encoders |
+| `lith-client --check` | Check `ffmpeg`, `ffprobe` and the available encoders |
 
 </details>
 
@@ -243,7 +247,7 @@ Open **Diagnostics** first. It shows the encoder in use, dropped frames and rece
 | Problem | What to try |
 | --- | --- |
 | The wrong screen is recorded | On Linux, use **Recording → Choose another screen**, then turn on instant replay again. |
-| FFmpeg or encoder errors | Run `lith-client --check` to see which `ffmpeg`, `ffprobe` and H.264 encoders Lith finds. |
+| FFmpeg or encoder errors | Run `lith-client --check` to see which `ffmpeg`, `ffprobe` and encoders Lith finds. |
 | No desktop audio on Linux | Run `pactl info`. Lith needs `pipewire-pulse` or PulseAudio, and an FFmpeg with the `pulse` input. |
 | The encoder keeps failing | Choose **Processor** under **Recording → Advanced**. If that works, check the graphics driver (on Linux with `vainfo` or `nvidia-smi`). |
 | Dropped frames keep rising | Use graphics card encoding, then lower the frame rate or resolution. |
@@ -272,7 +276,7 @@ Some Linux desktops do not let applications register global shortcuts. Add short
 | Automated tests on Linux | Pass |
 | 1080p at 60 FPS for 60 seconds, generated video | Passes with VAAPI on an RX 9060 XT and with software encoding on a Ryzen 5 5600 |
 | Sound in time with video | Within 0.1 s in a test audio setup |
-| Tray icon, closing and reopening the window | Tested on KDE Plasma (Wayland) |
+| Tray icon, closing and reopening the window | Tested on KDE Plasma (Wayland). Not tested on a real Windows PC yet |
 | Real screen, game and microphone capture on Linux | Not tested yet |
 | GNOME, Sway, Hyprland | Not tested yet |
 | NVENC | Implemented, not tested on a real card |
@@ -281,7 +285,7 @@ Some Linux desktops do not let applications register global shortcuts. Add short
 
 Known limits:
 
-- Lith records one screen at a time.
+- Lith records one screen or one window at a time. On Windows the screen is the main one.
 - Clip lengths are approximate, because footage is stored in pieces of about two seconds.
 - There is no live microphone level meter.
 

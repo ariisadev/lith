@@ -1,11 +1,15 @@
 mod clips;
 mod controls;
 mod diagnostics;
+mod ellipsis;
+#[cfg(test)]
+mod harness;
 mod library;
 mod meter;
 mod motion;
 mod overview;
 pub mod preferences;
+mod reveal;
 mod settings;
 mod studio;
 mod style;
@@ -18,7 +22,8 @@ use crate::recorder::{AudioTrackMode, Settings};
 use crate::smart_export;
 use crate::status::{Board, Request, Status};
 use crate::studio::{Extra, edit::Draft};
-use clips::GameFilter;
+use crate::updates;
+use clips::{GameFilter, When};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::scrollable::{AbsoluteOffset, RelativeOffset};
 use iced::widget::{column, container, row, space, stack, text};
@@ -31,7 +36,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use studio::Studio;
+use studio::{ExportJob, Studio};
 use timeline::Selected;
 use tokio::sync::mpsc;
 
@@ -57,6 +62,10 @@ pub fn run(
                     window,
                     scan,
                     iced::system::theme().map(Message::SystemTheme),
+                    Task::future(async {
+                        motion::set_system_still(crate::desktop::reduced_motion().await);
+                    })
+                    .discard(),
                 ]),
             )
         },
@@ -94,10 +103,16 @@ const SIDEBAR: f32 = 212.0;
 const RAIL: f32 = 76.0;
 /// The backdrop shows this much around the page.
 const FRAME: f32 = 10.0;
+const BARS_BELOW: f32 = 20.0;
+/// A second Delete answers the question only after this.
+const TIME_TO_READ: Duration = Duration::from_millis(400);
 const NAV_ITEM: f32 = 46.0;
 const NAV_GAP: f32 = 4.0;
 /// Previews kept in memory, about 520 kB each.
 const PREVIEW_LIMIT: usize = 100;
+
+/// How long a second quit counts as an answer to the first.
+const QUIT_AGAIN: Duration = Duration::from_secs(10);
 
 fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -124,6 +139,19 @@ enum Tab {
     Studio,
 }
 
+/// The search for a newer version, which only starts when asked for. The channel is not saved:
+/// it starts as the one that the running version came from.
+struct Search {
+    channel: updates::Channel,
+    state: Checked,
+}
+
+enum Checked {
+    Not,
+    Asking,
+    Done(Result<updates::Found, String>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Field {
     Duration,
@@ -132,6 +160,7 @@ enum Field {
     Resolution,
     Output,
     Encoder,
+    Codec,
     Shortcut,
     AudioSource,
     MicrophoneSource,
@@ -149,6 +178,7 @@ struct Form {
     resolution: String,
     output: String,
     encoder: String,
+    codec: String,
     shortcut: String,
     toggle_shortcut: String,
     audio: bool,
@@ -160,12 +190,15 @@ struct Form {
     microphone: crate::recorder::MicrophoneSettings,
     microphone_volume: String,
     audio_tracks: AudioTrackMode,
+    hide_border: bool,
+    app: Option<String>,
     prefix: String,
     export_presets: String,
     mode: String,
     accent: String,
     auto_game_detection: bool,
     behavior: Behavior,
+    never_replay_for: Vec<String>,
     reduce_motion: bool,
 }
 
@@ -182,6 +215,7 @@ impl From<&Preferences> for Form {
                 .map_or_else(|| "Source".into(), |(w, h)| format!("{w}x{h}")),
             output: s.output.display().to_string(),
             encoder: s.encoder.clone(),
+            codec: s.codec.clone(),
             shortcut: s.shortcut.clone(),
             toggle_shortcut: s.toggle_shortcut.clone(),
             audio: s.audio,
@@ -193,12 +227,15 @@ impl From<&Preferences> for Form {
             microphone: s.microphone.clone(),
             microphone_volume: s.microphone.volume.to_string(),
             audio_tracks: s.audio_tracks,
+            hide_border: s.hide_border,
+            app: s.app.clone(),
             prefix: s.filename_prefix.clone(),
             export_presets: prefs.export_presets.join(", "),
             mode: prefs.mode.clone(),
             accent: prefs.accent.clone(),
             auto_game_detection: prefs.auto_game_detection,
             behavior: prefs.behavior,
+            never_replay_for: prefs.never_replay_for.clone(),
             reduce_motion: prefs.reduce_motion,
         }
     }
@@ -232,6 +269,7 @@ impl Form {
         let prefs = Preferences {
             auto_game_detection: self.auto_game_detection,
             behavior: self.behavior,
+            never_replay_for: self.never_replay_for.clone(),
             reduce_motion: self.reduce_motion,
             settings: Settings {
                 output: self.output.clone().into(),
@@ -240,7 +278,10 @@ impl Form {
                 bitrate: self.bitrate.parse().map_err(|_| "Invalid bitrate")?,
                 width,
                 height,
+                hide_border: self.hide_border,
+                app: self.app.clone(),
                 encoder: self.encoder.clone(),
+                codec: self.codec.clone(),
                 shortcut: self.shortcut.trim().to_owned(),
                 toggle_shortcut: self.toggle_shortcut.trim().to_owned(),
                 audio: self.audio,
@@ -280,13 +321,20 @@ enum Message {
     Focused(bool),
     Hover(PathBuf),
     Unhover(PathBuf),
-    #[cfg(target_os = "linux")]
     PickFolder,
-    #[cfg(target_os = "linux")]
+    #[cfg(windows)]
+    HideBorder(bool),
+    #[cfg(windows)]
+    RefreshSources,
+    #[cfg(windows)]
+    Sources(Result<Vec<settings::Source>, String>),
+    #[cfg(windows)]
+    Source(settings::Source),
     FolderPicked(Result<Option<PathBuf>, String>),
     Dismiss,
     DiscardChanges,
     Advanced(bool),
+    Able(Vec<(&'static str, bool)>),
     ReduceMotion(bool),
     #[cfg(unix)]
     CopyCommand(&'static str),
@@ -332,7 +380,11 @@ enum Message {
     Mode(String),
     Accent(String),
     AutoGameDetection(bool),
+    /// Changed on a settings page, or on the Games page where it is saved at once.
     Behavior(Behavior),
+    InstalledGames(Vec<crate::game_detection::Game>),
+    /// Leave a game out of the rule, or take it back in.
+    NeverReplayFor(String),
     Apply,
     Applied(Result<Preferences, String>),
     Scanned(u64, Result<Vec<Clip>, String>),
@@ -347,10 +399,15 @@ enum Message {
     Game(GameFilter),
     OpenGame(GameFilter),
     FavoritesOnly(bool),
+    When(When),
     Favorite(bool),
     FavoriteClip(PathBuf, bool),
     ShowAll,
     CopyReport,
+    UpdateChannel(updates::Channel),
+    CheckUpdates,
+    UpdatesChecked(updates::Channel, Result<updates::Found, String>),
+    Browse(String),
     ContinuousRecording(bool),
     #[cfg(unix)]
     ForgetScreen,
@@ -362,6 +419,8 @@ enum Message {
     RenameText(String),
     Rename,
     ConfirmDelete,
+    /// The height of the bars that float over the page, once they are laid out.
+    Bars(f32),
     CancelDelete,
     Delete,
     Open(PathBuf),
@@ -385,7 +444,7 @@ enum Message {
     StudioSkip(bool),
     StudioStep(i64),
     StudioPreviewed(u64, Result<Preview, String>),
-    StudioPreviewRendered(u64, Result<PathBuf, String>),
+    StudioPreviewRendered(u64, u64, Result<PathBuf, String>),
     StudioPlayerToggle,
     StudioPlayerTick,
     StudioSelect(Selected),
@@ -435,6 +494,11 @@ enum Message {
     /// Where on the video an overlay lies, and its new size if that changed too.
     StudioPlace(usize, u16, u16, Option<u16>),
     StudioPlaced,
+    StudioFormat,
+    StudioFraming(Option<crate::studio::framing::Framing>),
+    StudioPan(u16, u16),
+    StudioExport(crate::studio::framing::Export),
+    StudioCancel,
     StudioChange(studio::Change),
     StudioTrackMute(u32, bool),
     StudioAdd(studio::Adding),
@@ -444,7 +508,7 @@ enum Message {
     StudioZoom(f32),
     StudioSaved(Result<(), String>),
     StudioRender,
-    StudioRendered(Result<PathBuf, String>),
+    StudioRendered(u64, Result<PathBuf, String>),
     StudioBack,
 }
 
@@ -497,11 +561,18 @@ struct App {
     modifiers: keyboard::Modifiers,
     toast: Option<Toast>,
     /// The notices the toast already covered: this window's and the recorder's.
-    noticed: (String, String),
+    noticed: (String, String, u64),
+    bars_height: f32,
     advanced: bool,
+    /// The encoders that work here, and whether each can do HEVC. None until somebody looked.
+    able: Option<Vec<(&'static str, bool)>>,
     /// Several clips are being chosen.
     selecting: bool,
     marked: BTreeSet<PathBuf>,
+    /// The clip that the keys are on while several are being chosen.
+    cursor: Option<PathBuf>,
+    /// Installed Steam games, once the Games page asked for them.
+    installed_games: Option<Vec<crate::game_detection::Game>>,
     notice: String,
     clips: Vec<Clip>,
     previews: HashMap<PathBuf, Result<Preview, String>>,
@@ -512,10 +583,13 @@ struct App {
     sort: String,
     game: GameFilter,
     favorites_only: bool,
+    when: When,
     visible_clips: usize,
     rename: String,
     category: String,
     confirm_delete: bool,
+    /// When that question was asked.
+    asked: Instant,
     loading: bool,
     generation: u64,
     revision: u64,
@@ -526,10 +600,22 @@ struct App {
     /// Film and sound of clips that were opened, if they are to stay loaded.
     loaded: std::collections::VecDeque<studio::Loaded>,
     studio: Studio,
+    export: Option<ExportJob>,
+    /// Counts exports, to tell their results apart.
+    exports: u64,
+    /// Playback renders that have not come back yet.
+    preview_renders: usize,
+    /// When it was last said that quitting would stop an export.
+    quit_asked: Option<Instant>,
     hovered: Option<PathBuf>,
     /// Counts opened pages, so that each one moves into place.
     pages: u64,
+    /// How far the page last moved because the sidebar changed its width.
+    shift: f32,
     bar: Bar,
+    updates: Search,
+    #[cfg(windows)]
+    sources: Option<Result<Vec<settings::Source>, String>>,
     #[cfg(windows)]
     audio_devices: Option<Result<Vec<crate::recorder::windows_audio::Device>, String>>,
     #[cfg(windows)]
@@ -566,9 +652,13 @@ impl App {
             modifiers: keyboard::Modifiers::default(),
             toast: None,
             noticed: Default::default(),
+            bars_height: 0.0,
             advanced: false,
+            able: None,
             selecting: false,
             marked: BTreeSet::new(),
+            cursor: None,
+            installed_games: None,
             notice: String::new(),
             clips: Vec::new(),
             previews: HashMap::new(),
@@ -578,10 +668,12 @@ impl App {
             sort: "Newest".into(),
             game: GameFilter::All,
             favorites_only: false,
+            when: When::Any,
             visible_clips: 50,
             rename: String::new(),
             category: String::new(),
             confirm_delete: false,
+            asked: Instant::now(),
             loading: true,
             generation: 0,
             revision: 0,
@@ -590,10 +682,21 @@ impl App {
             export_encoder: "Auto",
             compression_notice: String::new(),
             studio: Studio::default(),
+            export: None,
+            exports: 0,
+            preview_renders: 0,
+            quit_asked: None,
             loaded: Default::default(),
             hovered: None,
             pages: 0,
+            shift: 0.0,
             bar: Bar::Hidden,
+            updates: Search {
+                channel: updates::Channel::installed(),
+                state: Checked::Not,
+            },
+            #[cfg(windows)]
+            sources: None,
             #[cfg(windows)]
             audio_devices: None,
             #[cfg(windows)]
@@ -648,7 +751,31 @@ impl App {
     }
 
     fn quit(&mut self) -> Task<Message> {
+        if let Some(job) = &self.export
+            && !job.cancelled()
+        {
+            // An export is not thrown away without a word: only quitting again stops it.
+            if self
+                .quit_asked
+                .is_none_or(|asked| asked.elapsed() > QUIT_AGAIN)
+            {
+                self.quit_asked = Some(Instant::now());
+                self.notice = "An export is running. Quit again to stop it.".into();
+                // Quitting from the tray, the words need a window.
+                return match self.window_id {
+                    Some(_) => Task::none(),
+                    None => self.open_window(),
+                };
+            }
+            job.cancel();
+        }
+        // Renders take their files and FFmpeg with them, so they are waited for.
+        self.studio.stop();
         if self.studio.defer_quit() {
+            return Task::none();
+        }
+        if self.export.is_some() || self.preview_renders > 0 {
+            self.studio.quit_when_done();
             return Task::none();
         }
         if let Some(project) = self.studio.unsaved()
@@ -656,6 +783,8 @@ impl App {
         {
             eprintln!("Lith: could not save Studio edits: {error}");
         }
+        // Another copy that starts from here on has to wait instead of asking for this window.
+        self.board.lock().closing = true;
         // The recorder starts finishing now, even if an export keeps this process open.
         let _ = self.sender.send(Command::Shutdown);
         self.studio.stop();
@@ -673,11 +802,15 @@ impl App {
             Bar::Open => Bar::Leaving(Instant::now(), false),
             other => other,
         };
-        let now = (self.notice.clone(), self.shown.notice.clone());
+        let now = (
+            self.notice.clone(),
+            self.shown.notice.clone(),
+            self.shown.notices,
+        );
         if now == self.noticed {
             return;
         }
-        let recorder = now.1 != self.noticed.1;
+        let recorder = (&now.1, now.2) != (&self.noticed.1, self.noticed.2);
         let text = if recorder { &now.1 } else { &now.0 };
         self.toast =
             if text.is_empty() || recorder && self.shown.warning && self.tab == Tab::Overview {
@@ -699,13 +832,28 @@ impl App {
         self.noticed = now;
     }
 
+    /// How much of the lower edge of the page the bars over it take, with a little air.
+    fn covered(&self) -> f32 {
+        if self.toast.is_none() && self.bar == Bar::Hidden {
+            return reveal::EDGE;
+        }
+        // Their height and the gap under them.
+        self.bars_height + BARS_BELOW + reveal::EDGE
+    }
+
     fn show_tab(&mut self, tab: Tab) {
         if self.tab == tab {
             return;
         }
+        let narrow = self.narrow();
         self.tab = tab;
         self.hovered = None;
         self.pages += 1;
+        match (narrow, self.narrow()) {
+            (false, true) => self.shift = SIDEBAR - RAIL,
+            (true, false) => self.shift = RAIL - SIDEBAR,
+            _ => {}
+        }
     }
 
     /// Clips that an action applies to: the marked ones, or the one that is open.
@@ -759,6 +907,10 @@ impl App {
     fn handle_request(&mut self, request: Request) -> Task<Message> {
         match request {
             Request::Reveal if self.window_id.is_some() => Task::none(),
+            #[cfg(windows)]
+            Request::Show if let Some(id) = self.window_id => {
+                window::minimize(id, false).chain(window::gain_focus(id))
+            }
             // Double-clicking the launcher asks for a window that is only just appearing.
             Request::Show
                 if self.window_id.is_some()
@@ -825,13 +977,20 @@ impl App {
 
     fn save_preferences(&mut self, prefs: Preferences) -> Task<Message> {
         self.saving = true;
-        let login_changed = self.prefs.behavior.start_at_login != prefs.behavior.start_at_login;
+        let on = prefs.behavior.start_at_login;
+        let change = (self.prefs.behavior.start_at_login != on).then_some(on);
+        // Only a new folder: one on a disk that is not connected must not block other settings.
+        let moved = self.prefs.settings.output != prefs.settings.output;
         blocking(
             move || {
-                if login_changed {
-                    crate::desktop::set_start_at_login(prefs.behavior.start_at_login)?;
+                if moved {
+                    crate::platform::usable_folder(&prefs.settings.output)?;
                 }
-                preferences::save(&prefs)?;
+                crate::desktop::save_with_login(
+                    change,
+                    crate::desktop::set_start_at_login,
+                    || preferences::save(&prefs),
+                )?;
                 Ok(prefs)
             },
             Message::Applied,
@@ -857,11 +1016,14 @@ impl App {
                 ..
             }) if self.studio.draft.is_none() => {
                 if key == Key::Named(Named::Tab) && !modifiers.control() {
-                    return if modifiers.shift() {
+                    let focus = if modifiers.shift() {
                         iced::widget::operation::focus_previous()
                     } else {
                         iced::widget::operation::focus_next()
                     };
+                    return focus.chain(iced::advanced::widget::operate(reveal::focused(
+                        self.covered(),
+                    )));
                 }
                 if modifiers.control()
                     && let Key::Character(key) = &key
@@ -934,11 +1096,17 @@ impl App {
                     return message.map_or_else(Task::none, |message| self.update(message));
                 }
                 if self.tab == Tab::Clips {
-                    if key == Key::Named(Named::Delete)
-                        && !self.chosen_clips().is_empty()
-                        && !self.confirm_delete
-                    {
-                        return self.update(Message::ConfirmDelete);
+                    // The first press asks and the second one answers.
+                    if key == Key::Named(Named::Delete) && !self.chosen_clips().is_empty() {
+                        // Two at once, or while the window hung, come before anyone could read it.
+                        if self.confirm_delete && self.asked.elapsed() < TIME_TO_READ {
+                            return Task::none();
+                        }
+                        return self.update(if self.confirm_delete {
+                            Message::Delete
+                        } else {
+                            Message::ConfirmDelete
+                        });
                     }
                     if key == Key::Named(Named::Escape) && self.confirm_delete {
                         return self.update(Message::CancelDelete);
@@ -959,7 +1127,13 @@ impl App {
                     };
                     if let Some((index, path)) = step.and_then(|step| self.adjacent_clip(step)) {
                         self.visible_clips = self.visible_clips.max(index + 1);
-                        let select = self.update(Message::Select(path));
+                        // While choosing, the arrows only move; Space marks.
+                        let select = if self.selecting {
+                            self.cursor = Some(path);
+                            Task::none()
+                        } else {
+                            self.update(Message::Select(path))
+                        };
                         // Selecting can narrow the grid, so locate the row afterwards.
                         let offset = AbsoluteOffset {
                             x: None,
@@ -969,6 +1143,12 @@ impl App {
                             select,
                             iced::widget::operation::scroll_to("clip-grid", offset),
                         ]);
+                    }
+                    if key == Key::Named(Named::Space)
+                        && self.selecting
+                        && let Some(path) = self.cursor.clone()
+                    {
+                        return self.update(Message::Select(path));
                     }
                     if key == Key::Named(Named::Enter)
                         && !self.confirm_delete
@@ -992,18 +1172,16 @@ impl App {
                     self.hovered = None;
                 }
             }
-            #[cfg(target_os = "linux")]
             Message::PickFolder => {
                 return Task::perform(crate::desktop::pick_folder(), Message::FolderPicked);
             }
-            #[cfg(target_os = "linux")]
             Message::FolderPicked(result) => match result {
                 Ok(Some(folder)) => self.form.output = folder.display().to_string(),
                 Ok(None) => {}
                 Err(error) => self.notice = format!("Could not open a folder window: {error}"),
             },
             Message::Status(shown) => {
-                if shown.notice != self.shown.notice {
+                if shown.notices != self.shown.notices || shown.notice != self.shown.notice {
                     self.notice.clear();
                 }
                 self.shown = *shown;
@@ -1031,6 +1209,8 @@ impl App {
                     }
                     if toast.leaving.is_some_and(|since| now - since > LEAVE) {
                         self.toast = None;
+                        // The same words may have to be said again.
+                        self.notice.clear();
                     }
                 }
                 self.studio.forget_cut(now);
@@ -1076,12 +1256,23 @@ impl App {
                 self.confirm_delete = false;
                 self.selecting = false;
                 self.marked.clear();
+                if tab == Tab::Games {
+                    return Task::batch([
+                        keep,
+                        blocking(
+                            || Ok(crate::game_detection::installed()),
+                            |games| Message::InstalledGames(games.unwrap_or_default()),
+                        ),
+                    ]);
+                }
                 #[cfg(windows)]
                 if tab == Tab::Recording {
+                    self.sources = None;
                     self.audio_devices = None;
                     self.microphone_devices = None;
                     return Task::batch([
                         keep,
+                        blocking(settings::sources, Message::Sources),
                         blocking(
                             crate::recorder::windows_audio::devices,
                             Message::AudioDevices,
@@ -1136,6 +1327,9 @@ impl App {
                 Field::Resolution => self.form.resolution = value,
                 Field::Output => self.form.output = value,
                 Field::Encoder => self.form.encoder = value,
+                // Shown with its reason, but it cannot be chosen.
+                Field::Codec if value == "AV1" => {}
+                Field::Codec => self.form.codec = value,
                 Field::Shortcut => self.form.shortcut = value,
                 Field::ToggleShortcut => self.form.toggle_shortcut = value,
                 Field::AudioSource => self.form.audio_source = value,
@@ -1144,8 +1338,35 @@ impl App {
                 Field::Prefix => self.form.prefix = value,
                 Field::ExportPresets => self.form.export_presets = value,
             },
+            Message::Behavior(behavior) if self.tab == Tab::Games => {
+                if !self.saving {
+                    let mut prefs = self.prefs.clone();
+                    prefs.behavior = behavior;
+                    return self.save_preferences(prefs);
+                }
+            }
             Message::Behavior(v) => self.form.behavior = v,
-            Message::Advanced(open) => self.advanced = open,
+            Message::InstalledGames(games) => self.installed_games = Some(games),
+            Message::NeverReplayFor(app_id) if !self.saving => {
+                let mut prefs = self.prefs.clone();
+                let before = prefs.never_replay_for.len();
+                prefs.never_replay_for.retain(|other| *other != app_id);
+                if before == prefs.never_replay_for.len() {
+                    prefs.never_replay_for.push(app_id);
+                }
+                return self.save_preferences(prefs);
+            }
+            Message::Advanced(open) => {
+                self.advanced = open;
+                // Asked once, when somebody looks: it starts FFmpeg for each encoder.
+                if open && self.able.is_none() {
+                    return blocking(
+                        || Ok(crate::encoder::able()),
+                        |able| Message::Able(able.unwrap_or_default()),
+                    );
+                }
+            }
+            Message::Able(able) => self.able = Some(able),
             Message::ReduceMotion(on) => {
                 self.form.reduce_motion = on;
                 motion::set_still(on);
@@ -1170,6 +1391,25 @@ impl App {
                 let _ = self.sender.send(Command::SetMicrophone(on));
             }
             Message::AudioTracks(v) => self.form.audio_tracks = v,
+            #[cfg(windows)]
+            Message::HideBorder(v) => self.form.hide_border = v,
+            #[cfg(windows)]
+            Message::RefreshSources => {
+                self.sources = None;
+                return blocking(settings::sources, Message::Sources);
+            }
+            #[cfg(windows)]
+            Message::Sources(sources) => {
+                self.sources = Some(sources.map(|mut sources| {
+                    // The chosen app stays in the list while it is closed.
+                    if let Some(app) = &self.form.app {
+                        settings::keep_source(&mut sources, app);
+                    }
+                    sources
+                }));
+            }
+            #[cfg(windows)]
+            Message::Source(source) => self.form.app = source.app,
             #[cfg(windows)]
             Message::RefreshAudio => {
                 self.audio_devices = None;
@@ -1259,6 +1499,8 @@ impl App {
                         let edited = self.form != Form::from(&self.prefs);
                         let auto_game_detection = prefs.auto_game_detection;
                         let muted = prefs.settings.microphone.muted;
+                        let behavior = prefs.behavior;
+                        let never = prefs.never_replay_for.clone();
                         self.prefs = prefs;
                         if !self.prefs.behavior.keep_loaded {
                             self.loaded.clear();
@@ -1266,6 +1508,9 @@ impl App {
                         if edited && !self.applying {
                             self.form.auto_game_detection = auto_game_detection;
                             self.form.microphone.muted = muted;
+                            self.form.behavior.replay_with_games = behavior.replay_with_games;
+                            self.form.behavior.stop_with_games = behavior.stop_with_games;
+                            self.form.never_replay_for = never;
                         } else {
                             self.form = Form::from(&self.prefs);
                         }
@@ -1291,17 +1536,21 @@ impl App {
                 self.loading = false;
                 match result {
                     Ok(clips) => {
+                        // By path, because thousands of clips can be marked.
+                        let by_path = |clips: &'_ [Clip]| -> HashMap<PathBuf, Clip> {
+                            clips
+                                .iter()
+                                .map(|clip| (clip.path.clone(), clip.clone()))
+                                .collect()
+                        };
+                        let (old, new) = (by_path(&self.clips), by_path(&clips));
                         self.previews.retain(|path, _| {
-                            let find = |clips: &[Clip]| {
-                                clips.iter().find(|clip| &clip.path == path).cloned()
-                            };
-                            find(&self.clips)
-                                .zip(find(&clips))
-                                .is_some_and(|(old, new)| old.same_file(&new))
+                            old.get(path)
+                                .zip(new.get(path))
+                                .is_some_and(|(old, new)| old.same_file(new))
                         });
                         self.clips = clips;
-                        self.thumbnails
-                            .retain(|path| self.clips.iter().any(|clip| &clip.path == path));
+                        self.thumbnails.retain(|path| new.contains_key(path));
                         if !self
                             .clips
                             .iter()
@@ -1312,12 +1561,11 @@ impl App {
                         if self
                             .selected
                             .as_ref()
-                            .is_some_and(|p| !self.clips.iter().any(|c| &c.path == p))
+                            .is_some_and(|path| !new.contains_key(path))
                         {
                             self.selected = None;
                         }
-                        self.marked
-                            .retain(|path| self.clips.iter().any(|clip| &clip.path == path));
+                        self.marked.retain(|path| new.contains_key(path));
                         return self.preview_next();
                     }
                     Err(e) => {
@@ -1354,7 +1602,9 @@ impl App {
                 self.selecting = on;
                 self.confirm_delete = false;
                 self.marked.clear();
+                self.cursor = None;
                 if let Some(open) = self.selected.take().filter(|_| on) {
+                    self.cursor = Some(open.clone());
                     self.marked.insert(open);
                 }
             }
@@ -1372,6 +1622,11 @@ impl App {
                 self.search.clear();
                 self.game = GameFilter::All;
                 self.favorites_only = false;
+                self.when = When::Any;
+            }
+            Message::When(when) => {
+                self.when = when;
+                self.visible_clips = 50;
             }
             Message::Game(game) => {
                 self.game = game;
@@ -1380,6 +1635,7 @@ impl App {
             Message::OpenGame(game) => {
                 self.search.clear();
                 self.favorites_only = false;
+                self.when = When::Any;
                 self.selected = None;
                 return Task::batch([
                     self.update(Message::Game(game)),
@@ -1403,6 +1659,7 @@ impl App {
                         let _ = self.update(Message::Selecting(true));
                     }
                     self.confirm_delete = false;
+                    self.cursor = Some(path.clone());
                     if !self.marked.remove(&path) {
                         self.marked.insert(path);
                     }
@@ -1498,7 +1755,11 @@ impl App {
                     });
                 }
             }
-            Message::ConfirmDelete if self.clip_action_idle() => self.confirm_delete = true,
+            Message::Bars(height) => self.bars_height = height,
+            Message::ConfirmDelete if self.clip_action_idle() => {
+                self.confirm_delete = true;
+                self.asked = Instant::now();
+            }
             Message::CancelDelete => self.confirm_delete = false,
             Message::Delete
                 if self.confirm_delete && self.clip_action_idle() && !self.studio.loading =>
@@ -1594,6 +1855,27 @@ impl App {
                 return self.scan();
             }
             Message::Open(path) => return Task::perform(library::open(path), Message::Opened),
+            Message::UpdateChannel(channel) => {
+                self.updates = Search {
+                    channel,
+                    state: Checked::Not,
+                };
+            }
+            Message::CheckUpdates => {
+                let channel = self.updates.channel;
+                self.updates.state = Checked::Asking;
+                return Task::perform(updates::check(channel), move |result| {
+                    Message::UpdatesChecked(channel, result)
+                });
+            }
+            // The other channel may have been chosen in the meantime.
+            Message::UpdatesChecked(channel, result) if channel == self.updates.channel => {
+                self.updates.state = Checked::Done(result);
+            }
+            Message::UpdatesChecked(..) => {}
+            Message::Browse(address) => {
+                return Task::perform(library::browse(address), Message::Opened);
+            }
             Message::Opened(Err(e)) => self.notice = e,
             Message::Opened(Ok(())) => {}
             Message::ActionDone(result) => {
@@ -1646,6 +1928,7 @@ impl App {
                 .is_some_and(|toast| toast.until.is_some() || toast.leaving.is_some())
             || self.compression.is_some()
             || self.studio.waiting()
+            || self.export.is_some()
         {
             let tick = iced::time::every(Duration::from_millis(250));
             subscriptions.push(tick.map(|_| Message::Tick));
@@ -1710,6 +1993,12 @@ impl App {
             _ => (24.0, if form { 88.0 } else { 28.0 }),
         };
         let page = slide(page, iced::Vector::new(0.0, 22.0), self.pages, true);
+        // However tall the bars are, the last line scrolls out from under them.
+        let bottom = if self.tab == Tab::Clips {
+            bottom
+        } else {
+            f32::max(bottom, self.covered())
+        };
         let page = container(page).width(width + 2.0 * self.margin()).padding(
             iced::Padding::from([0.0, self.margin()])
                 .top(top)
@@ -1730,7 +2019,7 @@ impl App {
             .height(Length::Fill)
             .clip(true)
             .style(style::sheet);
-        container(row![self.sidebar(), sheet])
+        container(row![self.sidebar(), motion::shifted(sheet, self.shift)])
             .padding(iced::Padding::new(FRAME).left(0.0))
             .style(style::recessed)
             .into()
@@ -1767,6 +2056,7 @@ impl App {
                     .width(34)
                     .height(34)
                     .style(style::on_hero)
+                    .ring(style::on_container)
                     .on_press(Message::Dismiss),
                 ),
             )
@@ -1779,44 +2069,96 @@ impl App {
             let shown = !matches!(self.bar, Bar::Leaving(..));
             bars = bars.push(slide(self.unsaved_bar(), below, 0, shown));
         }
-        container(bars.align_x(Alignment::Center))
-            .padding(iced::Padding::from([0.0, self.margin()]).bottom(20))
+        let bars = iced::widget::sensor(bars.align_x(Alignment::Center))
+            .on_show(|size| Message::Bars(size.height))
+            .on_resize(|size| Message::Bars(size.height));
+        container(bars)
+            .padding(iced::Padding::from([0.0, self.margin()]).bottom(BARS_BELOW))
             .align_bottom(Length::Fill)
             .center_x(Length::Fill)
             .into()
     }
 
-    fn sidebar(&self) -> Element<'_, Message> {
+    fn sidebar<'a>(&'a self) -> Element<'a, Message> {
         let narrow = self.narrow();
         let logo = style::logo(NAV_ITEM, !narrow);
-        let items = column![
-            self.nav_item("Overview", style::OVERVIEW, Tab::Overview, "1"),
-            self.nav_item("Clips", style::CLIPS, Tab::Clips, "2"),
-            self.nav_item("Games", style::GAMES, Tab::Games, "3"),
-            space().height(NAV_ITEM / 2.0),
-            self.nav_item("Recording", style::RECORDING, Tab::Recording, "4"),
-            self.nav_item("Settings", style::SETTINGS, Tab::Settings, "5"),
-            self.nav_item("Diagnostics", style::DIAGNOSTICS, Tab::Diagnostics, "6"),
-        ]
-        .spacing(NAV_GAP);
+        let list =
+            |item: &dyn Fn(&'static str, &'static [u8], Tab, char) -> Element<'a, Message>| {
+                column![
+                    item("Overview", style::OVERVIEW, Tab::Overview, '1'),
+                    item("Clips", style::CLIPS, Tab::Clips, '2'),
+                    item("Games", style::GAMES, Tab::Games, '3'),
+                    space().height(NAV_ITEM / 2.0),
+                    item("Recording", style::RECORDING, Tab::Recording, '4'),
+                    item("Settings", style::SETTINGS, Tab::Settings, '5'),
+                    item("Diagnostics", style::DIAGNOSTICS, Tab::Diagnostics, '6'),
+                ]
+                .spacing(NAV_GAP)
+            };
+        let items = list(&|label, icon, tab, key| self.nav_item(label, icon, tab, key));
+        // The same list again, as it looks on the pill.
+        let marked = list(&|label, icon, _, _| nav_label(label, icon, narrow, style::on_container));
         let width = if narrow { RAIL } else { SIDEBAR } - 30.0;
-        let pill = iced::widget::Canvas::new(motion::Marker {
+        let pill = motion::Highlight {
+            content: marked.into(),
             at: nav_top(self.tab),
             size: Size::new(width, NAV_ITEM),
-            vertical: true,
             color: style::container_color,
-        })
-        .width(width);
+            text_color: style::on_container,
+        };
         container(column![
             container(logo).padding(iced::Padding::ZERO.bottom(26)),
-            // A stack is as large as its first layer.
-            stack![pill.height(nav_top(Tab::Diagnostics) + NAV_ITEM), items],
+            stack![items, pill],
             space().height(Length::Fill),
+            self.export_card(),
             self.recorder_card(),
         ])
         .width(if narrow { RAIL } else { SIDEBAR })
         .height(Length::Fill)
         .padding(iced::Padding::from([12, 15]).bottom(4))
+        .into()
+    }
+
+    /// A running export, wherever the header of its clip does not show it.
+    fn export_card(&self) -> Element<'_, Message> {
+        let shown_above = self.tab == Tab::Studio && self.studio.progress.is_some();
+        let Some(job) = self.export.as_ref().filter(|_| !shown_above) else {
+            return space().into();
+        };
+        let percent = *job.progress.lock().unwrap();
+        let cancel = style::icon_button(
+            style::CLOSE,
+            "Cancel export",
+            style::body,
+            Some(Message::StudioCancel),
+        );
+        let card: Element<'_, Message> = if self.narrow() {
+            column![text(format!("{percent}%")).size(style::TINY), cancel]
+                .align_x(Alignment::Center)
+                .into()
+        } else {
+            let words = column![
+                text(format!("Exporting {percent}%"))
+                    .size(style::SMALL)
+                    .font(style::MEDIUM),
+                style::progress(0.0..=100.0, percent as f32),
+            ]
+            .spacing(6);
+            row![words, cancel]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+        };
+        let raised = |theme: &iced::Theme| style::filled_shape(theme.palette().background, 24.0);
+        let inside = if self.narrow() {
+            iced::Padding::from(4)
+        } else {
+            iced::Padding::from([8, 8]).left(16)
+        };
+        column![
+            container(card).padding(inside).style(raised),
+            space().height(style::NEAR)
+        ]
         .into()
     }
 
@@ -1912,33 +2254,17 @@ impl App {
         label: &'static str,
         icon: &'static [u8],
         tab: Tab,
-        key: &str,
+        key: char,
     ) -> Element<'_, Message> {
         // A clip open in Studio still belongs to the library.
         let active = self.tab == tab || (self.tab == Tab::Studio && tab == Tab::Clips);
-        let color = if active {
-            style::on_container
-        } else {
-            style::muted
-        };
         let narrow = self.narrow();
-        let mut content = row![style::icon(icon, 22.0, color)]
-            .spacing(14)
-            .align_y(Alignment::Center);
-        if !narrow {
-            content = content.push(text(label).font(style::MEDIUM));
-        }
-        let content = container(content).center_y(Length::Fill);
-        let button = controls::button(if narrow {
-            content.center_x(Length::Fill)
-        } else {
-            content
-        })
-        .padding([0, if narrow { 0 } else { 18 }])
-        .width(Length::Fill)
-        .height(NAV_ITEM)
-        .style(move |theme, status| style::nav(theme, status, active))
-        .on_press(Message::Navigate(tab));
+        let button = controls::button(nav_label(label, icon, narrow, style::muted))
+            .padding(0)
+            .width(Length::Fill)
+            .height(NAV_ITEM)
+            .style(move |theme, status| style::nav(theme, status, active))
+            .on_press(Message::Navigate(tab));
         if narrow {
             style::tip(
                 button,
@@ -1955,7 +2281,14 @@ impl App {
         let clips = self.filtered_clips();
         let index = clips
             .iter()
-            .position(|clip| self.selected.as_ref() == Some(&clip.path))
+            .position(|clip| {
+                let from = if self.selecting {
+                    &self.cursor
+                } else {
+                    &self.selected
+                };
+                from.as_ref() == Some(&clip.path)
+            })
             .map_or(0, |index| {
                 index
                     .checked_add_signed(step)
@@ -1963,6 +2296,31 @@ impl App {
                     .unwrap_or(index)
             });
         clips.get(index).map(|clip| (index, clip.path.clone()))
+    }
+}
+
+/// The icon and name of a place in the sidebar.
+fn nav_label<'a>(
+    label: &'a str,
+    icon: &'static [u8],
+    narrow: bool,
+    color: fn(&iced::Theme) -> iced::Color,
+) -> Element<'a, Message> {
+    let mut content = row![style::icon(icon, 22.0, color)]
+        .spacing(14)
+        .align_y(Alignment::Center);
+    if !narrow {
+        content = content.push(text(label).font(style::MEDIUM));
+    }
+    let content = container(content)
+        .padding([0, if narrow { 0 } else { 18 }])
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .height(NAV_ITEM);
+    if narrow {
+        content.align_x(Alignment::Center).into()
+    } else {
+        content.into()
     }
 }
 
@@ -2033,6 +2391,139 @@ fn clip_name(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::advanced::widget::operation::focusable;
+
+    /// Tab through a whole page in a window of the default size.
+    fn walk(app: &App, backwards: bool) {
+        let view = app.view(window::Id::unique());
+        let mut screen = harness::Screen::new(view, WINDOW.width, WINDOW.height);
+        let stops = screen.seen().controls.len();
+        assert!(stops > 10);
+        for stop in 0..stops {
+            screen.operate::<()>(if backwards {
+                Box::new(focusable::focus_previous())
+            } else {
+                Box::new(focusable::focus_next())
+            });
+            screen.operate::<()>(Box::new(reveal::focused(app.covered())));
+            let (bounds, visible) = screen.seen().focused.expect("a focused control");
+            assert!(
+                visible && bounds.y >= 0.0 && bounds.y + bounds.height <= WINDOW.height,
+                "stop {stop} is out of sight: {bounds:?}"
+            );
+        }
+    }
+
+    /// Tab to every control of a page in turn and press a key on it.
+    fn press_everywhere(app: &App, pressed: Named) -> Vec<Message> {
+        let view = app.view(window::Id::unique());
+        let mut screen = harness::Screen::new(view, WINDOW.width, WINDOW.height);
+        let stops = screen.seen().controls.len();
+        (0..stops)
+            .flat_map(|_| {
+                screen.operate::<()>(Box::new(focusable::focus_next()));
+                screen.press(pressed).0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_keyboard_uses_lists_sliders_and_game_cards() {
+        let mut app = app();
+        app.tab = Tab::Recording;
+        app.form.audio = true;
+        app.form.microphone.enabled = true;
+        app.form.microphone_volume = "50".into();
+        #[cfg(unix)]
+        {
+            app.pulse_microphones = Some(Ok(vec![crate::recorder::AudioSource::of("usb")]));
+        }
+        #[cfg(windows)]
+        {
+            app.microphone_devices =
+                Some(Ok(vec![crate::recorder::windows_audio::Device::of("usb")]));
+        }
+        let messages = press_everywhere(&app, Named::ArrowRight);
+        let set = |wanted: Field| {
+            messages.iter().find_map(|message| match message {
+                Message::Field(field, value)
+                    if std::mem::discriminant(field) == std::mem::discriminant(&wanted) =>
+                {
+                    Some(value.as_str())
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(set(Field::MicrophoneSource), Some("usb"));
+        assert_eq!(set(Field::MicrophoneVolume), Some("55"));
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::AudioTracks(_)))
+        );
+
+        app.tab = Tab::Games;
+        app.clips = vec![Clip::at("/clips/a.mp4")];
+        assert!(
+            press_everywhere(&app, Named::Enter)
+                .iter()
+                .any(|message| matches!(message, Message::OpenGame(_)))
+        );
+    }
+
+    #[test]
+    fn a_focused_list_keeps_the_keys_that_would_move_among_clips() {
+        let list = style::select(
+            ["Newest", "Oldest", "Name"],
+            Some("Oldest"),
+            |sort: &str| Message::Sort(sort.into()),
+        );
+        let mut screen = harness::Screen::new(list, 200.0, 40.0);
+        screen.operate::<()>(Box::new(focusable::focus_next()));
+        for (key, chosen) in [(Named::ArrowUp, "Newest"), (Named::ArrowDown, "Name")] {
+            let (messages, kept) = screen.press(key);
+            assert!(kept, "{key:?}");
+            assert!(matches!(&messages[..], [Message::Sort(sort)] if sort == chosen));
+        }
+        let (messages, kept) = screen.press(Named::Enter);
+        assert!(kept && messages.is_empty());
+    }
+
+    #[test]
+    fn a_focused_slider_keeps_the_arrows_to_itself() {
+        // Studio steps the playhead with arrows that no control wanted.
+        let slider = || style::slide(0.0..=10.0, 10.0, Message::StudioZoom);
+        let mut screen = harness::Screen::new(slider(), 200.0, 40.0);
+        assert!(!screen.press(Named::ArrowLeft).1);
+        screen.operate::<()>(Box::new(focusable::focus_next()));
+        let (messages, kept) = screen.press(Named::ArrowLeft);
+        assert!(kept && matches!(messages[..], [Message::StudioZoom(9.0)]));
+        // At the end there is nothing to do, and the playhead still stays.
+        let (messages, kept) = screen.press(Named::ArrowRight);
+        assert!(kept && messages.is_empty());
+    }
+
+    #[test]
+    fn tab_keeps_the_focused_control_in_sight() {
+        let mut app = app();
+        for tab in [Tab::Settings, Tab::Recording] {
+            app.tab = tab;
+            walk(&app, false);
+            walk(&app, true);
+        }
+        // The row of games scrolls sideways, and the details of a clip up and down.
+        app.tab = Tab::Clips;
+        app.clips = (0..12)
+            .map(|game| {
+                let mut clip = Clip::at(&format!("/clips/{game}.mp4"));
+                clip.category = Some(format!("A game called {game}"));
+                clip
+            })
+            .collect();
+        app.selected = Some(app.clips[0].path.clone());
+        walk(&app, false);
+        walk(&app, true);
+    }
     use crate::studio::{Project, TimelineClip};
 
     const S: u64 = 1_000_000_000;
@@ -2045,7 +2536,11 @@ mod tests {
     }
 
     fn key(app: &mut App, key: Named) {
-        let _ = app.update(Message::Key(keyboard::Event::KeyPressed {
+        let _ = app.update(Message::Key(pressed(key)));
+    }
+
+    fn pressed(key: Named) -> keyboard::Event {
+        keyboard::Event::KeyPressed {
             key: Key::Named(key),
             modified_key: Key::Named(key),
             physical_key: keyboard::key::Physical::Unidentified(
@@ -2055,7 +2550,191 @@ mod tests {
             modifiers: keyboard::Modifiers::default(),
             text: None,
             repeat: false,
-        }));
+        }
+    }
+
+    #[test]
+    fn the_rule_saves_from_games_and_old_settings_load() {
+        let old: Preferences = toml::from_str("[behavior]\nnotify = false\n").unwrap();
+        assert!(!old.behavior.replay_with_games && !old.behavior.stop_with_games);
+        assert!(old.never_replay_for.is_empty() && !old.behavior.notify);
+        let mut app = app();
+        app.prefs.never_replay_for = vec!["570".into()];
+        app.form = Form::from(&app.prefs);
+        // A save from a settings page must not lose the excluded games.
+        assert_eq!(app.form.preferences().unwrap().never_replay_for, ["570"]);
+    }
+
+    #[test]
+    fn a_long_name_ends_with_dots_inside_its_card() {
+        let mut app = app();
+        app.tab = Tab::Clips;
+        let name = "a very long name ".repeat(4);
+        app.clips = vec![Clip::at(&format!("/clips/{name}.mp4"))];
+        for (width, height) in [(640.0, 480.0), (1200.0, 760.0)] {
+            app.window = Size::new(width, height);
+            let view = app.view(window::Id::unique());
+            let seen = harness::Screen::new(view, width, height).seen();
+            let (shown, bounds) = seen
+                .texts
+                .iter()
+                .find(|(text, _)| text.starts_with("a very"))
+                .expect("the card's title");
+            assert!(shown.ends_with('…'), "{shown}");
+            assert!(bounds.x + bounds.width <= width, "{bounds:?}");
+        }
+    }
+
+    #[test]
+    fn diagnostics_uses_two_columns_where_there_is_room() {
+        let mut app = app();
+        app.tab = Tab::Diagnostics;
+        for (width, height, beside) in [(1200.0, 760.0, true), (640.0, 480.0, false)] {
+            app.window = Size::new(width, height);
+            let view = app.view(window::Id::unique());
+            let seen = harness::Screen::new(view, width, height).seen();
+            let (capture, storage) = (seen.text("Capture"), seen.text("Replay storage"));
+            assert_eq!(capture.y == storage.y, beside, "at {width}");
+        }
+    }
+
+    #[test]
+    fn the_delete_question_is_in_sight_when_delete_would_answer_it() {
+        let mut app = app();
+        app.tab = Tab::Clips;
+        app.clips = vec![Clip::at("/clips/a.mp4")];
+        app.selected = Some(app.clips[0].path.clone());
+        app.confirm_delete = true;
+        for (width, height) in [(640.0, 480.0), (1200.0, 760.0)] {
+            app.window = Size::new(width, height);
+            let view = app.view(window::Id::unique());
+            let seen = harness::Screen::new(view, width, height).seen();
+            for words in ["Move this clip to the trash?", "Move to trash", "Cancel"] {
+                let bounds = seen.text(words);
+                assert!(bounds.y + bounds.height < height, "{words}: {bounds:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_confirmation_takes_over_no_focus() {
+        let mut app = app();
+        app.tab = Tab::Clips;
+        app.clips = vec![Clip::at("/clips/a.mp4")];
+        app.selecting = true;
+        app.marked.insert(app.clips[0].path.clone());
+        for focused in ["Select all", "Add to favorites", "Move to trash"] {
+            app.confirm_delete = false;
+            let view = app.view(window::Id::unique());
+            let mut screen = harness::Screen::new(view, WINDOW.width, WINDOW.height);
+            let words = screen.seen().text(focused);
+            while !screen
+                .seen()
+                .focused
+                .is_some_and(|(button, _)| button.contains(words.center()))
+            {
+                screen.operate::<()>(Box::new(focusable::focus_next()));
+            }
+            let tree = screen.into_tree();
+            key(&mut app, Named::Delete);
+            assert!(app.confirm_delete);
+            let view = app.view(window::Id::unique());
+            let mut screen = harness::Screen::resume(view, WINDOW.width, WINDOW.height, tree);
+            let pressed = screen.press(Named::Enter).0;
+            assert!(pressed.is_empty(), "{focused}: {pressed:?}");
+        }
+    }
+
+    #[test]
+    fn the_recorder_saying_the_same_again_is_shown_again() {
+        let mut app = app();
+        let mut status = Status::default();
+        for press in 0..2 {
+            status.note("Instant replay is off, so nothing was saved");
+            let _ = app.update(Message::Status(Box::new(status.clone())));
+            app.notice_changes();
+            assert!(app.toast.is_some(), "press {press}");
+            // Dismissed and gone.
+            app.toast = None;
+            app.notice_changes();
+        }
+    }
+
+    #[test]
+    fn tab_stops_above_both_floating_bars() {
+        let mut app = app();
+        app.tab = Tab::Settings;
+        app.form.output = "/elsewhere".into();
+        app.notice = "Clip added".into();
+        app.notice_changes();
+        // The bars are measured once they are on the screen.
+        let view = app.view(window::Id::unique());
+        let heights = harness::Screen::new(view, WINDOW.width, WINDOW.height).redraw();
+        for message in heights {
+            let _ = app.update(message);
+        }
+        assert!(app.bars_height > 90.0, "{}", app.bars_height);
+        let view = app.view(window::Id::unique());
+        let mut screen = harness::Screen::new(view, WINDOW.width, WINDOW.height);
+        let top = WINDOW.height - app.covered();
+        // The toast's button and the two of the unsaved bar come last.
+        let stops = screen.seen().controls.len() - 3;
+        for stop in 0..stops {
+            screen.operate::<()>(Box::new(focusable::focus_next()));
+            screen.operate::<()>(Box::new(reveal::focused(app.covered())));
+            let (bounds, visible) = screen.seen().focused.expect("a focused control");
+            let beside = bounds.x < SIDEBAR;
+            assert!(
+                beside || visible && bounds.y + bounds.height <= top,
+                "stop {stop} is covered: {bounds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_row_of_games_gets_a_scrollbar() {
+        let mut app = app();
+        app.tab = Tab::Clips;
+        // The height of the row of chips: it grows by the bar that lies under them.
+        let row = |app: &mut App, games: usize| {
+            app.clips = (0..games)
+                .map(|game| {
+                    let mut clip = Clip::at(&format!("/clips/{game}.mp4"));
+                    clip.category = Some(format!("A game called {game}"));
+                    clip
+                })
+                .collect();
+            let view = app.view(window::Id::unique());
+            let seen = harness::Screen::new(view, WINDOW.width, WINDOW.height).seen();
+            let row = seen.scrolls.iter().find(|(_, held)| held.height < 60.0);
+            row.expect("the row of chips").0.height
+        };
+        assert!(row(&mut app, 10) > row(&mut app, 2) + 10.0);
+    }
+
+    #[test]
+    fn the_same_message_is_shown_again_after_it_has_gone() {
+        let mut app = app();
+        let send = |app: &mut App, message| {
+            let _ = app.update(message);
+            app.notice_changes();
+        };
+        let failed = || Message::Opened(Err("no player".into()));
+        for dismissed in [false, true] {
+            send(&mut app, failed());
+            let toast = app.toast.as_mut().expect("a message");
+            if dismissed {
+                send(&mut app, Message::Dismiss);
+            } else {
+                toast.until = Some(Instant::now() - Duration::from_secs(1));
+                send(&mut app, Message::Tick);
+            }
+            std::thread::sleep(LEAVE + Duration::from_millis(20));
+            send(&mut app, Message::Tick);
+            assert!(app.toast.is_none());
+        }
+        send(&mut app, failed());
+        assert!(app.toast.is_some());
     }
 
     #[test]
@@ -2077,7 +2756,24 @@ mod tests {
         key(&mut app, Named::Enter);
         assert!(app.confirm_delete && !app.acting);
         key(&mut app, Named::Escape);
-        assert!(!app.confirm_delete);
+        assert!(!app.confirm_delete && !app.acting);
+        // Holding the key down answers nothing.
+        key(&mut app, Named::Delete);
+        let mut held = pressed(Named::Delete);
+        if let keyboard::Event::KeyPressed { repeat, .. } = &mut held {
+            *repeat = true;
+        }
+        let _ = app.update(Message::Key(held));
+        assert!(app.confirm_delete && !app.acting);
+        // Nor does a second press before the question can have been read.
+        key(&mut app, Named::Delete);
+        assert!(app.confirm_delete && !app.acting);
+        app.asked -= TIME_TO_READ;
+        // The task that would move the file is dropped, so nothing is trashed.
+        key(&mut app, Named::Delete);
+        assert!(app.acting);
+        app.acting = false;
+        app.confirm_delete = false;
 
         let _ = app.update(Message::Selecting(true));
         let _ = app.update(Message::Select(paths[2].clone()));
@@ -2091,6 +2787,18 @@ mod tests {
         assert_eq!(app.chosen_clips().len(), 1);
         let _ = app.update(Message::Selecting(false));
         assert!(app.marked.is_empty());
+
+        // The keyboard alone: arrows move without marking, Space marks.
+        let _ = app.update(Message::Selecting(true));
+        key(&mut app, Named::ArrowRight);
+        key(&mut app, Named::ArrowRight);
+        assert!(app.marked.is_empty() && app.cursor.as_ref() == Some(&paths[1]));
+        key(&mut app, Named::Space);
+        key(&mut app, Named::ArrowRight);
+        key(&mut app, Named::Space);
+        assert_eq!(app.chosen_clips().len(), 2);
+        key(&mut app, Named::Space);
+        assert_eq!(app.chosen_clips().len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2112,6 +2820,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: Default::default(),
+            framing: None,
+            export: Default::default(),
         };
         // Without an open clip there is nothing to drop on, and Lith says so.
         let _ = app.update(Message::FilesDropped(vec!["a.png".into()], None));
@@ -2193,6 +2903,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: Default::default(),
+            framing: None,
+            export: Default::default(),
         });
         let old = PathBuf::from("/nowhere/old.mp4");
         let _ = app.update(Message::StudioExtra(old.clone(), Err("gone".into())));
@@ -2203,6 +2915,135 @@ mod tests {
         let _ = app.update(Message::StudioUndo);
         let project = app.studio.project.as_ref().unwrap();
         assert_eq!(project.extras(), [&extra("/nowhere/old.mp4")]);
+    }
+
+    #[test]
+    fn a_new_shape_and_a_drag_of_the_picture_can_be_undone() {
+        use crate::studio::framing::{Aspect, Framing};
+        const S: u64 = 1_000_000_000;
+        let mut app = app();
+        app.tab = Tab::Studio;
+        app.studio.project = Some(Project {
+            version: 1,
+            media: "clip.mp4".into(),
+            duration_ns: 5 * S,
+            clips: vec![TimelineClip {
+                position_ns: 0,
+                source_in_ns: 0,
+                source_out_ns: 5 * S,
+                extra: None,
+            }],
+            magnet: true,
+            snap: true,
+            master_volume: 100,
+            audio_tracks: Vec::new(),
+            creative: Default::default(),
+            framing: None,
+            export: Default::default(),
+        });
+        let tall = Framing::new(Aspect::Tall);
+        let framing = |app: &App| app.studio.project.as_ref().unwrap().framing;
+        let _ = app.update(Message::StudioFraming(Some(tall)));
+        let _ = app.update(Message::StudioPan(100, 5000));
+        let _ = app.update(Message::StudioPan(200, 5000));
+        let _ = app.update(Message::StudioPlaced);
+        assert_eq!(framing(&app).unwrap().x, 200);
+        let _ = app.update(Message::StudioUndo);
+        assert_eq!(framing(&app), Some(tall));
+        let _ = app.update(Message::StudioUndo);
+        assert_eq!(framing(&app), None);
+    }
+
+    fn open_in_studio(app: &mut App, media: &str) {
+        let project = Project::of_track(media.into(), 5_000_000_000, 0);
+        let mut project = project;
+        project.clips = vec![TimelineClip {
+            position_ns: 0,
+            source_in_ns: 0,
+            source_out_ns: 5_000_000_000,
+            extra: None,
+        }];
+        app.tab = Tab::Studio;
+        let _ = app.update(Message::ProjectLoaded(Ok((
+            project,
+            None,
+            Some((1920, 1080)),
+            None,
+        ))));
+    }
+
+    #[test]
+    fn an_export_is_kept_and_told_apart_when_another_clip_is_opened() {
+        let mut app = app();
+        open_in_studio(&mut app, "one.mp4");
+        let _ = app.update(Message::StudioRender);
+        let first = app.exports;
+        assert!(app.studio.progress.is_some());
+        let _ = app.update(Message::EditClip("two.mp4".into()));
+        open_in_studio(&mut app, "two.mp4");
+        // It is still there to be seen and cancelled, and no second one starts beside it.
+        assert!(app.studio.progress.is_none());
+        let _ = app.update(Message::StudioRender);
+        assert_eq!(app.exports, first);
+        // Back at its own clip, the header has it again.
+        let _ = app.update(Message::EditClip("one.mp4".into()));
+        open_in_studio(&mut app, "one.mp4");
+        assert!(app.studio.progress.is_some());
+        let _ = app.update(Message::StudioCancel);
+        assert!(app.export.as_ref().unwrap().cancelled());
+        // The result of another export changes nothing.
+        let _ = app.update(Message::StudioRendered(first + 1, Ok("x.mp4".into())));
+        assert!(app.export.is_some());
+        let _ = app.update(Message::EditClip("two.mp4".into()));
+        open_in_studio(&mut app, "two.mp4");
+        let _ = app.update(Message::StudioRendered(first, Ok("one-edited.mp4".into())));
+        assert!(app.export.is_none() && app.studio.progress.is_none());
+        let _ = app.update(Message::StudioRender);
+        assert_eq!(app.exports, first + 1);
+    }
+
+    #[test]
+    fn quitting_asks_about_an_export_and_waits_for_every_render() {
+        let mut app = app();
+        app.window_id = Some(window::Id::unique());
+        open_in_studio(&mut app, "one.mp4");
+        let _ = app.update(Message::StudioRender);
+        let _ = app.update(Message::StudioPlayerToggle);
+        assert_eq!(app.preview_renders, 1);
+        let _ = app.quit();
+        assert!(app.notice.contains("Quit again"), "{}", app.notice);
+        assert!(!app.export.as_ref().unwrap().cancelled() && !app.board.lock().closing);
+        let _ = app.quit();
+        assert!(app.export.as_ref().unwrap().cancelled() && !app.board.lock().closing);
+        let _ = app.update(Message::StudioRendered(
+            app.exports,
+            Err("Cancelled".into()),
+        ));
+        // The playback render has not come back yet.
+        assert!(!app.board.lock().closing);
+        let _ = app.update(Message::StudioPreviewRendered(
+            0,
+            0,
+            Err("Cancelled".into()),
+        ));
+        assert!(app.board.lock().closing);
+    }
+
+    #[test]
+    fn a_late_preview_of_the_last_clip_does_not_start_a_second_one() {
+        let mut app = app();
+        open_in_studio(&mut app, "one.mp4");
+        let _ = app.update(Message::StudioPlayerToggle);
+        let _ = app.update(Message::EditClip("two.mp4".into()));
+        open_in_studio(&mut app, "two.mp4");
+        let _ = app.update(Message::StudioPlayerToggle);
+        assert!(app.studio.preparing && app.preview_renders == 2);
+        let _ = app.update(Message::StudioPreviewRendered(
+            0,
+            0,
+            Err("Cancelled".into()),
+        ));
+        assert!(app.studio.preparing && app.preview_renders == 1);
     }
 
     #[test]
@@ -2224,6 +3065,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: Default::default(),
+            framing: None,
+            export: Default::default(),
         };
         let mut app = app();
         app.studio.project = Some(project.clone());
@@ -2297,6 +3140,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: Default::default(),
+            framing: None,
+            export: Default::default(),
         });
         let spans = |app: &App| -> Vec<_> {
             let clips = &app.studio.project.as_ref().unwrap().clips;

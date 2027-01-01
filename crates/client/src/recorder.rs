@@ -8,11 +8,10 @@ pub(crate) mod linux_audio;
 pub(crate) mod session;
 #[cfg(windows)]
 pub(crate) mod windows_audio;
+use crate::encoder::{Codec, Plan};
 pub use audio_timeline::SoundReport;
 use audio_timeline::{MicrophoneMute, SoundHealth};
-#[cfg(test)]
-use shared::capture::packed_frame;
-use shared::capture::{Format, FrameGate, FrameMessage};
+use shared::capture::{Format, Frame, FrameGate, FrameMessage};
 #[cfg(unix)]
 mod pipewire_capture;
 #[cfg(unix)]
@@ -35,6 +34,8 @@ use windows_audio::AudioInput;
 const SEGMENT_SECONDS: u32 = 2;
 pub const BUFFER_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BACKLOG_SECONDS: u64 = 2;
+/// How long a picture has to keep a new size before it gets an encoder.
+const SETTLE: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -45,7 +46,12 @@ pub struct Settings {
     pub bitrate: u32,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// Ask Windows to leave out the yellow border around what is recorded.
+    pub hide_border: bool,
+    /// On Windows, the program whose window is recorded instead of the screen.
+    pub app: Option<String>,
     pub encoder: String,
+    pub codec: String,
     pub shortcut: String,
     pub toggle_shortcut: String,
     pub audio: bool,
@@ -100,6 +106,16 @@ impl std::fmt::Display for AudioTrackMode {
 pub struct AudioSource {
     pub id: String,
     label: String,
+}
+
+#[cfg(all(test, unix))]
+impl AudioSource {
+    pub fn of(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            label: id.into(),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -190,7 +206,10 @@ impl Default for Settings {
             bitrate: 6000,
             width: None,
             height: None,
+            hide_border: false,
+            app: None,
             encoder: "Auto".into(),
+            codec: "Auto".into(),
             shortcut: "F9".into(),
             toggle_shortcut: "Alt+F9".into(),
             audio: true,
@@ -240,6 +259,7 @@ impl Settings {
             })
             || self.width.is_some() != self.height.is_some()
             || self.output.as_os_str().is_empty()
+            || self.app.as_deref().is_some_and(str::is_empty)
             || (self.audio
                 && monitor_audio_mode(self)
                 && (self.audio_source.trim().is_empty() || self.audio_source.contains('\0')))
@@ -249,8 +269,9 @@ impl Settings {
             || self.microphone.volume > 100
             || !matches!(
                 self.encoder.as_str(),
-                "Auto" | "Software" | "VAAPI" | "NVENC"
+                "Auto" | "Software" | "VAAPI" | "NVENC" | "AMF" | "QSV"
             )
+            || !matches!(self.codec.as_str(), "Auto" | "H264" | "HEVC")
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -449,10 +470,9 @@ fn spawn_encoder(
                 input.format,
                 "-ar",
                 &input.rate.to_string(),
-                "-ac",
-                &input.channels.to_string(),
-                "-i",
             ])
+            .args(channel_args(input.channels))
+            .arg("-i")
             .arg(&input.path);
         audio_indices.push(audio_indices.len() as u32 + 1);
     }
@@ -501,9 +521,26 @@ fn spawn_encoder(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(crate::platform::encoder_messages());
-    command
+    let child = command
         .spawn()
-        .map_err(|error| crate::platform::media_spawn_error("ffmpeg", error))
+        .map_err(|error| crate::platform::media_spawn_error("ffmpeg", error))?;
+    // A 4K picture takes 500 turns through a pipe of the usual 64 KiB. This is as large as the
+    // system allows by default. If it refuses, the pipe stays as it is.
+    #[cfg(target_os = "linux")]
+    if let Some(stdin) = &child.stdin {
+        use std::os::fd::AsRawFd;
+        unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 1024 * 1024) };
+    }
+    Ok(child)
+}
+
+/// FFmpeg takes four channels for a centre and one rear speaker. Windows means two rear ones, which
+/// would otherwise end up in the middle of the clip.
+fn channel_args(channels: u16) -> [String; 2] {
+    match channels {
+        4 => ["-ch_layout".into(), "quad".into()],
+        _ => ["-ac".into(), channels.to_string()],
+    }
 }
 
 fn audio_output_args(
@@ -626,6 +663,13 @@ impl Drop for EncoderProcess {
 
 struct RecordingProcess {
     child: EncoderProcess,
+    /// The last picture. FFmpeg may still read its memory through the pipe, so it is kept until
+    /// the next one has pushed it out, or until FFmpeg is gone.
+    #[cfg(unix)]
+    lent: Option<Arc<Frame>>,
+    /// The one before a picture that could not be written completely.
+    #[cfg(unix)]
+    failed: Option<Arc<Frame>>,
     #[cfg(windows)]
     input: Option<FrameInput>,
 }
@@ -642,15 +686,25 @@ impl RecordingProcess {
         };
         Self {
             child: EncoderProcess(child),
+            #[cfg(unix)]
+            lent: None,
+            #[cfg(unix)]
+            failed: None,
             #[cfg(windows)]
             input: Some(input),
         }
     }
 
-    fn write(&mut self, frame: &Arc<Vec<u8>>, stop: &AtomicBool) -> io::Result<()> {
+    fn write(&mut self, frame: &Arc<Frame>, stop: &AtomicBool) -> io::Result<()> {
         #[cfg(unix)]
         {
-            write_frame(&mut self.child.0, frame, stop)
+            // Kept from its first byte on: a write that fails can leave a part of it in the pipe.
+            let before = self.lent.replace(frame.clone());
+            let result = write_frame(&mut self.child.0, frame, stop);
+            if result.is_err() {
+                self.failed = before;
+            }
+            result
         }
         #[cfg(windows)]
         {
@@ -683,7 +737,7 @@ impl Drop for RecordingProcess {
 
 #[cfg(any(windows, all(unix, test)))]
 struct FrameInput {
-    sender: mpsc::SyncSender<Arc<Vec<u8>>>,
+    sender: mpsc::SyncSender<Arc<Frame>>,
     completion: mpsc::Receiver<io::Result<()>>,
     thread: JoinHandle<()>,
 }
@@ -691,7 +745,7 @@ struct FrameInput {
 #[cfg(any(windows, all(unix, test)))]
 impl FrameInput {
     fn new(mut stdin: std::process::ChildStdin) -> Self {
-        let (sender, frames) = mpsc::sync_channel::<Arc<Vec<u8>>>(1);
+        let (sender, frames) = mpsc::sync_channel::<Arc<Frame>>(1);
         let (done, completion) = mpsc::sync_channel(1);
         let thread = std::thread::spawn(move || {
             while let Ok(frame) = frames.recv() {
@@ -709,7 +763,7 @@ impl FrameInput {
         }
     }
 
-    fn write(&self, child: &mut Child, frame: Arc<Vec<u8>>, stop: &AtomicBool) -> io::Result<()> {
+    fn write(&self, child: &mut Child, frame: Arc<Frame>, stop: &AtomicBool) -> io::Result<()> {
         self.sender
             .try_send(frame)
             .map_err(|_| io::Error::other("FFmpeg input unavailable"))?;
@@ -750,6 +804,35 @@ impl FrameInput {
     }
 }
 
+/// Put as much of a picture into the encoder's pipe as fits.
+#[cfg(unix)]
+fn fill_pipe(fd: std::os::fd::RawFd, bytes: &[u8], lend: bool) -> io::Result<usize> {
+    #[cfg(target_os = "linux")]
+    if lend {
+        let pages = libc::iovec {
+            iov_base: bytes.as_ptr().cast_mut().cast(),
+            iov_len: bytes.len(),
+        };
+        // The pipe gets the memory itself. Copying 4K at 60 FPS takes most of a core here, and
+        // slows FFmpeg down as well.
+        let lent = unsafe { libc::vmsplice(fd, &pages, 1, libc::SPLICE_F_NONBLOCK) };
+        return usize::try_from(lent).map_err(|_| io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = lend;
+    let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+    usize::try_from(written).map_err(|_| io::Error::last_os_error())
+}
+
+/// Whether the memory of pictures this large can be lent to the pipe. The one before has to be out
+/// of it once a picture is written, because then its memory is used again. Twice the pipe's size
+/// leaves room for a reader that passes pages on instead of copying them, as `cat` does.
+#[cfg(target_os = "linux")]
+fn can_lend(fd: std::os::fd::RawFd, size: usize) -> bool {
+    let holds = unsafe { libc::fcntl(fd, libc::F_GETPIPE_SZ) };
+    usize::try_from(holds).is_ok_and(|holds| holds > 0 && size / 2 >= holds)
+}
+
 #[cfg(unix)]
 fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -768,6 +851,10 @@ fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Resu
     {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(target_os = "linux")]
+    let lend = can_lend(fd, bytes.len());
+    #[cfg(not(target_os = "linux"))]
+    let lend = false;
     let mut remaining = bytes;
     let mut progress = Instant::now();
     let mut stop_deadline = None;
@@ -795,7 +882,7 @@ fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Resu
                 "FFmpeg stopped accepting frames",
             ));
         }
-        match stdin.write(remaining) {
+        match fill_pipe(fd, remaining, lend) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -841,7 +928,7 @@ fn write_frame(process: &mut Child, bytes: &[u8], stop: &AtomicBool) -> io::Resu
 
 fn write_recording_frame(
     process: &mut RecordingProcess,
-    frame: &Arc<Vec<u8>>,
+    frame: &Arc<Frame>,
     stop: &AtomicBool,
     audio: bool,
 ) -> io::Result<()> {
@@ -1212,8 +1299,16 @@ impl AudioInputs {
                     }
                 );
             }
+            // Surround and headphone effects show in the number of channels.
             #[cfg(not(target_os = "linux"))]
-            let _ = settings;
+            {
+                let _ = settings;
+                format!(
+                    "Desktop · {} ({} channels, {} Hz)",
+                    input.name, input.channels, input.rate
+                )
+            }
+            #[cfg(target_os = "linux")]
             format!("Desktop · {}", input.name)
         });
         let microphone = self
@@ -1325,7 +1420,7 @@ impl Shared {
 struct Resumed {
     series: u32,
     run: u32,
-    fit: bool,
+    plan: Option<Plan>,
     format: Option<Format>,
     titles: Option<Vec<String>>,
 }
@@ -1351,7 +1446,7 @@ impl Drop for Buffer {
 #[derive(Default)]
 struct Video {
     format: Option<Format>,
-    last_frame: Option<Arc<Vec<u8>>>,
+    last_frame: Option<Arc<Frame>>,
     /// Origin and slot count of the previous run, for counting slots lost in a restart.
     previous: Option<(Instant, u64)>,
 }
@@ -1381,10 +1476,10 @@ fn writer(
     resumed: Option<Resumed>,
 ) -> io::Result<()> {
     let size = settings.width.zip(settings.height);
-    let (mut selected, args) = crate::encoder::detect(&settings.encoder)?;
-    // Kept after a change to the processor, because footage of two sizes cannot be joined.
-    let fit = selected != "Software";
-    let mut args = crate::encoder::capture_video_args(&args, size, fit);
+    let (mut selected, mut encoder) = crate::encoder::detect(&settings.encoder)?;
+    // Who chooses the processor gets the full size. Automatic must not hand it more than it can do.
+    let fit = settings.encoder != "Software";
+    let mut previous: Option<Plan> = None;
     let mut video = Video::default();
     let mut restarts = std::collections::VecDeque::new();
     let mut series = 0;
@@ -1396,24 +1491,38 @@ fn writer(
         first_run = resumed.run;
         video.format = resumed.format;
         titles = resumed.titles;
-        let large = |(width, height): (u32, u32)| width.max(height) > crate::encoder::LARGEST;
-        let picture = size.or(video.format.map(|format| (format.width, format.height)));
-        if resumed.fit != fit && picture.is_some_and(large) {
-            // The processor and graphics cards record this in two sizes.
-            series += 1;
-            titles = None;
-        }
+        previous = resumed.plan;
     }
-    shared.report.lock().unwrap().fit = fit;
+    if video.format.is_none() {
+        let Some(format) = first_format(&receiver, shared)? else {
+            return Ok(());
+        };
+        video.format = Some(format);
+    }
     for run in first_run.. {
         let inputs = AudioInputs::open(&dir, &settings, shared);
         let current = inputs.titles(settings.audio_tracks);
-        if titles.as_ref().is_some_and(|previous| *previous != current) {
+        let picture = size.or(video.format.map(|format| (format.width, format.height)));
+        let plan = Plan::new(&encoder, picture.unwrap_or_default(), fit, &settings.codec);
+        if settings.codec == "HEVC" && plan.codec != Codec::Hevc {
+            let mut warning = shared.warning.lock().unwrap();
+            warning.get_or_insert_with(|| {
+                format!("{selected} cannot record in HEVC here, so H.264 is used")
+            });
+        }
+        // Pieces of two codecs, sizes or sets of tracks cannot be joined.
+        if titles.as_ref().is_some_and(|previous| *previous != current)
+            || previous
+                .as_ref()
+                .is_some_and(|previous| !previous.joins(&plan))
+        {
             series += 1;
         }
         {
             let mut report = shared.report.lock().unwrap();
-            report.encoder = selected.clone();
+            report.encoder = describe_encoder(&selected, &plan, picture);
+            report.plan = Some(plan.clone());
+            report.series = series;
             report.audio = inputs.describe(&settings);
             report.audio_tracks.insert(series, current.clone());
         }
@@ -1422,18 +1531,22 @@ fn writer(
             &receiver,
             &dir,
             &settings,
-            &args,
+            &plan.args,
             &segment_index(series, run),
             inputs,
             &mut video,
             shared,
         )?;
+        previous = Some(plan);
         let reason = match end {
             End::Stopped => return Ok(()),
             End::FormatChanged => {
                 series += 1;
+                // Counted already, whatever the next run looks like.
+                (previous, titles) = (None, None);
                 *shared.warning.lock().unwrap() =
                     Some("Capture size changed; new replays start from here.".into());
+                settle(&receiver, &mut video, shared)?;
                 None
             }
             End::SoundChanged(reason) => {
@@ -1445,9 +1558,7 @@ fn writer(
             End::Interrupted(reason) => Some(reason),
             End::EncoderFailed(error) => {
                 if settings.encoder == "Auto" && selected != "Software" {
-                    let (software, software_args) = crate::encoder::detect("Software")?;
-                    selected = software;
-                    args = crate::encoder::capture_video_args(&software_args, size, fit);
+                    (selected, encoder) = crate::encoder::detect("Software")?;
                 }
                 Some(error.to_string())
             }
@@ -1473,6 +1584,88 @@ fn writer(
         }
     }
     unreachable!("the run counter is unbounded")
+}
+
+/// Wait for the capture to say what it delivers. None if it ends before that.
+fn first_format(
+    receiver: &mpsc::Receiver<FrameMessage>,
+    shared: &Shared,
+) -> io::Result<Option<Format>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !shared.stop.load(Ordering::Relaxed) {
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(FrameMessage::Format(format)) => {
+                note_format(format, shared)?;
+                return Ok(Some(format));
+            }
+            Ok(FrameMessage::Frame(..)) => shared.queued.release(),
+            Ok(FrameMessage::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "No valid capture frame received within ten seconds",
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Wait until the picture keeps its size. A window that is dragged larger changes it with every
+/// picture, and each size needs an encoder of its own.
+fn settle(
+    receiver: &mpsc::Receiver<FrameMessage>,
+    video: &mut Video,
+    shared: &Shared,
+) -> io::Result<()> {
+    let mut until = Instant::now() + SETTLE;
+    while !shared.stop.load(Ordering::Relaxed) {
+        match receiver.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(FrameMessage::Format(next)) => {
+                note_format(next, shared)?;
+                video.format = Some(next);
+                video.last_frame = None;
+                until = Instant::now() + SETTLE;
+            }
+            Ok(FrameMessage::Frame(_, frame)) => {
+                shared.queued.release();
+                video.last_frame = Some(Arc::new(frame));
+            }
+            // The encoder loop notices the end by itself.
+            Ok(FrameMessage::Stop) | Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+fn note_format(format: Format, shared: &Shared) -> io::Result<()> {
+    if format.width < 2 || format.height < 2 || format.width > 7680 || format.height > 4320 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid capture size",
+        ));
+    }
+    let mut report = shared.report.lock().unwrap();
+    report.source = format!("{}×{} {}", format.width, format.height, format.pixel);
+    if shared.queued.halved() {
+        report.source += ", half the size of the screen";
+    }
+    report.format = Some(format);
+    Ok(())
+}
+
+/// The encoder as Diagnostics shows it, with anything that is not as usual.
+fn describe_encoder(name: &str, plan: &Plan, picture: Option<(u32, u32)>) -> String {
+    let mut words = name.to_owned();
+    words += match plan.codec {
+        Codec::H264 => ", H.264",
+        Codec::Hevc => ", HEVC",
+    };
+    if picture.is_some_and(|(width, height)| width > plan.width + 1 || height > plan.height + 1) {
+        words += &format!(", fitted to {}×{}", plan.width, plan.height);
+    }
+    words
 }
 
 /// Run one encoder until recording stops or its timeline cannot continue.
@@ -1537,19 +1730,9 @@ fn record(
                 if video.format == Some(next) {
                     continue;
                 }
-                if next.width < 2 || next.height < 2 || next.width > 7680 || next.height > 4320 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid capture size",
-                    ));
-                }
+                note_format(next, shared)?;
                 let changed = video.format.replace(next).is_some();
                 video.last_frame = None;
-                {
-                    let mut report = shared.report.lock().unwrap();
-                    report.source = format!("{}×{} {}", next.width, next.height, next.pixel);
-                    report.format = Some(next);
-                }
                 if changed {
                     break End::FormatChanged;
                 }
@@ -1776,8 +1959,9 @@ pub struct BufferReport {
     /// Negotiated capture size and pixel format.
     pub source: String,
     format: Option<Format>,
-    /// Whether large pictures were made to fit graphics cards.
-    fit: bool,
+    /// How the last encoder run was encoded, and its series. There may be no index for it yet.
+    plan: Option<Plan>,
+    series: u32,
     pub written: u64,
     run_written: u64,
     pub dropped: u64,
@@ -1817,9 +2001,33 @@ impl FfmpegRecorder {
 
     #[cfg(windows)]
     pub fn start(settings: Settings, buffer: Option<Buffer>) -> io::Result<Self> {
-        Self::start_with(settings, buffer, |sender, stop, _, fps, queued| {
-            shared::capture::windows::capture_primary(fps, sender, queued, stop)
-        })
+        use shared::capture::windows;
+        let refused = settings
+            .hide_border
+            .then(|| windows::allow_borderless().err())
+            .flatten();
+        let border = !settings.hide_border || refused.is_some();
+        let app = settings.app.clone();
+        let warn = |shared: &Shared, reason: String| {
+            *shared.warning.lock().unwrap() = Some(format!(
+                "Recording with the yellow border, because {reason}"
+            ));
+        };
+        // Windows can still refuse when the capture starts, on its own thread.
+        let (hand_over, shared) = mpsc::sync_channel::<Shared>(1);
+        let recorder = Self::start_with(settings, buffer, move |sender, stop, _, fps, queued| {
+            let kept = |reason| {
+                if let Ok(shared) = shared.recv() {
+                    warn(&shared, reason);
+                }
+            };
+            windows::capture(fps, app.as_deref(), border, kept, sender, queued, stop)
+        })?;
+        if let Some(reason) = refused {
+            warn(&recorder.shared, reason);
+        }
+        let _ = hand_over.send(recorder.shared.clone());
+        Ok(recorder)
     }
 
     fn start_with(
@@ -1876,14 +2084,18 @@ impl FfmpegRecorder {
                 settings.width,
                 settings.height,
                 settings.encoder.clone(),
+                settings.codec.clone(),
+                settings.app.clone(),
             )
         };
         let old = buffer.report.clone();
+        // A run that ended before its first picture left no index, but its settings are known.
+        let series = series.max(old.series);
         let resumed = if same(&settings) == same(&buffer.settings) {
             Resumed {
                 series,
                 run,
-                fit: old.fit,
+                plan: old.plan,
                 format: old.format,
                 titles: old.audio_tracks.get(&series).cloned(),
             }
@@ -1891,7 +2103,7 @@ impl FfmpegRecorder {
             Resumed {
                 series: series + 1,
                 run,
-                fit: false,
+                plan: None,
                 format: None,
                 titles: None,
             }
@@ -1902,6 +2114,8 @@ impl FfmpegRecorder {
             bytes: old.bytes,
             source: old.source,
             format: old.format,
+            series: resumed.series,
+            plan: resumed.plan.clone(),
             ..BufferReport::default()
         };
         let gate = buffer.gate.clone();
@@ -1943,6 +2157,9 @@ impl FfmpegRecorder {
     ) -> Self {
         // Footage that is continued already uses some of what was free before.
         let free = crate::platform::free_space(&dir).map(|free| free + report.bytes);
+        // Somebody who chooses the processor or a size gets that, however slow it is.
+        let in_full =
+            settings.encoder == "Software" || settings.width.is_some_and(|width| width > 4096);
         let shared = Shared {
             fps: settings.fps,
             gate,
@@ -1951,7 +2168,7 @@ impl FfmpegRecorder {
             done: Arc::default(),
             run_start: Arc::default(),
             warning: Arc::default(),
-            queued: Arc::new(FrameGate::new(settings.fps)),
+            queued: Arc::new(FrameGate::new(settings.fps).in_full(in_full)),
             report: Arc::new(Mutex::new(report)),
             microphone_mute: MicrophoneMute::new(settings.microphone.muted),
             sound: Arc::default(),
@@ -2153,6 +2370,8 @@ impl FfmpegRecorder {
             if let Some(thread) = self.keeper.take() {
                 let _ = thread.join();
             }
+            // It stays for a while with its footage, but takes no more pictures.
+            self.shared.queued.free_spares();
             let mut known = self.shared.gate.lock().unwrap();
             if let Ok((_, segments)) =
                 completed_segments(&self.dir, &mut known, self.segment_count())
@@ -2336,6 +2555,26 @@ impl Drop for Intermediates {
 }
 
 /// Join segments that sit directly in `snapshot` into one verified, newly named clip.
+/// Whether a segment's table of streams names HEVC, which is stream type 0x24.
+fn holds_hevc(segment: &Path) -> io::Result<bool> {
+    let mut head = Vec::new();
+    File::open(segment)?
+        .take(TS_PACKET as u64 * 20)
+        .read_to_end(&mut head)?;
+    Ok(head.as_chunks::<TS_PACKET>().0.iter().any(|packet| {
+        // The table begins right after the header and a zero, with number 2.
+        packet[0] == 0x47
+            && packet[1] & 0x40 != 0
+            && packet[3] & 0x30 == 0x10
+            && packet[4] == 0
+            && packet[5] == 2
+            && {
+                let information = usize::from(packet[15] & 0x0f) << 8 | usize::from(packet[16]);
+                packet.get(17 + information) == Some(&0x24)
+            }
+    }))
+}
+
 /// How long FFmpeg may take to join this many bytes. A slow external disk that is read and written
 /// at once manages less than 10 MB/s, and a recording that times out would do so on every retry.
 fn export_limit(bytes: u64) -> Duration {
@@ -2361,6 +2600,9 @@ fn export_segments(
     let mut intact = true;
     let mut sources = Vec::new();
     let mut total = 0;
+    let hevc = segments
+        .first()
+        .is_some_and(|(file, _)| holds_hevc(file).unwrap_or(false));
     for (file, duration) in segments {
         let mut name = file.file_name().unwrap().to_string_lossy().into_owned();
         sources.push(name.clone());
@@ -2428,6 +2670,8 @@ fn export_segments(
             ])
             .arg(&list_path)
             .args(["-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-n"])
+            // Apple's players know HEVC only by this name.
+            .args(if hevc { &["-tag:v", "hvc1"][..] } else { &[] })
             // Short segments can overlap their neighbour. Clamp DTS only: setts defaults PTS
             // to DTS, so video PTS is passed explicitly. Audio PTS equals DTS and moves with it.
             .args(["-bsf:v", "setts=pts=PTS:dts=max(DTS\\,PREV_OUTDTS+1)"])
@@ -2529,6 +2773,19 @@ pub(crate) mod tests {
         Cleanup(dir)
     }
 
+    /// Whether a finished clip can be read to its end.
+    fn assert_plays(clip: &Path) {
+        let mut command = crate::platform::tool("ffmpeg");
+        command.args(["-v", "error", "-xerror", "-i"]).arg(clip);
+        assert!(
+            command
+                .args(["-f", "null", "-"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
     fn assert_decodes(path: &Path) {
         assert!(
             Command::new("ffmpeg")
@@ -2554,7 +2811,7 @@ pub(crate) mod tests {
         let stop = AtomicBool::new(true);
         let began = Instant::now();
         let error = input
-            .write(&mut child.0, Arc::new(vec![0; 1024 * 1024]), &stop)
+            .write(&mut child.0, Arc::new(vec![0; 1024 * 1024].into()), &stop)
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         child.0.wait().unwrap();
@@ -2585,6 +2842,50 @@ pub(crate) mod tests {
                 .spawn()
                 .unwrap(),
         )
+    }
+
+    /// The memory of pictures is lent to FFmpeg and used again. A slow reader must still get
+    /// every picture as it was written.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn lent_pictures_arrive_unchanged_at_a_slow_reader() {
+        use std::os::fd::AsRawFd;
+        // Lent, just large enough for that, and two that are copied.
+        for size in [3 << 20, 2 << 20, 1 << 20, 300_000] {
+            let mut child = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let fd = child.stdin.as_ref().unwrap().as_raw_fd();
+            unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, 1 << 20) };
+            assert_eq!(can_lend(fd, size), size >= 2 << 20);
+            let mut output = child.stdout.take().unwrap();
+            let gate = FrameGate::new(30).in_full(true);
+            let reader = std::thread::spawn(move || {
+                let mut picture = vec![0; size];
+                for number in 1..=40u8 {
+                    // Held up in the middle of a picture, too.
+                    let (first, second) = picture.split_at_mut(size / 3);
+                    output.read_exact(first).unwrap();
+                    std::thread::sleep(Duration::from_millis(3));
+                    output.read_exact(second).unwrap();
+                    let wrong = picture.iter().filter(|byte| **byte != number).count();
+                    assert_eq!(wrong, 0, "picture {number} of {size} bytes");
+                }
+                assert_eq!(output.read(&mut [0]).unwrap(), 0);
+            });
+            let mut process = RecordingProcess::new(child);
+            let stop = AtomicBool::new(false);
+            for number in 1..=40u8 {
+                let source = vec![number; size];
+                let frame =
+                    shared::capture::packed_frame(&gate, &source, 0, size, 0, size as u32 / 4, 1);
+                process.write(&Arc::new(frame.unwrap()), &stop).unwrap();
+            }
+            process.close_input();
+            reader.join().unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -2767,10 +3068,13 @@ pub(crate) mod tests {
                 while !stop.load(Ordering::Relaxed) {
                     let time = origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
                     std::thread::sleep(time.saturating_duration_since(Instant::now()));
-                    if !queued.claim() {
+                    if !queued.claim(1000) {
                         dropped.fetch_add(1, Ordering::Relaxed);
                     } else if sender
-                        .try_send(FrameMessage::Frame(time, vec![index as u8; 320 * 180 * 4]))
+                        .try_send(FrameMessage::Frame(
+                            time,
+                            vec![index as u8; 320 * 180 * 4].into(),
+                        ))
                         .is_ok()
                     {
                         sent.fetch_add(1, Ordering::Relaxed);
@@ -2881,7 +3185,7 @@ pub(crate) mod tests {
                     .map_err(io::Error::other)?;
                 let stale = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
                 sender
-                    .try_send(FrameMessage::Frame(stale, vec![7; 320 * 180 * 4]))
+                    .try_send(FrameMessage::Frame(stale, vec![7; 320 * 180 * 4].into()))
                     .map_err(io::Error::other)?;
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(10));
@@ -2928,11 +3232,11 @@ pub(crate) mod tests {
                     }))
                     .map_err(io::Error::other)?;
                 while !stop.load(Ordering::Relaxed) {
-                    if queued.claim() {
+                    if queued.claim(1000) {
                         let level = u8::from(flash.load(Ordering::Relaxed)) * 255;
                         let frame = vec![level; 320 * 180 * 4];
                         sender
-                            .try_send(FrameMessage::Frame(Instant::now(), frame))
+                            .try_send(FrameMessage::Frame(Instant::now(), frame.into()))
                             .map_err(io::Error::other)?;
                     }
                     std::thread::sleep(Duration::from_millis(33));
@@ -2983,9 +3287,12 @@ pub(crate) mod tests {
                     }))
                     .map_err(io::Error::other)?;
                 while !stop.load(Ordering::Relaxed) {
-                    if queued.claim() {
+                    if queued.claim(1000) {
                         sender
-                            .try_send(FrameMessage::Frame(Instant::now(), vec![9; 320 * 180 * 4]))
+                            .try_send(FrameMessage::Frame(
+                                Instant::now(),
+                                vec![9; 320 * 180 * 4].into(),
+                            ))
                             .map_err(io::Error::other)?;
                     }
                     std::thread::sleep(Duration::from_millis(33));
@@ -3209,10 +3516,10 @@ pub(crate) mod tests {
                 let time = origin + Duration::from_secs_f64(f64::from(frame) / f64::from(fps));
                 std::thread::sleep(time.saturating_duration_since(Instant::now()));
                 late.fetch_max(time.elapsed().as_millis() as u32, Ordering::Relaxed);
-                if queued.claim() {
+                if queued.claim(1000) {
                     let shade = 40 + ((from + frame) * 9 % 180) as u8;
                     sender
-                        .try_send(FrameMessage::Frame(time, vec![shade; 320 * 180 * 4]))
+                        .try_send(FrameMessage::Frame(time, vec![shade; 320 * 180 * 4].into()))
                         .map_err(io::Error::other)?;
                 }
             }
@@ -3563,6 +3870,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_wish_for_hevc_is_met_or_answered() {
+        let card = crate::encoder::detect("Auto").unwrap().0;
+        let able = crate::encoder::able().contains(&(card.as_str(), true));
+        for (encoder, codec) in [
+            ("Software", "h264"),
+            ("Auto", if able { "hevc" } else { "h264" }),
+        ] {
+            let buffer = scratch_dir(&format!("codec-{encoder}"));
+            let settings = Settings {
+                output: buffer.0.join("clips"),
+                duration: 8,
+                fps: 30,
+                encoder: encoder.into(),
+                width: Some(1280),
+                height: Some(720),
+                codec: "HEVC".into(),
+                audio: false,
+                ..Settings::default()
+            };
+            let mut recorder = FfmpegRecorder::start_in(
+                settings,
+                buffer.0.clone(),
+                counting_capture(0, Arc::default()),
+            );
+            wait_until("a finished piece", &recorder, || {
+                recorder.report().available_seconds > 0.0
+            });
+            let clip = recorder.snapshot().unwrap().save().unwrap();
+            assert_plays(&clip);
+            let probe = Command::new("ffprobe")
+                .args(["-v", "error", "-show_entries", "stream=codec_name"])
+                .args(["-of", "csv=p=0"])
+                .arg(&clip)
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), codec);
+            let (shown, warning) = (recorder.report().encoder, recorder.take_warning());
+            if codec == "hevc" {
+                assert!(shown.contains("HEVC") && warning.is_none(), "{shown}");
+            } else {
+                assert!(shown.contains("H.264"), "{shown}");
+                assert!(warning.unwrap().contains("cannot record in HEVC"));
+            }
+            recorder.stop();
+        }
+    }
+
+    #[test]
     fn capture_size_change_continues_in_a_separate_series() {
         let buffer = scratch_dir("resize");
         let settings = Settings {
@@ -3597,11 +3952,11 @@ pub(crate) mod tests {
                             }))
                             .map_err(io::Error::other)?;
                     }
-                    if queued.claim() {
+                    if queued.claim(1000) {
                         // Pure green shows whether the colour matrix and tags agree.
                         let frame = [0, 255, 0, 0].repeat((size.0 * size.1) as usize);
                         sender
-                            .try_send(FrameMessage::Frame(Instant::now(), frame))
+                            .try_send(FrameMessage::Frame(Instant::now(), frame.into()))
                             .map_err(io::Error::other)?;
                     }
                     std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(fps)));
@@ -3648,6 +4003,70 @@ pub(crate) mod tests {
         resize.store(true, Ordering::Relaxed);
         // Until the new size has a finished segment, saving still returns the old replay.
         wait_width("480");
+        recorder.stop();
+    }
+
+    #[test]
+    fn a_window_that_is_being_resized_gets_one_encoder_at_the_end() {
+        let buffer = scratch_dir("drag");
+        let settings = Settings {
+            output: buffer.0.join("clips"),
+            duration: 8,
+            fps: 30,
+            encoder: "Software".into(),
+            audio: false,
+            ..Settings::default()
+        };
+        fs::create_dir(&settings.output).unwrap();
+        let mut recorder = FfmpegRecorder::start_in(
+            settings,
+            buffer.0.clone(),
+            |sender, stop, _, fps, queued| {
+                let began = Instant::now();
+                let mut sent = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    // Three seconds of one size, then two seconds of dragging, odd sizes too.
+                    let dragged = began.elapsed().as_secs_f64().clamp(3.0, 5.0) - 3.0;
+                    let width = 320 + (dragged * 50.0) as u32;
+                    let format = Format {
+                        width,
+                        height: 180,
+                        pixel: "bgr0",
+                    };
+                    // As both systems do it: a size that finds no room is sent again.
+                    if width != sent && sender.try_send(FrameMessage::Format(format)).is_ok() {
+                        sent = width;
+                    }
+                    if width == sent && queued.claim(format.size()) {
+                        let frame = vec![90; format.size()];
+                        let _ = sender.try_send(FrameMessage::Frame(Instant::now(), frame.into()));
+                    }
+                    std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(fps)));
+                }
+                Ok(())
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let clip = loop {
+            assert_eq!(recorder.error.lock().unwrap().clone(), None);
+            assert!(Instant::now() < deadline, "no clip in the last size");
+            std::thread::sleep(Duration::from_millis(100));
+            let report = recorder.report();
+            if report.series > 0 && report.format.is_some_and(|format| format.width == 420) {
+                let clip = recorder.snapshot().unwrap().save().unwrap();
+                let size = Command::new("ffprobe")
+                    .args(["-v", "error", "-show_entries", "stream=width", "-of"])
+                    .args(["csv=p=0"])
+                    .arg(&clip)
+                    .output()
+                    .unwrap();
+                if String::from_utf8_lossy(&size.stdout).trim() == "420" {
+                    break clip;
+                }
+            }
+        };
+        assert_plays(&clip);
+        assert_eq!(recorder.report().series, 1, "one new encoder for the drag");
         recorder.stop();
     }
 
@@ -3699,12 +4118,12 @@ pub(crate) mod tests {
                     }))
                     .map_err(io::Error::other)?;
                 while !stop.load(Ordering::Relaxed) {
-                    if queued.claim() {
+                    if queued.claim(1000) {
                         let level = u8::from(flash.load(Ordering::Relaxed)) * 255;
                         sender
                             .try_send(FrameMessage::Frame(
                                 Instant::now(),
-                                vec![level; 320 * 180 * 4],
+                                vec![level; 320 * 180 * 4].into(),
                             ))
                             .map_err(io::Error::other)?;
                     }
@@ -3773,6 +4192,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn every_speaker_stays_on_its_side_of_the_clip() {
+        // In the order Windows delivers them, with the side each one belongs to.
+        for sides in ["LR", "LRLR", "LRC-LR", "LRC-LRLR"] {
+            for (speaker, side) in sides.chars().enumerate() {
+                let sound: Vec<u8> = (0..4800)
+                    .flat_map(|time| {
+                        (0..sides.len()).map(move |channel| match channel == speaker {
+                            true => (time as f32 * 0.06).sin() / 2.0,
+                            false => 0.0,
+                        })
+                    })
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                let mut child = Command::new("ffmpeg")
+                    .args(["-v", "error", "-f", "f32le", "-ar", "48000"])
+                    .args(channel_args(sides.len() as u16))
+                    .args(["-i", "-", "-ac", "2", "-f", "f32le", "-"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut stdin = child.stdin.take().unwrap();
+                let writer = std::thread::spawn(move || stdin.write_all(&sound).unwrap());
+                let output = child.wait_with_output().unwrap();
+                writer.join().unwrap();
+                assert!(output.status.success());
+                let mut loudest = [0.0_f32; 2];
+                for (index, sample) in output.stdout.as_chunks::<4>().0.iter().enumerate() {
+                    let loud = &mut loudest[index % 2];
+                    *loud = loud.max(f32::from_le_bytes(*sample).abs());
+                }
+                let heard = loudest.map(|loud| loud > 0.1);
+                let expected = [matches!(side, 'L' | 'C'), matches!(side, 'R' | 'C')];
+                assert_eq!(heard, expected, "speaker {speaker} of {sides}");
+            }
+        }
+    }
+
+    #[test]
     fn replay_size_estimate_is_capped_by_the_budget() {
         let mut settings = Settings::default();
         assert!(expected_bytes(&settings) < 40 * 1024 * 1024);
@@ -3830,12 +4288,15 @@ pub(crate) mod tests {
                         let time =
                             origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
                         std::thread::sleep(time.saturating_duration_since(Instant::now()));
-                        if !queued.claim() {
+                        if !queued.claim(1000) {
                             dropped.fetch_add(1, Ordering::Relaxed);
                         } else {
                             let offset = index as usize % SCROLL * WIDTH * 4;
                             let frame = texture[offset..offset + WIDTH * HEIGHT * 4].to_vec();
-                            if sender.try_send(FrameMessage::Frame(time, frame)).is_ok() {
+                            if sender
+                                .try_send(FrameMessage::Frame(time, frame.into()))
+                                .is_ok()
+                            {
                                 sent.fetch_add(1, Ordering::Relaxed);
                             } else {
                                 queued.release();
@@ -3891,6 +4352,248 @@ pub(crate) mod tests {
         let (_, segments) =
             completed_segments(&buffer.0, &mut Known::new(), recorder.segment_count()).unwrap();
         assert_decodes(&segments.last().unwrap().0);
+    }
+
+    #[test]
+    fn hevc_pieces_are_noticed_and_joined_under_the_name_players_know() {
+        let dir = scratch_dir("hevc");
+        for (encoder, tag) in [("libx265", "hvc1"), ("libx264", "avc1")] {
+            let made = Command::new(crate::platform::tool_path("ffmpeg"))
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg("testsrc=s=320x180:r=30:d=4")
+                .args([
+                    "-c:v",
+                    encoder,
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .args([
+                    "-bf",
+                    "0",
+                    "-g",
+                    "60",
+                    "-f",
+                    "segment",
+                    "-segment_time",
+                    "2",
+                ])
+                .args(["-reset_timestamps", "1"])
+                .arg(dir.0.join(format!("{encoder}_%d.ts")))
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+            let pieces = [0, 1].map(|n| (dir.0.join(format!("{encoder}_{n}.ts")), 2.0));
+            assert_eq!(holds_hevc(&pieces[0].0).unwrap(), encoder == "libx265");
+            let clip = export_segments(&dir.0, &pieces, &dir.0, encoder, &[]).unwrap();
+            let named = Command::new(crate::platform::tool_path("ffprobe"))
+                .args(["-v", "error", "-show_entries", "stream=codec_tag_string"])
+                .args(["-of", "csv=p=0"])
+                .arg(&clip)
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&named.stdout).trim(), tag);
+            assert_plays(&clip);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "needs a graphics card with VAAPI"]
+    fn an_ultrawide_screen_is_saved_in_full_size() {
+        let buffer = scratch_dir("ultrawide");
+        let replay = buffer.0.join("replay");
+        fs::create_dir(&replay).unwrap();
+        let settings = Settings {
+            output: buffer.0.join("clips"),
+            fps: 30,
+            audio: false,
+            ..Settings::default()
+        };
+        fs::create_dir(&settings.output).unwrap();
+        let mut recorder = FfmpegRecorder::start_in(
+            settings,
+            replay,
+            |sender, stop, _, fps, queued: Arc<FrameGate>| {
+                let format = Format {
+                    width: 5120,
+                    height: 1440,
+                    pixel: "bgr0",
+                };
+                sender
+                    .try_send(FrameMessage::Format(format))
+                    .map_err(io::Error::other)?;
+                let mut shade = 0u8;
+                while !stop.load(Ordering::Relaxed) {
+                    shade = shade.wrapping_add(3);
+                    if queued.claim(format.size()) {
+                        let frame = vec![shade; format.size()].into();
+                        let _ = sender.try_send(FrameMessage::Frame(Instant::now(), frame));
+                    }
+                    std::thread::sleep(Duration::from_secs_f64(1.0 / f64::from(fps)));
+                }
+                Ok(())
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while recorder.report().available_seconds < 4.0 {
+            assert_eq!(recorder.error.lock().unwrap().clone(), None);
+            assert!(Instant::now() < deadline, "no footage");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("{}", recorder.report().encoder);
+        let clip = recorder.snapshot().unwrap().save().unwrap();
+        recorder.halt();
+        let size = Command::new(crate::platform::tool_path("ffprobe"))
+            .args(["-v", "error", "-select_streams", "v", "-show_entries"])
+            .args(["stream=codec_name,width,height", "-of", "csv=p=0"])
+            .arg(&clip)
+            .output()
+            .unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&size.stdout));
+        assert_eq!(
+            String::from_utf8_lossy(&size.stdout).trim(),
+            "hevc,5120,1440"
+        );
+        assert_plays(&clip);
+    }
+
+    /// What recording costs, for comparing before and after a change:
+    /// `LITH_PROFILE="1920x1080@60 VAAPI" cargo test --release profile -- --ignored --nocapture`.
+    /// Add `sound` for a private sound server.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "measures for ten seconds; LITH_PROFILE selects size, rate and encoder"]
+    fn profile() {
+        use shared::capture::packed_frame;
+        let wanted = std::env::var("LITH_PROFILE").unwrap_or("1920x1080@60 VAAPI".into());
+        let mut words = wanted.split(' ');
+        let (size, fps) = words.next().unwrap().split_once('@').unwrap();
+        let (width, height) = size.split_once('x').unwrap();
+        let (width, height): (u32, u32) = (width.parse().unwrap(), height.parse().unwrap());
+        let encoder = words.next().unwrap_or("VAAPI").to_owned();
+        let sound = words.next() == Some("sound");
+        let buffer = scratch_dir("profile");
+        let settings = Settings {
+            output: buffer.0.join("clips"),
+            duration: 30,
+            fps: fps.parse().unwrap(),
+            bitrate: 12_000,
+            encoder,
+            audio: sound,
+            ..Settings::default()
+        };
+        // Compositors pad their rows, so frames are copied row by row.
+        let stride = (width as usize * 4).next_multiple_of(256) + 256;
+        let texture: Vec<u8> = (0..stride * (height as usize + 120))
+            .map(|i| ((i / 4 % stride) ^ (i / stride)) as u8)
+            .collect();
+        let (copies, gate) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(None)));
+        let (timed, seen) = (copies.clone(), gate.clone());
+        let mut recorder = FfmpegRecorder::start_in(
+            settings,
+            buffer.0.clone(),
+            move |sender, stop, _, fps, queued: Arc<FrameGate>| {
+                *seen.lock().unwrap() = Some(queued.clone());
+                let format = queued.delivered(Format {
+                    width,
+                    height,
+                    pixel: "bgra",
+                });
+                sender
+                    .try_send(FrameMessage::Format(format))
+                    .map_err(io::Error::other)?;
+                let origin = Instant::now();
+                let mut index = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    let time = origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
+                    std::thread::sleep(time.saturating_duration_since(Instant::now()));
+                    let offset = index as usize % 120 * stride;
+                    let bytes = stride * height as usize;
+                    let began = Instant::now();
+                    if queued.claim(format.size()) {
+                        let frame = packed_frame(
+                            &queued,
+                            &texture,
+                            offset,
+                            bytes,
+                            stride as i32,
+                            width,
+                            height,
+                        )
+                        .unwrap();
+                        timed.lock().unwrap().push(began.elapsed());
+                        if sender.try_send(FrameMessage::Frame(time, frame)).is_err() {
+                            queued.release();
+                        }
+                    }
+                    index += 1;
+                }
+                Ok(())
+            },
+        );
+        // Processor seconds, page faults and resident megabytes of a process.
+        let usage = |pid: u32| {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let fields: Vec<f64> = stat
+                .rsplit(')')
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .map(|field| field.parse().unwrap_or(0.0))
+                .collect();
+            let field = |number: usize| fields.get(number).copied().unwrap_or(0.0);
+            (
+                (field(11) + field(12)) / 100.0,
+                field(7),
+                field(21) * 4096.0 / 1e6,
+            )
+        };
+        let encoder_pid = || recorder.shared.report.lock().unwrap().encoder_pid;
+        std::thread::sleep(Duration::from_secs(3));
+        copies.lock().unwrap().clear();
+        let gate = gate.lock().unwrap().clone().unwrap();
+        let (own, dropped) = (std::process::id(), gate.dropped());
+        let (before, encoder_before) = (usage(own), usage(encoder_pid().unwrap_or(0)));
+        let began = Instant::now();
+        let (mut waiting, mut most) = (Vec::new(), (0.0f64, 0.0f64));
+        while began.elapsed() < Duration::from_secs(7) {
+            std::thread::sleep(Duration::from_millis(5));
+            waiting.push(gate.waiting());
+            let memory = (usage(own).2, usage(encoder_pid().unwrap_or(0)).2);
+            most = (most.0.max(memory.0), most.1.max(memory.1));
+        }
+        let seconds = began.elapsed().as_secs_f64();
+        let (after, encoder_after) = (usage(own), usage(encoder_pid().unwrap_or(0)));
+        waiting.sort();
+        let mut copies = copies.lock().unwrap().clone();
+        copies.sort();
+        let at = |part: usize| (copies.len() - 1) * part / 100;
+        let millis = |time: Duration| time.as_secs_f64() * 1000.0;
+        eprintln!(
+            "PROFILE {wanted} | {} | {:.1} fps taken, {} dropped | copy {:.2} ms, 99% {:.2} ms | \
+             waiting {} most {} | Lith {:.0}% of a core, {:.0} MB, {:.0} faults/s | FFmpeg {:.0}%, {:.0} MB",
+            recorder.report().encoder,
+            copies.len() as f64 / seconds,
+            gate.dropped() - dropped,
+            millis(copies[at(50)]),
+            millis(copies[at(99)]),
+            waiting[waiting.len() / 2],
+            waiting.last().unwrap(),
+            (after.0 - before.0) / seconds * 100.0,
+            most.0 - texture_megabytes(stride, height),
+            (after.1 - before.1) / seconds,
+            (encoder_after.0 - encoder_before.0) / seconds * 100.0,
+            most.1,
+        );
+        assert_eq!(recorder.error.lock().unwrap().clone(), None);
+        recorder.halt();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn texture_megabytes(stride: usize, height: u32) -> f64 {
+        (stride * (height as usize + 120)) as f64 / 1e6
     }
 
     #[test]
@@ -4042,19 +4745,6 @@ pub(crate) mod tests {
         }
         assert_eq!(repeats_before(10.0, 2), Some(7));
         assert_eq!(repeats_before(1.0, 2), None);
-    }
-    #[test]
-    fn repacks_stride_and_offset() {
-        let bytes = [99, 1, 2, 3, 4, 0, 0, 5, 6, 7, 8, 0, 0];
-        assert_eq!(
-            packed_frame(&bytes, 1, 12, 6, 1, 2),
-            Some(vec![1, 2, 3, 4, 5, 6, 7, 8])
-        );
-        assert!(packed_frame(&bytes, 1, 9, 6, 1, 2).is_none());
-        assert_eq!(
-            packed_frame(&bytes, 7, 12, -6, 1, 2),
-            Some(vec![5, 6, 7, 8, 1, 2, 3, 4])
-        );
     }
     #[test]
     fn settings_bounds() {
@@ -4695,9 +5385,12 @@ pub(crate) mod tests {
                         if stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        if queued.claim() {
+                        if queued.claim(1000) {
                             sender
-                                .try_send(FrameMessage::Frame(Instant::now(), picture.clone()))
+                                .try_send(FrameMessage::Frame(
+                                    Instant::now(),
+                                    picture.clone().into(),
+                                ))
                                 .map_err(io::Error::other)?;
                         }
                     }

@@ -12,6 +12,8 @@ use tokio::sync::Notify;
 pub struct Status {
     pub state: String,
     pub notice: String,
+    /// Counts the notices, so that the same words said again are told apart.
+    pub notices: u64,
     /// Whether the notice reports a problem rather than routine progress.
     pub warning: bool,
     pub available_seconds: f64,
@@ -67,8 +69,6 @@ pub struct Status {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// Only the tray and a second launch ask for these, which Windows does not have yet.
-#[cfg_attr(windows, allow(dead_code))]
 pub enum Request {
     /// Bring the window to the front.
     Show,
@@ -83,6 +83,7 @@ impl Status {
     /// Show a notice and keep it in the bounded log.
     pub fn note(&mut self, message: impl Into<String>) {
         self.notice = message.into();
+        self.notices = self.notices.wrapping_add(1);
         self.warning = false;
         if self.log.len() == LOG_LIMIT {
             self.log.pop_front();

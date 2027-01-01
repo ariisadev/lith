@@ -194,6 +194,7 @@ impl Creative {
         &self,
         input_video: &str,
         first_image_input: usize,
+        text_scale: f64,
     ) -> (Vec<String>, String) {
         let mut filters = Vec::new();
         let mut video = input_video.to_owned();
@@ -206,7 +207,7 @@ impl Creative {
                     let base = format!("creativebase{index}");
                     let alpha = format!("creativealpha{index}");
                     filters.push(format!(
-                        "[{image_input}:v:0][{video}]scale2ref=w=main_w*{}:h=-1[{scaled}][{base}]",
+                        "[{image_input}:v:0][{video}]scale2ref=w=iw*{}:h=ow/main_a[{scaled}][{base}]",
                         f64::from(image.width) / f64::from(NORMALIZED),
                     ));
                     filters.push(format!(
@@ -223,17 +224,16 @@ impl Creative {
                     image_input += 1;
                 }
                 Overlay::Text(text) => {
-                    let size = f64::from(text.font_size);
+                    let size = f64::from(text.font_size) * text_scale;
                     let lines = text.text.lines().enumerate();
                     let drawn = lines.filter(|(_, words)| !words.trim().is_empty());
                     let drawn: Vec<_> = drawn
                         .map(|(line, _)| {
                             format!(
-                                "drawtext=textfile=creative-text-{index}-{line}.txt:expansion=none:fontfile={FONT_FILE}:x=w*{}:y=h*{}+{:.3}-max_glyph_a:fontsize={}:fontcolor=white:enable='between(t,{:.9},{:.9})'",
+                                "drawtext=textfile=creative-text-{index}-{line}.txt:expansion=none:fontfile={FONT_FILE}:x=w*{}:y=h*{}+{:.3}-max_glyph_a:fontsize={size:.3}:fontcolor=white:enable='between(t,{:.9},{:.9})'",
                                 f64::from(text.x) / f64::from(NORMALIZED),
                                 f64::from(text.y) / f64::from(NORMALIZED),
                                 (BASELINE + LINE * line as f64) * size,
-                                text.font_size,
                                 text.start_ns as f64 / 1e9,
                                 text.end_ns as f64 / 1e9,
                             )
@@ -405,7 +405,7 @@ mod tests {
                 fade_out_ns: 1_000_000_000,
             }),
         };
-        let (filters, output) = creative.video_filters("vout", 3);
+        let (filters, output) = creative.video_filters("vout", 3, 1.0);
         assert_eq!(output, "creativev0");
         assert!(filters[0].contains("textfile=creative-text-0-0.txt:expansion=none"));
         assert!(filters[0].contains("between(t,1.000000000,3.000000000)"));

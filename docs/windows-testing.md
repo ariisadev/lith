@@ -4,7 +4,7 @@ For the first alpha. Do the **core run** first (about 20 minutes), then the rest
 
 Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
 
-**AMD graphics cannot encode on Windows yet.** Lith only supports NVIDIA cards there, so your processor does the encoding, also with **Automatic**. That is expected, not a bug.
+**AMD graphics are new on Windows and untested.** **Automatic** still uses your processor. To try the card, choose **AMD graphics (experimental)** under **Recording → Advanced → Record with**, and repeat the core run with it.
 
 ## Get the ZIP
 
@@ -25,8 +25,8 @@ Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
 ### Fresh start
 
 - [ ] In PowerShell run `Get-Command ffmpeg`. **Expected:** "not recognized". If FFmpeg is found, note it; the next step must still name Lith's own copy.
-- [ ] In the `Lith` folder run `./lith-client.exe --check | Out-String`. **Expected:** both `ffmpeg` and `ffprobe` paths are inside `Lith\ffmpeg`, and the last line is `Encoders: Software works, Automatic uses Software`.
-- [ ] Double-click `lith-client.exe`. Windows may warn about an unknown publisher. **Expected:** the Lith window opens, with no console window. Its logo, two dark parts beside a grey band on an ivory tile, is on `lith-client.exe`, in the title bar, on the taskbar and in Alt+Tab.
+- [ ] In the `Lith` folder run `./lith-client.exe --check | Out-String`. **Expected:** both `ffmpeg` and `ffprobe` paths are inside `Lith\ffmpeg`, and a line says `Encoders: Software works, Automatic uses Software`. Below it, `AMF` should work on your Radeon.
+- [ ] Double-click `lith-client.exe`. Windows may warn about an unknown publisher. **Expected:** the Lith window opens, with no console window. Its logo, two dark parts beside a grey band on an ivory tile, is on `lith-client.exe`, in the title bar, on the taskbar and in Alt+Tab, and Lith is in the Start menu.
 
 ### Instant replay
 
@@ -49,17 +49,56 @@ Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
 
 ### Starting twice, closing, reopening
 
-- [ ] With Lith open, start `lith-client.exe` again. **Expected:** a message "Lith is already open or still finishing a recording." Only one Lith window stays.
-- [ ] Close the window while replay is on. **Expected:** Lith quits (there is no tray on Windows yet). Task Manager shows no `lith-client.exe` or `ffmpeg.exe` after a few seconds.
+- [ ] With Lith open behind another window, start `lith-client.exe` again. **Expected:** the open window comes to the front. Only one Lith window stays. Repeat with the window minimized.
+- [ ] Close the window while replay is on. **Expected:** the window goes away, a notification says once that Lith still runs, and its icon (a ring with a dot) is in the tray, perhaps behind the **^** arrow.
+- [ ] Press **F9** with the window closed. **Expected:** a sound, a "Replay saved" notification and a new clip.
+- [ ] Left-click the icon. **Expected:** the window comes back, with replay still on. Close it again and start `lith-client.exe`. **Expected:** the same.
+- [ ] Right-click the icon. **Expected:** a menu that closes when you click elsewhere. Try **Turn off instant replay**, **Turn on instant replay** and **Record everything**. The icon is an empty ring while replay is off.
+- [ ] Turn on **Open Lith at login** under **Settings → Startup and alerts**, then sign out and in. **Expected:** Lith is in the tray, without a window, and nothing is being recorded. Turn it off again.
+- [ ] In Task Manager, restart **Windows Explorer**. **Expected:** the icon comes back within a few seconds.
+- [ ] While **Record everything** runs, right-click the icon and choose **Quit Lith**. **Expected:** the long clip is saved, the icon goes away, and Task Manager shows no `lith-client.exe` or `ffmpeg.exe` after a few seconds.
 - [ ] Open Lith again. **Expected:** your settings and clips are still there, and **Turn on** works.
 
 ## The rest
+
+### One app instead of the screen
+
+- [ ] Open a game or a video player in a window. **Recording → What to record**, choose it, save, turn replay on. Put another window in front of it, wait 10 seconds, save. **Expected:** the clip shows only the app, also where the other window covered it.
+- [ ] Drag the app's window to another size for a few seconds. **Expected:** replay stays on, says that the size changed, and a clip from after that is fine.
+- [ ] Minimize the app for 10 seconds, bring it back, save. **Expected:** the picture stands still for that time and moves again, and sound goes on.
+- [ ] Close the app. **Expected:** recording stops and says that the window was closed. **F9** still saves what was recorded. The clip never shows the desktop.
+- [ ] Turn replay on while the app is closed. **Expected:** Lith says that it has no open window.
+- [ ] Choose a game with anti-cheat, if you have one, and record it in borderless and in exclusive full screen.
+
+### The yellow border
+
+- [ ] Turn replay on. **Expected:** Windows draws a yellow border around the screen, and the tray icon has a dot.
+- [ ] **Recording → Hide the yellow border**, save, turn replay off and on. Allow it if Windows asks. **Expected on Windows 11:** no border, and the tray icon and **Overview** still show that Lith records. Save a clip and play it.
+- [ ] If Windows asked: refuse it once (**Settings → Privacy & security → Screenshot borders**), and turn replay off and on. **Expected:** Lith records with the border and says why.
+- [ ] On Windows 10, if you have it: the same. **Expected:** Lith records with the border and says that this Windows always shows it.
+
+### Clip folder
+
+- [ ] Before the first recording, **Settings → Open folder** opens `Videos\Lith`.
+- [ ] **Choose…** opens Windows' folder window. Cancel it. **Expected:** nothing changes.
+- [ ] Choose a new folder on another drive, save, and record a clip. **Expected:** it is in that folder.
+- [ ] Type `C:\Windows\Lith` and save. **Expected:** Lith says that it cannot save clips there, and keeps the old folder.
 
 ### Sound, one at a time
 
 - [ ] Microphone off, desktop sound on. Turn replay off and on, play music, talk, save. **Expected:** music only.
 - [ ] Desktop sound off, microphone on. Same again. **Expected:** your voice only.
 - [ ] Both on again for the tests below.
+
+### Sound that seems to come from a room
+
+One PC with DTS Headphone:X recorded desktop sound that seemed to come from a room. The cause is not known. These clips tell the possible ones apart. Use the same 20 seconds of stereo music each time, with the microphone **off** in Lith.
+
+- [ ] Clip A: the headphone effect on, as you normally use it. Note the **Audio** line in **Diagnostics**, with its number of channels.
+- [ ] Clip B: the effect off (right-click the speaker icon in the taskbar, **Spatial sound**, **Off**; also turn it off in the DTS app). Turn replay off and on, and note the same line again.
+- [ ] Play A and B with the effect **off**. If only A sounds like a room, Windows hands Lith the sound with the effect already in it. If both sound clean now, the effect was applied a second time while playing the clip.
+- [ ] Clip C: the effect on and the microphone **on**, playing over speakers. If only C sounds like a room, the microphone hears the speakers.
+- [ ] If B sounds like a room as well, record the same music with another program, such as OBS, and compare.
 
 ### Device change while recording
 
@@ -68,6 +107,12 @@ Set **Speakers or headphones** to **Default playback device** and the microphone
 - [ ] With replay on, switch the default output in Windows (speakers to headphones). Play music for 20 seconds and save. **Expected:** replay stays on, Lith says that the sound was interrupted, and the new device's sound is in the clip.
 - [ ] Unplug and replug the microphone. Talk for 20 seconds and save. **Expected:** replay stays on and the voice is back.
 - [ ] Unplug and replug it five times within a minute, then save. **Expected:** replay stays on, and the clip also has footage from before.
+
+### Video format
+
+- [ ] Open Settings, **Advanced**. After a moment, **Record with** and **Video format** mark what this PC cannot do. Compare that with your graphics card.
+- [ ] Choose HEVC, save, start instant replay and save a clip. **In use** under **Video format** and **Encoder** in Diagnostics name HEVC, and the clip plays in Lith.
+- [ ] Choose **Processor** with HEVC. Lith says that it uses H.264, and the clip plays.
 
 ### Continuous recording
 
@@ -95,6 +140,14 @@ Pick an FPS with a frame counter. Use the same place or benchmark both times.
 - [ ] Press **Record everything**, wait 1 minute, then end `lith-client.exe` in Task Manager (**Details** tab, **End task**). Note whether `ffmpeg.exe` also goes away.
 - [ ] Open Lith. **Expected:** **Diagnostics** shows "Recovered" with a file name, and that clip plays up to nearly the moment you ended Lith.
 
+### Installer
+
+Quit Lith first. This does not touch the copy from the ZIP.
+
+- [ ] Run `lith-windows-x64-setup.exe` from the **lith-windows-x64-setup** artifact, and choose the desktop shortcut. **Expected:** Windows may warn about an unknown publisher but does not ask for an administrator, and Lith opens at the end.
+- [ ] Run it again while Lith is running. **Expected:** it asks you to quit Lith.
+- [ ] Turn on **Open Lith at login**, quit Lith and uninstall it under **Settings → Apps**. **Expected:** the program, both shortcuts and the login entry are gone. Your clips and settings are still there.
+
 ## Results
 
 | Test | Pass or fail | Notes |
@@ -106,6 +159,7 @@ Pick an FPS with a frame counter. Use the same place or benchmark both times.
 | Many saves | | |
 | Twice, close, reopen | | |
 | Sound one at a time | | |
+| Room sound, clips A, B, C | | Channels in A and B: |
 | Device change | | |
 | Continuous recording | | |
 | Game FPS: Lith off | | |

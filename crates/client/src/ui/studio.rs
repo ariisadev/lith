@@ -2,11 +2,14 @@
 
 use super::controls::button;
 use super::motion::slide;
-use super::timeline::{self, LAST_FRAME, LaneKind, Placement, Selected, Timeline, precise};
+use super::timeline::{
+    self, Backdrop, LAST_FRAME, LaneKind, Placement, Selected, Timeline, precise,
+};
 use super::{App, Message, Tab, blocking, clips, library, style};
 use crate::desktop::{self, FileKind};
 use crate::studio::creative::{BackgroundAudio, ImageOverlay, Overlay, TextOverlay};
 use crate::studio::edit::{Draft, History};
+use crate::studio::framing::{self, Aspect, Export, Framing, Layout, Quality};
 use crate::studio::playback::{PreviewPlayer, PreviewState};
 use crate::studio::{Extra, Project, TimelineClip, WAVEFORM_HEIGHT, WAVEFORM_WIDTH};
 use iced::advanced::widget::operation::{Outcome, Scrollable};
@@ -18,6 +21,7 @@ use iced::widget::{column, container, image, row, space, stack, text};
 use iced::{Alignment, Element, Length, Point, Rectangle, Task, Vector};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -102,6 +106,10 @@ pub(super) enum Change {
     Volume(u8),
     FadeIn(u64),
     FadeOut(u64),
+    /// Zoom and position of the picture in another shape.
+    Zoom(u16),
+    Across(u16),
+    Down(u16),
 }
 
 /// Film frames, the loudness of each sound track, and why a loudness is missing.
@@ -127,6 +135,25 @@ type AfterSave = (
     SaveBarrier,
     Box<dyn FnOnce(&mut App) -> Task<Message> + Send>,
 );
+
+/// A running export. It outlives the clip it came from, so the app keeps it.
+pub(super) struct ExportJob {
+    id: u64,
+    pub(super) media: PathBuf,
+    pub(super) progress: Arc<Mutex<u32>>,
+    /// Stops it.
+    cancel: Arc<AtomicBool>,
+}
+
+impl ExportJob {
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
 
 /// Everything Studio keeps while a clip is open.
 pub(super) struct Studio {
@@ -185,6 +212,10 @@ pub(super) struct Studio {
     save_error: Option<String>,
     pub progress: Option<Arc<Mutex<u32>>>,
     exported: Option<PathBuf>,
+    /// Stops the playback that is being prepared.
+    preview_cancel: Arc<AtomicBool>,
+    /// Whether the inspector shows the shape and size instead of what is selected.
+    pub format_open: bool,
 }
 
 impl Default for Studio {
@@ -231,6 +262,8 @@ impl Default for Studio {
             save_error: None,
             progress: None,
             exported: None,
+            preview_cancel: Arc::default(),
+            format_open: false,
         }
     }
 }
@@ -278,6 +311,12 @@ impl Studio {
 
     /// The nearest picture of the film strip, until the exact frame is decoded.
     fn rough(&self, clip: &TimelineClip, source_ns: u64) -> Option<library::Preview> {
+        // The strip is cut to 16:9. Of any other video it shows too little, and in another shape
+        // the picture would jump between two crops. The last exact frame stays instead.
+        let framed = self.shown()?.framing.is_some();
+        if !framing::is_wide(self.video()) || framed && clip.extra.is_some() {
+            return None;
+        }
         let film = match &clip.extra {
             None => &self.film,
             Some(extra) => &self.extras.get(&extra.path)?.0,
@@ -316,10 +355,18 @@ impl Studio {
         self.size.unwrap_or((1920, 1080))
     }
 
+    /// The finished video at its full size: how it is cut out of the clip.
+    fn frame(&self) -> Layout {
+        let framing = self.shown().and_then(|project| project.framing);
+        framing::layout(self.video(), framing, None)
+    }
+
     pub fn stop(&mut self) {
         self.player_generation += 1;
         self.prepare_again = false;
         self.wanted = false;
+        // Nobody will watch what is being prepared.
+        self.preview_cancel.store(true, Ordering::Relaxed);
         if let Some(path) = self.ready.take() {
             let _ = std::fs::remove_file(path);
         }
@@ -338,6 +385,12 @@ impl Studio {
 
     pub(super) fn finishing_save(&self) -> bool {
         self.after_save.is_some() || self.quitting || self.trashing
+    }
+
+    /// Nothing new is started while the last work is being finished.
+    pub(super) fn quit_when_done(&mut self) {
+        self.after_save = None;
+        self.quitting = true;
     }
 
     pub(super) fn defer_quit(&mut self) -> bool {
@@ -684,6 +737,9 @@ impl App {
     /// Render the timeline with everything on it, so that it can be played.
     fn prepare_playback(&mut self) -> Task<Message> {
         let studio = &mut self.studio;
+        if studio.quitting {
+            return Task::none();
+        }
         if studio.preparing {
             studio.prepare_again = true;
             return Task::none();
@@ -693,11 +749,14 @@ impl App {
         };
         studio.prepare_again = false;
         studio.preparing = true;
-        let generation = studio.player_generation;
+        self.preview_renders += 1;
+        let (opened, generation) = (studio.opened, studio.player_generation);
+        let cancel = Arc::new(AtomicBool::new(false));
+        studio.preview_cancel = cancel.clone();
         let cache_dir = std::env::temp_dir().join(format!("lith-preview-{}", std::process::id()));
         blocking(
-            move || crate::studio::render_preview(&project, &cache_dir),
-            move |result| Message::StudioPreviewRendered(generation, result),
+            move || crate::studio::render_preview(&project, &cache_dir, &cancel),
+            move |result| Message::StudioPreviewRendered(opened, generation, result),
         )
     }
 
@@ -750,6 +809,10 @@ impl App {
                                 move |result| Message::StudioMusic(opened, None, result),
                             ));
                         }
+                        let exporting = self.export.as_ref();
+                        self.studio.progress = exporting
+                            .filter(|job| job.media == project.media)
+                            .map(|job| job.progress.clone());
                         self.studio.kept = Some(project.clone());
                         self.studio.project = Some(project);
                         self.studio.preview = preview;
@@ -789,17 +852,20 @@ impl App {
                 self.studio.playhead = time.min(last);
                 self.studio.seeking = true;
                 if let Some(selected) = select {
+                    self.studio.format_open = false;
                     self.studio.also.clear();
                     self.studio.selected = selected;
                 }
             }
             Message::StudioSelect(selected) => {
+                self.studio.format_open = false;
                 self.studio.also.clear();
                 self.studio.typed = None;
                 self.studio.selected = selected;
             }
             Message::StudioAlso(target) => {
                 let studio = &mut self.studio;
+                studio.format_open = false;
                 if let Some(index) = studio.also.iter().position(|other| *other == target) {
                     studio.also.remove(index);
                 } else if studio.selected != target {
@@ -813,6 +879,7 @@ impl App {
                 }
             }
             Message::StudioClick(selected, time) => {
+                self.studio.format_open = false;
                 self.studio.also.clear();
                 self.studio.typed = None;
                 self.studio.selected = selected;
@@ -925,7 +992,7 @@ impl App {
                 } else if let Some(bounds) = places.stage
                     && bounds.contains(point)
                 {
-                    let video = timeline::picture_area(bounds.size(), self.studio.video());
+                    let video = timeline::picture_area(bounds.size(), self.studio.frame().size);
                     let part = |at: f32, length: f32| {
                         // The pointer holds the middle of a picture, a quarter of the video wide.
                         ((at / length - 0.125).clamp(0.0, 0.75) * 10_000.0) as u16
@@ -1135,8 +1202,18 @@ impl App {
             {
                 self.studio.preview = Some(result);
             }
-            Message::StudioPreviewRendered(generation, result) => {
-                self.studio.preparing = false;
+            Message::StudioPreviewRendered(opened, generation, result) => {
+                // One for the last clip says nothing about the one that is prepared now.
+                if opened == self.studio.opened {
+                    self.studio.preparing = false;
+                }
+                self.preview_renders = self.preview_renders.saturating_sub(1);
+                if self.studio.quitting {
+                    if let Ok(path) = result {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return self.quit();
+                }
                 if generation == self.studio.player_generation {
                     self.studio.prepare_again = false;
                     match result {
@@ -1153,7 +1230,7 @@ impl App {
                     if let Ok(path) = result {
                         let _ = std::fs::remove_file(path);
                     }
-                    if self.studio.prepare_again {
+                    if self.studio.prepare_again && !self.studio.preparing {
                         return self.prepare_playback();
                     }
                 }
@@ -1317,6 +1394,34 @@ impl App {
                 });
             }
             Message::StudioPlaced => self.studio.history.settle(),
+            Message::StudioFormat => self.studio.format_open = !self.studio.format_open,
+            Message::StudioFraming(framing) => {
+                let selected = self.studio.selected;
+                return self.edit_project(|project| {
+                    project.framing = framing;
+                    Ok(selected)
+                });
+            }
+            Message::StudioPan(x, y) if self.studio.progress.is_none() => {
+                // One drag is one step to undo.
+                let moving = std::mem::discriminant(&Change::Across(0));
+                let selected = self.studio.selected;
+                return self.change(selected, moving, |project| {
+                    if let Some(framing) = &mut project.framing {
+                        (framing.x, framing.y) = (x, y);
+                    }
+                });
+            }
+            Message::StudioExport(export) => {
+                if let Some(project) = &mut self.studio.project {
+                    project.export = export;
+                }
+            }
+            Message::StudioCancel => {
+                if let Some(job) = &self.export {
+                    job.cancel();
+                }
+            }
             Message::StudioChange(change) if self.studio.progress.is_none() => {
                 let selected = self.studio.selected;
                 let height = self.studio.video().1;
@@ -1335,10 +1440,11 @@ impl App {
                 });
             }
             Message::StudioAdd(Adding::Text) => {
-                let (width, height) = self.studio.video();
+                self.studio.format_open = false;
+                let (width, height) = self.studio.frame().size;
                 let (now, words) = (self.studio.playhead, "Your text");
                 return self.edit_project(|project| {
-                    let font_size = (height * 9 / 100).clamp(12, 512) as u16;
+                    let font_size = (height.min(width) * 9 / 100).clamp(12, 512) as u16;
                     let length = timeline::measure(words, f32::from(font_size)).width;
                     let left = (1.0 - length / width as f32).max(0.0) / 2.0;
                     let end = project.timeline_duration_ns();
@@ -1357,6 +1463,7 @@ impl App {
                 });
             }
             Message::StudioAdd(adding) => {
+                self.studio.format_open = false;
                 let kind = match adding {
                     Adding::Video => FileKind::Video,
                     Adding::Picture => FileKind::Picture,
@@ -1438,32 +1545,61 @@ impl App {
                 }
                 return self.update(Message::ActionDone(result));
             }
-            Message::StudioRender if self.studio.progress.is_none() => {
+            Message::StudioRender if self.export.is_none() && !self.studio.finishing_save() => {
                 let Some(project) = self.studio.project.clone() else {
                     return Task::none();
                 };
                 self.studio.exported = None;
                 let progress = Arc::new(Mutex::new(0));
                 self.studio.progress = Some(progress.clone());
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.exports += 1;
+                let id = self.exports;
+                self.export = Some(ExportJob {
+                    id,
+                    media: project.media.clone(),
+                    progress: progress.clone(),
+                    cancel: cancel.clone(),
+                });
+                let export = project.export;
                 return blocking(
                     move || {
-                        crate::studio::render(&project, &|percent| {
+                        crate::studio::render(&project, export, &cancel, &|percent| {
                             *progress.lock().unwrap() = percent
                         })
                     },
-                    Message::StudioRendered,
+                    move |result| Message::StudioRendered(id, result),
                 );
             }
-            Message::StudioRendered(result) => {
-                self.studio.progress = None;
+            Message::StudioRendered(id, result) => {
+                let Some(job) = self.export.take_if(|job| job.id == id) else {
+                    return Task::none();
+                };
+                // The clip that is open now may be another one.
+                let open = self.studio.project.as_ref();
+                let own = open.is_some_and(|project| project.media == job.media);
+                if own {
+                    self.studio.progress = None;
+                }
+                let mut scan = Task::none();
                 match result {
                     Ok(path) => {
                         self.notice = "Video exported to your clips.".into();
-                        self.studio.exported = Some(path);
-                        return self.scan();
+                        if own {
+                            self.studio.exported = Some(path);
+                        }
+                        scan = self.scan();
                     }
-                    Err(error) => self.notice = format!("Could not export the video: {error}"),
+                    Err(_) if job.cancelled() => self.notice = "Export cancelled.".into(),
+                    Err(error) => {
+                        let name = file_name(&job.media);
+                        self.notice = format!("Could not export {name}: {error}");
+                    }
                 }
+                if self.studio.quitting {
+                    return self.quit();
+                }
+                return scan;
             }
             Message::StudioBack if !self.studio.loading => {
                 return self.after_project_write(SaveBarrier::Written, |app| {
@@ -1519,11 +1655,19 @@ impl App {
         let width = self.content_width();
         let beside = width >= 780.0;
         let hint = if only_clip(project) { HINT } else { 0.0 };
-        let tracks = timeline::height(project).min(250.0) + 24.0 + hint;
+        // An upright video is narrow unless it is tall, so its tracks take less and scroll.
+        let (wide, high) = self.studio.frame().size;
+        let upright = high > wide;
+        let lanes = timeline::height(project).min(if upright { 150.0 } else { 250.0 });
+        let tracks = lanes + 24.0 + hint;
         // Whatever the bars and tracks leave belongs to the picture.
         let free = self.window.height - 20.0 - 2.0 * 18.0 - 40.0 - 56.0 - tracks - 3.0 * 14.0;
         let height = if beside {
             free.max(200.0)
+        } else if upright {
+            // As much as leaves the play button in sight.
+            let below = (width * 9.0 / 16.0).min(360.0);
+            (self.window.height - 200.0).min(480.0).max(below)
         } else {
             (width * 9.0 / 16.0).min(360.0)
         };
@@ -1535,6 +1679,7 @@ impl App {
             .style(style::stage);
         // What it shows slides in whenever something else is selected.
         let kind = match self.studio.selected() {
+            _ if self.studio.format_open => 3,
             Selected::Part(_) => 0,
             Selected::Sound(_) => 1,
             Selected::Overlay(index) => 8 + index as u64,
@@ -1563,7 +1708,7 @@ impl App {
             self.studio_header(project),
             middle,
             self.transport(width),
-            self.tracks(project, width)
+            self.tracks(project, width, lanes)
         ]
         .spacing(14);
         if !beside {
@@ -1597,13 +1742,17 @@ impl App {
                 style::body,
                 Some(Message::StudioBack)
             ),
-            text(title)
-                .size(style::SECTION)
-                .font(style::STRONG)
-                .wrapping(text::Wrapping::None),
-            container(saved.wrapping(text::Wrapping::None))
-                .width(Length::Fill)
-                .clip(true),
+            // Only the name and the note give way when the window is narrow.
+            container(
+                row![
+                    crate::ui::ellipsis::line(title, style::SECTION, style::STRONG),
+                    saved.wrapping(text::Wrapping::None),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+            )
+            .width(Length::Fill)
+            .clip(true),
             style::icon_button(
                 style::UNDO,
                 "Undo (Ctrl+Z)",
@@ -1626,22 +1775,37 @@ impl App {
                     .on_press(Message::Open(path.clone())),
             );
         }
+        header = header.push(
+            style::action(
+                "Format",
+                if self.studio.format_open {
+                    style::chosen
+                } else {
+                    style::secondary
+                },
+            )
+            .on_press(Message::StudioFormat),
+        );
         header
             .push(if let Some(progress) = &self.studio.progress {
                 let percent = *progress.lock().unwrap();
+                // The text says how far it is, so the bar goes first when space runs out.
+                let bar = (self.content_width() >= 640.0)
+                    .then(|| container(style::progress(0.0..=100.0, percent as f32)).width(110));
                 Element::from(
                     row![
-                        container(style::progress(0.0..=100.0, percent as f32)).width(110),
+                        bar,
                         text(format!("Exporting {percent}%"))
                             .size(style::SMALL)
                             .width(104),
+                        style::action("Cancel", style::secondary).on_press(Message::StudioCancel),
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),
                 )
             } else {
                 style::icon_action(style::EXPORT, "Export", style::primary, style::on_accent)
-                    .on_press(Message::StudioRender)
+                    .on_press_maybe(self.export.is_none().then_some(Message::StudioRender))
                     .into()
             })
             .into()
@@ -1686,11 +1850,30 @@ impl App {
             (None, None) if studio.part().is_none() => space().into(),
             (None, None) => message("Loading picture…".into()),
         };
+        // Where the video has another shape than the decoded picture, or is to get one, it is
+        // placed here. The prepared video has its shape already.
+        let picture: Element<'_, Message> = match &studio.preview {
+            Some(Ok(preview))
+                if frame.is_none()
+                    && (project.framing.is_some()
+                        || !framing::is_wide(studio.video())
+                        || preview.size.is_some_and(|size| !framing::is_wide(size))) =>
+            {
+                Backdrop {
+                    layout: studio.frame(),
+                    image: preview.image.clone(),
+                    content: preview.size,
+                }
+                .view()
+            }
+            _ => picture,
+        };
         let placement = Placement {
             project,
             playhead: studio.playhead,
             selected: studio.selected(),
-            video: studio.video(),
+            video: studio.frame().size,
+            framing: project.framing.map(|framing| (studio.frame(), framing)),
             pictures: &studio.pictures,
             rendered: frame.is_some(),
             editable: studio.progress.is_none(),
@@ -1928,7 +2111,7 @@ impl App {
         .into()
     }
 
-    fn tracks<'a>(&'a self, project: &'a Project, width: f32) -> Element<'a, Message> {
+    fn tracks<'a>(&'a self, project: &'a Project, width: f32, height: f32) -> Element<'a, Message> {
         let studio = &self.studio;
         let visible = width - HEADS - 24.0;
         let lanes = Timeline {
@@ -1982,7 +2165,7 @@ impl App {
                 ]
                 .height(timeline::height(project)),
             )
-            .height(timeline::height(project).min(250.0))
+            .height(height)
         ];
         if only_clip(project) {
             let words = "Drop videos, pictures or music here to add them";
@@ -2099,6 +2282,108 @@ impl App {
                 .on_press_maybe(idle.then_some(Message::StudioDelete))
         };
         let seconds = |ns: u64| ns as f64 / 1e9;
+        if self.studio.format_open {
+            let export = project.export;
+            let framing = project.framing;
+            let (width, height) = framing::layout(self.studio.video(), framing, export.size).size;
+            let mut panel = column![
+                heading("Format".into(), "For the whole video.".into()),
+                style::segments(
+                    [
+                        ("As is", None),
+                        ("9:16", Some(Aspect::Tall)),
+                        ("1:1", Some(Aspect::Square)),
+                        ("16:9", Some(Aspect::Wide)),
+                    ],
+                    &framing.map(|framing| framing.aspect),
+                    move |aspect: Option<Aspect>| {
+                        Message::StudioFraming(aspect.map(|aspect| Framing {
+                            aspect,
+                            ..framing.unwrap_or_else(|| Framing::new(aspect))
+                        }))
+                    },
+                ),
+            ]
+            .spacing(18);
+            if let Some(framing) = framing {
+                panel = panel.push(style::segments(
+                    [("Fill", false), ("Fit", true)],
+                    &framing.fit,
+                    move |fit| Message::StudioFraming(Some(Framing { fit, ..framing })),
+                ));
+                if framing.fit {
+                    panel = panel.push(style::segments(
+                        [("Black", false), ("Blurred", true)],
+                        &framing.blur,
+                        move |blur| Message::StudioFraming(Some(Framing { blur, ..framing })),
+                    ));
+                } else {
+                    let layout = self.studio.frame();
+                    panel = panel.push(slider(
+                        "Zoom",
+                        format!("{:.1}\u{d7}", f32::from(framing.zoom) / 100.0),
+                        100.0..=f32::from(framing::MAX_ZOOM),
+                        f32::from(framing.zoom),
+                        |value| Change::Zoom(value as u16),
+                    ));
+                    if layout.from.width < layout.source.0 {
+                        panel = panel.push(slider(
+                            "Left to right",
+                            format!("{}%", framing.x / 100),
+                            0.0..=100.0,
+                            f32::from(framing.x) / 100.0,
+                            |value| Change::Across((value * 100.0) as u16),
+                        ));
+                    }
+                    if layout.from.height < layout.source.1 {
+                        panel = panel.push(slider(
+                            "Top to bottom",
+                            format!("{}%", framing.y / 100),
+                            0.0..=100.0,
+                            f32::from(framing.y) / 100.0,
+                            |value| Change::Down((value * 100.0) as u16),
+                        ));
+                    }
+                    panel = panel.push(style::note("You can also drag the picture."));
+                }
+            }
+            let label = |words| text(words).size(style::SMALL);
+            return panel
+                .push(style::line())
+                .push(
+                    column![
+                        label("Export size"),
+                        style::segments(
+                            [
+                                ("Original", None),
+                                ("1080p", Some(1080)),
+                                ("720p", Some(720)),
+                            ],
+                            &export.size,
+                            move |size| Message::StudioExport(Export { size, ..export }),
+                        ),
+                        style::note(format!("{width} \u{d7} {height} pixels")),
+                    ]
+                    .spacing(6),
+                )
+                .push(
+                    column![
+                        label("Quality"),
+                        style::segments(
+                            [
+                                ("Small", Quality::Small),
+                                ("Good", Quality::Good),
+                                ("Best", Quality::Best),
+                            ],
+                            &export.quality,
+                            move |quality| Message::StudioExport(Export { quality, ..export }),
+                        ),
+                        style::note("Better quality makes a larger file."),
+                    ]
+                    .spacing(6),
+                )
+                .into();
+        }
         if !self.studio.also.is_empty() {
             return column![
                 heading(
@@ -2124,7 +2409,7 @@ impl App {
                         } else {
                             format!("Part {} of {count}", index + 1)
                         },
-                        format!("{length} long. Drag the ends of the film, or type a time and press Enter."),
+                        format!("{length} long. Drag the ends of the video, or type a time and press Enter."),
                     ),
                     self.stepper("Starts at", seconds(clip.source_in_ns), true),
                     self.stepper("Ends at", seconds(clip.source_out_ns), false),
@@ -2319,6 +2604,14 @@ impl App {
 }
 
 fn apply(project: &mut Project, selected: Selected, change: Change, video_height: u32) {
+    if let Some(framing) = &mut project.framing {
+        match change {
+            Change::Zoom(zoom) => framing.zoom = zoom.clamp(100, framing::MAX_ZOOM),
+            Change::Across(x) => framing.x = x.min(10_000),
+            Change::Down(y) => framing.y = y.min(10_000),
+            _ => {}
+        }
+    }
     let creative = &mut project.creative;
     match selected {
         Selected::Sound(stream) => {
@@ -2362,6 +2655,77 @@ fn apply(project: &mut Project, selected: Selected, change: Change, video_height
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upright_video_gets_a_taller_preview() {
+        use crate::ui::harness::Screen;
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(sender, Arc::default(), super::super::Preferences::default());
+        app.tab = Tab::Studio;
+        let mut project = Project::of_track("clip.mp4".into(), 1_000_000_000, 0);
+        // Two sound tracks, as with a microphone: the timeline is then at its tallest.
+        let mut second = project.audio_tracks[0].clone();
+        second.stream = 1;
+        project.audio_tracks.push(second);
+        let stage = |app: &App| {
+            let view = app.view(iced::window::Id::unique());
+            let mut screen = Screen::new(view, app.window.width, app.window.height);
+            let places = screen.operate::<Places>(Box::new(Places::default()));
+            places.and_then(|places| places.stage).expect("the preview")
+        };
+        app.studio.project = Some(project.clone());
+        let wide = stage(&app).height;
+        project.framing = Some(Framing::new(Aspect::Tall));
+        app.studio.project = Some(project);
+        assert!(stage(&app).height > wide + 50.0, "{wide}");
+        // In the smallest window it still ends above the lower edge, with the controls under it.
+        app.window = iced::Size::new(640.0, 480.0);
+        let preview = stage(&app);
+        assert!(preview.y + preview.height + 60.0 < 480.0, "{preview:?}");
+    }
+
+    #[test]
+    fn a_long_name_leaves_the_header_buttons_whole() {
+        use crate::ui::harness::Screen;
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(sender, Arc::default(), super::super::Preferences::default());
+        let media = PathBuf::from(format!("/clips/{}.mp4", "a very long name ".repeat(4)));
+        app.clips = vec![library::Clip::at(media.to_str().unwrap())];
+        app.tab = Tab::Studio;
+        app.studio.project = Some(Project::of_track(media.clone(), 1_000_000_000, 0));
+        // How wide each button's words are, and whether they end inside the window.
+        let measure = |app: &App, words: &[&str]| {
+            let view = app.view(iced::window::Id::unique());
+            let mut screen = Screen::new(view, app.window.width, app.window.height);
+            let seen = screen.seen();
+            words
+                .iter()
+                .map(|words| {
+                    let bounds = seen.text(words);
+                    assert!(
+                        bounds.x + bounds.width <= app.window.width,
+                        "{words} is cut"
+                    );
+                    bounds.width
+                })
+                .collect::<Vec<_>>()
+        };
+        for state in ["idle", "exported", "exporting"] {
+            app.studio.exported = (state == "exported").then(|| media.clone());
+            app.studio.progress = (state == "exporting").then(Default::default);
+            let words: &[&str] = match state {
+                "idle" => &["Format", "Export"],
+                "exported" => &["Play export", "Format", "Export"],
+                _ => &["Format", "Exporting 0%", "Cancel"],
+            };
+            app.window = iced::Size::new(3000.0, 760.0);
+            let whole = measure(&app, words);
+            for width in [640.0, 700.0, 1200.0] {
+                app.window.width = width;
+                assert_eq!(measure(&app, words), whole, "{state} at {width}");
+            }
+        }
+    }
 
     #[test]
     fn clip_operations_wait_for_autosave_and_handle_failed_writes() {
@@ -2429,6 +2793,43 @@ mod tests {
         assert!(app.studio.loading);
         assert!(app.studio.saving.is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_strip_picture_stands_in_only_where_it_shows_the_whole_video() {
+        let mut project = Project::of_track("clip.mp4".into(), 1_000_000_000, 0);
+        let clip = TimelineClip {
+            position_ns: 0,
+            source_in_ns: 0,
+            source_out_ns: 1_000_000_000,
+            extra: None,
+        };
+        let added = TimelineClip {
+            extra: Some(Extra {
+                path: "other.mp4".into(),
+                duration_ns: 1_000_000_000,
+                sound: None,
+            }),
+            ..clip.clone()
+        };
+        let picture = || vec![Handle::from_rgba(1, 1, vec![0; 4])];
+        let mut studio = Studio {
+            project: Some(project.clone()),
+            film: picture(),
+            size: Some((1920, 1080)),
+            ..Studio::default()
+        };
+        studio
+            .extras
+            .insert("other.mp4".into(), (picture(), Vec::new()));
+        assert!(studio.rough(&clip, 0).is_some() && studio.rough(&added, 0).is_some());
+        project.framing = Some(Framing::new(Aspect::Tall));
+        studio.project = Some(project);
+        assert!(studio.rough(&clip, 0).is_some());
+        // Nobody knows the added video's shape before its frame is decoded.
+        assert!(studio.rough(&added, 0).is_none());
+        studio.size = Some((1440, 1080));
+        assert!(studio.rough(&clip, 0).is_none());
     }
 
     #[test]

@@ -2,15 +2,22 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod creative;
 pub(crate) mod edit;
+pub(crate) mod framing;
 pub(crate) mod playback;
+
+use framing::Export;
 
 const VERSION: u32 = 1;
 /// Projects with other videos in them, which older versions must not open as if they had none.
 const VERSION_EXTRA: u32 = 2;
+/// Projects with another shape, which older versions would export in the old one.
+const VERSION_FRAMING: u32 = 3;
 pub(crate) const WAVEFORM_WIDTH: u32 = 640;
 pub(crate) const WAVEFORM_HEIGHT: u32 = 96;
 const MAX_WAVEFORM_SECONDS: u64 = 10 * 60;
@@ -35,10 +42,20 @@ pub(crate) struct Project {
     pub audio_tracks: Vec<AudioTrack>,
     #[serde(default)]
     pub creative: creative::Creative,
+    /// Another shape for the finished video, or none for that of the clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<framing::Framing>,
+    /// The last choice. It needs no newer version: an older Lith may forget it.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub export: Export,
 }
 
 fn default_master_volume() -> u8 {
     100
+}
+
+fn is_default(export: &Export) -> bool {
+    *export == Export::default()
 }
 
 fn on() -> bool {
@@ -74,7 +91,7 @@ pub(crate) struct Extra {
 
 impl Extra {
     pub fn open(path: PathBuf, duration_ns: u64) -> Result<Self, String> {
-        let tracks = audio_tracks(&path)?;
+        let tracks = audio_tracks(&path, &AtomicBool::new(false))?;
         Ok(Self {
             // The first track is the mix, or the only one.
             sound: tracks.first().map(|track| track.stream),
@@ -124,7 +141,7 @@ impl Project {
             Ok(mut project) => {
                 if project.belongs_to(&media, duration_ns) {
                     project.move_to(media);
-                    return Ok((project.with_audio_tracks()?, None));
+                    return Ok((project.with_audio_tracks(&AtomicBool::new(false))?, None));
                 }
                 note = Some(put_away(&path, "belong to another video")?);
             }
@@ -154,8 +171,10 @@ impl Project {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
+            framing: None,
+            export: Default::default(),
         };
-        let project = project.with_audio_tracks()?;
+        let project = project.with_audio_tracks(&AtomicBool::new(false))?;
         project.validate()?;
         project.save()?;
         Ok((project, note))
@@ -170,7 +189,7 @@ impl Project {
         // A newer version may hold anything, so look at its number before the rest.
         let table: toml::Table = toml::from_str(&data).map_err(|_| Unreadable::Damaged)?;
         let version = table.get("version").and_then(toml::Value::as_integer);
-        if version.is_some_and(|version| version > i64::from(VERSION_EXTRA)) {
+        if version.is_some_and(|version| version > i64::from(VERSION_FRAMING)) {
             return Err(Unreadable::Newer);
         }
         let mut project: Self = table.try_into().map_err(|_| Unreadable::Damaged)?;
@@ -244,7 +263,9 @@ impl Project {
             .as_nanos();
         let temp = parent.join(format!(".lith-project-{}-{nonce}.tmp", std::process::id()));
         let mut project = self.clone();
-        project.version = if project.extras().is_empty() {
+        project.version = if project.framing.is_some() {
+            VERSION_FRAMING
+        } else if project.extras().is_empty() {
             VERSION
         } else {
             VERSION_EXTRA
@@ -285,6 +306,8 @@ impl Project {
                 muted: false,
             }],
             creative: creative::Creative::default(),
+            framing: None,
+            export: Default::default(),
         }
     }
 
@@ -489,7 +512,7 @@ impl Project {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if ![VERSION, VERSION_EXTRA].contains(&self.version) {
+        if ![VERSION, VERSION_EXTRA, VERSION_FRAMING].contains(&self.version) {
             return Err(format!("Unsupported Lith project version {}", self.version));
         }
         if self.media.as_os_str().is_empty() || self.duration_ns == 0 {
@@ -519,12 +542,15 @@ impl Project {
         if self.master_volume > 200 || self.audio_tracks.iter().any(|track| track.volume > 200) {
             return Err("Audio volume must be between 0 and 200".into());
         }
+        if self.framing.is_some_and(|framing| !framing.is_valid()) {
+            return Err("The picture's zoom or position is out of range".into());
+        }
         self.creative.validate(self.timeline_duration_ns())?;
         Ok(())
     }
 
-    fn with_audio_tracks(mut self) -> Result<Self, String> {
-        let streams = audio_tracks(&self.media)?;
+    fn with_audio_tracks(mut self, cancel: &AtomicBool) -> Result<Self, String> {
+        let streams = audio_tracks(&self.media, cancel)?;
         let saved = std::mem::take(&mut self.audio_tracks);
         let has_mix_and_sources = streams
             .iter()
@@ -555,7 +581,7 @@ impl Project {
     }
 }
 
-fn audio_tracks(media: &Path) -> Result<Vec<AudioTrack>, String> {
+fn audio_tracks(media: &Path, cancel: &AtomicBool) -> Result<Vec<AudioTrack>, String> {
     let media = fs::canonicalize(media).map_err(|e| e.to_string())?;
     let mut command = crate::platform::background_tool("ffprobe");
     command
@@ -568,36 +594,33 @@ fn audio_tracks(media: &Path) -> Result<Vec<AudioTrack>, String> {
             "compact=p=0:nk=0",
         ])
         .arg(media);
-    let output = crate::platform::media_output(&mut command, std::time::Duration::from_secs(10))
-        .map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err("Could not inspect clip audio tracks".into());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let fields = line
-                .split('|')
-                .filter_map(|field| field.split_once('='))
-                .collect::<std::collections::HashMap<_, _>>();
-            if fields.get("codec_type") != Some(&"audio") {
-                return None;
-            }
-            let stream = fields.get("index")?.parse().ok()?;
-            let title = fields
-                .get("tag:handler_name")
-                .or_else(|| fields.get("tag:title"))
-                .copied()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("Audio {stream}"));
-            Some(AudioTrack {
-                stream,
-                title,
-                volume: 100,
-                muted: false,
+    Ok(
+        probe(&mut command, cancel, "Could not inspect clip audio tracks")?
+            .lines()
+            .filter_map(|line| {
+                let fields = line
+                    .split('|')
+                    .filter_map(|field| field.split_once('='))
+                    .collect::<std::collections::HashMap<_, _>>();
+                if fields.get("codec_type") != Some(&"audio") {
+                    return None;
+                }
+                let stream = fields.get("index")?.parse().ok()?;
+                let title = fields
+                    .get("tag:handler_name")
+                    .or_else(|| fields.get("tag:title"))
+                    .copied()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Audio {stream}"));
+                Some(AudioTrack {
+                    stream,
+                    title,
+                    volume: 100,
+                    muted: false,
+                })
             })
-        })
-        .collect())
+            .collect(),
+    )
 }
 
 pub(crate) fn waveform(project: &Project) -> Result<Option<Vec<u8>>, String> {
@@ -661,16 +684,26 @@ pub(crate) fn waveform(project: &Project) -> Result<Option<Vec<u8>>, String> {
 
 #[cfg(test)]
 pub(crate) fn render_trim(project: &Project) -> Result<PathBuf, String> {
-    render_project(project, None, &|_| {})
+    render(project, Export::default(), &AtomicBool::new(false), &|_| {})
 }
 
-/// Render the timeline beside its source, reporting the percentage that is done.
-pub(crate) fn render(project: &Project, progress: &dyn Fn(u32)) -> Result<PathBuf, String> {
-    render_project(project, None, progress)
+/// Render the timeline beside its source, reporting the percentage that is done. Setting
+/// `cancel` stops it and leaves no file behind.
+pub(crate) fn render(
+    project: &Project,
+    export: Export,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(u32),
+) -> Result<PathBuf, String> {
+    render_project(project, None, export, cancel, progress)
 }
 
-pub(crate) fn render_preview(project: &Project, cache_dir: &Path) -> Result<PathBuf, String> {
-    render_project(project, Some(cache_dir), &|_| {})
+pub(crate) fn render_preview(
+    project: &Project,
+    cache_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    render_project(project, Some(cache_dir), Export::default(), cancel, &|_| {})
 }
 
 pub(crate) fn gif_picture(path: &Path) -> bool {
@@ -681,6 +714,8 @@ pub(crate) fn gif_picture(path: &Path) -> bool {
 fn render_project(
     project: &Project,
     preview_dir: Option<&Path>,
+    export: Export,
+    cancel: &AtomicBool,
     progress: &dyn Fn(u32),
 ) -> Result<PathBuf, String> {
     let preview = preview_dir.is_some();
@@ -695,7 +730,7 @@ fn render_project(
             "Extend or remove video parts shorter than 0.1 seconds before exporting".into(),
         );
     }
-    let project = project.clone().with_audio_tracks()?;
+    let project = project.clone().with_audio_tracks(cancel)?;
     let clips = project.ordered_clips();
     let source = fs::canonicalize(&project.media).map_err(|e| e.to_string())?;
     let folder = match preview_dir {
@@ -721,15 +756,12 @@ fn render_project(
             "default=noprint_wrappers=1",
         ])
         .arg(&source);
-    let source_info =
-        crate::platform::media_output(&mut source_probe, std::time::Duration::from_secs(10))
-            .map_err(|e| e.to_string())?;
-    if !source_info.status.success()
-        || !String::from_utf8_lossy(&source_info.stdout)
-            .lines()
-            .any(|line| line == "codec_type=video")
+    let unreadable = "Source clip has no readable video stream";
+    if !probe(&mut source_probe, cancel, unreadable)?
+        .lines()
+        .any(|line| line == "codec_type=video")
     {
-        return Err("Source clip has no readable video stream".into());
+        return Err(unreadable.into());
     }
     let active = project
         .audio_tracks
@@ -746,10 +778,25 @@ fn render_project(
         })
         .collect::<Result<Vec<_>, _>>()?;
     // Everything in one video has the shape and the frame rate of the clip that was opened.
-    let shape = if extras.is_empty() {
+    let video = if extras.is_empty() && project.framing.is_none() && export.size.is_none() {
         None
     } else {
-        Some(shape(&source)?)
+        Some(probe_video(&source, cancel)?)
+    };
+    let shape = video
+        .as_ref()
+        .filter(|_| !extras.is_empty())
+        .map(Video::shape);
+    // Text keeps its size in the video, whatever size the video is exported in.
+    let (layout, text_scale) = match &video {
+        Some(video) => {
+            let size = (video.width, video.height);
+            let layout = framing::layout(size, project.framing, export.size);
+            let short = |(width, height): (u32, u32)| f64::from(width.min(height));
+            let changed = layout.size != size || project.framing.is_some();
+            (changed.then_some(layout), short(layout.size) / short(size))
+        }
+        None => (None, 1.0),
     };
     let extra_volume = project
         .extra_track()
@@ -760,8 +807,8 @@ fn render_project(
         return Err("Timeline rendering supports up to eight active audio tracks".into());
     }
     if let Some(path) = &background_path {
-        let mut probe = crate::platform::background_tool("ffprobe");
-        probe
+        let mut command = crate::platform::background_tool("ffprobe");
+        command
             .args([
                 "-v",
                 "error",
@@ -771,16 +818,15 @@ fn render_project(
                 "default=noprint_wrappers=1:nokey=1",
             ])
             .arg(path);
-        let output = crate::platform::media_output(&mut probe, std::time::Duration::from_secs(10))
-            .map_err(|e| e.to_string())?;
-        let duration = String::from_utf8_lossy(&output.stdout)
+        let unreadable = "Could not inspect background audio duration";
+        let duration = probe(&mut command, cancel, unreadable)?
             .trim()
             .parse::<f64>()
             .ok()
             .filter(|value| value.is_finite() && *value > 0.0)
-            .ok_or("Could not inspect background audio duration")?;
+            .ok_or(unreadable)?;
         let audio = project.creative.background_audio.as_ref().unwrap();
-        if !output.status.success() || audio.source_out_ns as f64 / 1e9 > duration + 0.001 {
+        if audio.source_out_ns as f64 / 1e9 > duration + 0.001 {
             return Err("Background audio trim exceeds the media duration".into());
         }
     }
@@ -915,8 +961,17 @@ fn render_project(
                 clips.len(),
             ));
         }
+        let picture = match layout {
+            Some(layout) => {
+                filters.push(format!("[vout]{}[framed]", layout.filter()));
+                "framed"
+            }
+            None => "vout",
+        };
         let (creative_video_filters, creative_video) =
-            project.creative.video_filters("vout", image_start);
+            project
+                .creative
+                .video_filters(picture, image_start, text_scale);
         filters.extend(creative_video_filters);
         let video_output = format!("[{creative_video}]");
         let audio_source = if expected_audio == 1 {
@@ -947,9 +1002,11 @@ fn render_project(
             ));
         }
         let video_map = if preview {
-            filters.push(
-                format!("{video_output}fps=30,scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1[previewv]"),
-            );
+            // The video's own shape without borders, so that the window can place things on
+            // it. The player takes at most 640 either way.
+            filters.push(format!(
+                "{video_output}fps=30,scale=640:'if(gte(a,1),360,640)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[previewv]"
+            ));
             "[previewv]"
         } else {
             &video_output
@@ -1007,16 +1064,19 @@ fn render_project(
         if preview {
             command.args(["-preset", "ultrafast", "-crf", "32"]);
         } else {
-            command.args(["-preset", "veryfast", "-crf", "20"]);
+            command.args(["-preset", "veryfast", "-crf", export.quality.crf()]);
         }
         command.args(["-c:a", "aac", "-b:a", if preview { "96k" } else { "160k" }]);
         command
             .args(["-progress", "pipe:1", "-nostats"])
             .args(["-movflags", "+faststart", "-f", "mp4", "-y"])
             .arg(&temp);
-        let status = crate::platform::media_progress(
+        let log = scratch.join("ffmpeg.log");
+        run_media(
             &mut command,
-            std::time::Duration::from_secs(30 * 60),
+            Some(&log),
+            Duration::from_secs(30 * 60),
+            cancel,
             |line| {
                 if let Some(us) = line
                     .strip_prefix("out_time_us=")
@@ -1026,13 +1086,12 @@ fn render_project(
                     progress((us / 1e4 / expected_duration).clamp(0.0, 95.0) as u32);
                 }
             },
-        )
-        .map_err(|e| e.to_string())?;
-        if !status.success() || !fs::metadata(&temp).is_ok_and(|metadata| metadata.len() > 0) {
-            return Err("FFmpeg could not render the trimmed clip".into());
+        )?;
+        if !fs::metadata(&temp).is_ok_and(|metadata| metadata.len() > 0) {
+            return Err("FFmpeg made no video".into());
         }
-        let mut probe = crate::platform::background_tool("ffprobe");
-        probe
+        let mut command = crate::platform::background_tool("ffprobe");
+        command
             .args([
                 "-v",
                 "error",
@@ -1042,16 +1101,13 @@ fn render_project(
                 "default=noprint_wrappers=1",
             ])
             .arg(&temp);
-        let output = crate::platform::media_output(&mut probe, std::time::Duration::from_secs(10))
-            .map_err(|e| e.to_string())?;
-        let details = String::from_utf8_lossy(&output.stdout);
+        let details = probe(&mut command, cancel, "Rendered clip has no valid duration")?;
         let duration = details
             .lines()
             .find_map(|line| line.strip_prefix("duration=")?.parse::<f64>().ok())
             .filter(|duration| duration.is_finite() && *duration > 0.0)
             .ok_or("Rendered clip has no valid duration")?;
-        if !output.status.success()
-            || !details.lines().any(|line| line == "codec_type=video")
+        if !details.lines().any(|line| line == "codec_type=video")
             || details
                 .lines()
                 .filter(|line| *line == "codec_type=audio")
@@ -1065,13 +1121,17 @@ fn render_project(
         verify
             .args(["-v", "error", "-xerror", "-i"])
             .arg(&temp)
-            .args(["-f", "null", "-"]);
-        if !crate::platform::media_output(&mut verify, std::time::Duration::from_secs(120))
-            .map_err(|e| e.to_string())?
-            .status
-            .success()
-        {
-            return Err("Rendered clip could not be decoded".into());
+            .args(["-progress", "pipe:1", "-nostats", "-f", "null", "-"]);
+        run_media(
+            &mut verify,
+            Some(&log),
+            Duration::from_secs(120),
+            cancel,
+            |_| {},
+        )
+        .map_err(|error| format!("The finished video could not be read back. {error}"))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
         }
         for suffix in 0..1000 {
             let destination = if preview {
@@ -1097,23 +1157,144 @@ fn render_project(
     result
 }
 
-/// A filter that gives any video the size and frame rate of this one, with black borders.
-fn shape(media: &Path) -> Result<String, String> {
+const CANCELLED: &str = "Cancelled";
+
+/// Run FFmpeg or ffprobe until it is done, takes too long or is cancelled, and say why it failed.
+fn run_media(
+    command: &mut tokio::process::Command,
+    log: Option<&Path>,
+    limit: Duration,
+    cancel: &AtomicBool,
+    mut on_line: impl FnMut(&str),
+) -> Result<(), String> {
+    use tokio::io::AsyncBufReadExt;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED.to_owned());
+    }
+    let errors = match log {
+        Some(log) => fs::File::create(log).map_err(|e| e.to_string())?.into(),
+        None => Stdio::null(),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let status = runtime.block_on(async {
+        let mut child = command
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(errors)
+            .spawn()
+            .map_err(|error| format!("Could not start FFmpeg: {error}"))?;
+        // Lines as bytes: a title in a file need not be text.
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).split(b'\n');
+        let started = Instant::now();
+        loop {
+            // Killed and waited for, so that its file can be removed on Windows too.
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill().await;
+                return Err(CANCELLED.to_owned());
+            }
+            if started.elapsed() > limit {
+                let _ = child.kill().await;
+                return Err("FFmpeg took too long and was stopped".to_owned());
+            }
+            match tokio::time::timeout(Duration::from_millis(100), lines.next_segment()).await {
+                Ok(Ok(Some(line))) => on_line(String::from_utf8_lossy(&line).trim_end()),
+                Ok(Ok(None)) => break,
+                Ok(Err(error)) => return Err(error.to_string()),
+                Err(_) => {}
+            }
+        }
+        child.wait().await.map_err(|e| e.to_string())
+    })?;
+    if status.success() {
+        return Ok(());
+    }
+    // The first complaint names the cause, the later ones what followed from it.
+    let errors = log.and_then(|log| fs::read(log).ok()).unwrap_or_default();
+    let errors = String::from_utf8_lossy(&errors);
+    let cause: Vec<_> = errors
+        .lines()
+        // Without the name and address of the part of FFmpeg that speaks.
+        .map(|line| {
+            line.rsplit_once("] ")
+                .map_or(line, |(_, words)| words)
+                .trim()
+        })
+        .filter(|line| !line.is_empty())
+        .take(2)
+        .collect();
+    Err(if cause.is_empty() {
+        format!("FFmpeg stopped with {status}")
+    } else {
+        cause.join(" ").chars().take(200).collect()
+    })
+}
+
+/// What ffprobe says about a file, unless it is cancelled first.
+fn probe(
+    command: &mut tokio::process::Command,
+    cancel: &AtomicBool,
+    failure: &str,
+) -> Result<String, String> {
+    let mut said = String::new();
+    let limit = Duration::from_secs(10);
+    let result = run_media(command, None, limit, cancel, |line| {
+        said.push_str(line);
+        said.push('\n');
+    });
+    match result {
+        Ok(()) => Ok(said),
+        Err(error) if error == CANCELLED => Err(error),
+        Err(_) => Err(failure.to_owned()),
+    }
+}
+
+/// What a video measures, and its frame rate.
+struct Video {
+    width: u32,
+    height: u32,
+    rate: String,
+}
+
+impl Video {
+    /// A filter that gives any video this size and frame rate, with black borders.
+    fn shape(&self) -> String {
+        let Self {
+            width,
+            height,
+            rate,
+        } = self;
+        format!(
+            "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={rate},format=yuv420p"
+        )
+    }
+}
+
+fn probe_video(media: &Path, cancel: &AtomicBool) -> Result<Video, String> {
     let mut command = crate::platform::background_tool("ffprobe");
     command
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
-        .args(["stream=width,height,avg_frame_rate", "-of", "csv=p=0"])
+        .args(["stream=width,height,avg_frame_rate:stream_side_data=rotation"])
+        .args(["-of", "default=noprint_wrappers=1"])
         .arg(media);
-    let output = crate::platform::media_output(&mut command, std::time::Duration::from_secs(10))
-        .map_err(|e| e.to_string())?;
-    let details = String::from_utf8_lossy(&output.stdout);
-    let mut fields = details.trim().split(',');
-    let mut size = || fields.next()?.parse::<u32>().ok().filter(|size| *size > 0);
-    let (Some(width), Some(height)) = (size(), size()) else {
+    let details = probe(&mut command, cancel, "Could not read the size of the clip")?;
+    let value = |key: &str| {
+        let mut lines = details.lines().filter_map(|line| line.split_once('='));
+        lines.find(|(name, _)| *name == key).map(|(_, value)| value)
+    };
+    let size = |key| value(key)?.parse::<u32>().ok().filter(|size| *size > 0);
+    let (Some(mut width), Some(mut height)) = (size("width"), size("height")) else {
         return Err("Could not read the size of the clip".into());
     };
-    let rate = fields
-        .next()
+    if value("rotation")
+        .and_then(|turn| turn.parse().ok())
+        .is_some_and(framing::turned)
+    {
+        std::mem::swap(&mut width, &mut height);
+    }
+    let rate = value("avg_frame_rate")
         .filter(|rate| {
             rate.split_once('/').is_some_and(|(frames, seconds)| {
                 [frames, seconds]
@@ -1122,9 +1303,11 @@ fn shape(media: &Path) -> Result<String, String> {
             })
         })
         .unwrap_or("30/1");
-    Ok(format!(
-        "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={rate},format=yuv420p"
-    ))
+    Ok(Video {
+        width,
+        height,
+        rate: rate.to_owned(),
+    })
 }
 
 pub(crate) fn project_path(media: &Path) -> PathBuf {
@@ -1173,6 +1356,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
+            framing: None,
+            export: Default::default(),
         }
     }
 
@@ -1565,6 +1750,8 @@ mod tests {
                 muted: true,
             }],
             creative: creative::Creative::default(),
+            framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 2_000_000_000,
                 source_in_ns: 1_000_000_000,
@@ -1591,6 +1778,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
+            framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 4,
@@ -1599,7 +1788,7 @@ mod tests {
             }],
         };
         assert!(project.validate().is_err());
-        project.version = VERSION_EXTRA + 1;
+        project.version = VERSION_FRAMING + 1;
         project.clips[0].source_out_ns = 5;
         assert!(project.validate().is_err());
     }
@@ -1667,6 +1856,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
+            framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 2,
                 source_in_ns: 1,
@@ -1707,6 +1898,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
+            framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 0,
@@ -1714,7 +1907,7 @@ mod tests {
                 extra: None,
             }],
         }
-        .with_audio_tracks()
+        .with_audio_tracks(&AtomicBool::new(false))
         .unwrap();
         assert_eq!(project.audio_tracks.len(), 3);
         assert!(project.audio_tracks[0].muted);
@@ -1737,6 +1930,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
+            framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 0,
@@ -1744,7 +1939,7 @@ mod tests {
                 extra: None,
             }],
         }
-        .with_audio_tracks()
+        .with_audio_tracks(&AtomicBool::new(false))
         .unwrap();
         assert_ne!(visible, waveform(&silence_project).unwrap().unwrap());
 
@@ -1759,6 +1954,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
+            framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 0,
@@ -1766,7 +1963,7 @@ mod tests {
                 extra: None,
             }],
         }
-        .with_audio_tracks()
+        .with_audio_tracks(&AtomicBool::new(false))
         .unwrap();
         assert_eq!(project.audio_tracks.len(), 1);
         assert!(!project.audio_tracks[0].muted);
@@ -1782,6 +1979,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
+            framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 0,
@@ -1789,7 +1988,7 @@ mod tests {
                 extra: None,
             }],
         }
-        .with_audio_tracks()
+        .with_audio_tracks(&AtomicBool::new(false))
         .unwrap();
         assert_eq!(project.audio_tracks.len(), 2);
         assert!(!project.audio_tracks[0].muted);
@@ -1819,6 +2018,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
+            framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 0,
@@ -1889,6 +2090,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
+            framing: None,
+            export: Default::default(),
             clips: vec![TimelineClip {
                 position_ns: 0,
                 source_in_ns: 500_000_000,
@@ -1896,7 +2099,7 @@ mod tests {
                 extra: None,
             }],
         };
-        let project = project.with_audio_tracks().unwrap();
+        let project = project.with_audio_tracks(&AtomicBool::new(false)).unwrap();
         let first = render_trim(&project).unwrap();
         let second = render_trim(&project).unwrap();
         assert_ne!(first, second);
@@ -2148,6 +2351,8 @@ mod tests {
             master_volume: 100,
             audio_tracks: Vec::new(),
             creative: creative::Creative::default(),
+            framing: None,
+            export: Default::default(),
         };
         let rendered = render_trim(&project).unwrap();
         let black = pixel_at(&rendered, 1.5);
@@ -2178,7 +2383,7 @@ mod tests {
         assert!((duration - 4.0).abs() < 0.25, "{duration}");
         assert!(details.lines().any(|line| line == "codec_type=audio"));
         let preview_dir = root.join("preview-cache");
-        let preview = render_preview(&project, &preview_dir).unwrap();
+        let preview = render_preview(&project, &preview_dir, &AtomicBool::new(false)).unwrap();
         let mut preview_probe = Command::new("ffprobe");
         preview_probe
             .args([
@@ -2194,7 +2399,7 @@ mod tests {
             crate::platform::media_output(&mut preview_probe, std::time::Duration::from_secs(10))
                 .unwrap();
         let preview_details = String::from_utf8_lossy(&preview_output.stdout);
-        assert!(preview_details.lines().any(|line| line == "width=640"));
+        assert!(preview_details.lines().any(|line| line == "width=360"));
         assert!(preview_details.lines().any(|line| line == "height=360"));
         assert!(
             preview_details
@@ -2320,6 +2525,8 @@ mod tests {
                     fade_out_ns: 250_000_000,
                 }),
             },
+            framing: None,
+            export: Default::default(),
         };
         let rendered = render_trim(&project).unwrap();
         let mixed_pixel = pixel_at(&rendered, 0.5);
@@ -2363,7 +2570,8 @@ mod tests {
         project.master_volume = 50;
         let quieter = render_trim(&project).unwrap();
         assert!((mean_volume(&quieter) - mean_volume(&rendered) + 6.0).abs() < 1.0);
-        let preview = render_preview(&project, &root.join("preview")).unwrap();
+        let preview =
+            render_preview(&project, &root.join("preview"), &AtomicBool::new(false)).unwrap();
         for at in [0.5, 1.15] {
             let preview_pixel = pixel_at(&preview, at);
             let export_pixel = pixel_at(&quieter, at);
@@ -2439,6 +2647,8 @@ mod tests {
                 })],
                 background_audio: None,
             },
+            framing: None,
+            export: Default::default(),
         };
         let rendered = render_trim(&project).unwrap();
         let before = frame_at(&rendered, 0.2);
@@ -2459,7 +2669,8 @@ mod tests {
             changed_pixels < 10,
             "literal %{{pts}} should not change across frames: {changed_pixels}"
         );
-        let preview = render_preview(&project, &root.join("preview")).unwrap();
+        let preview =
+            render_preview(&project, &root.join("preview"), &AtomicBool::new(false)).unwrap();
         assert!(frame_at(&preview, 0.8).iter().any(|channel| *channel > 80));
         assert!(frame_at(&preview, 1.2).iter().all(|channel| *channel < 8));
         let music = root.join("music.wav");
@@ -2493,5 +2704,294 @@ mod tests {
         let with_audio = render_trim(&audio_only).unwrap();
         assert!(mean_volume(&with_audio).is_finite());
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn run_tool(args: &str, path: &Path) {
+        let mut command = Command::new("ffmpeg");
+        command
+            .args(["-v", "error"])
+            .args(args.split(' '))
+            .arg(path);
+        let limit = std::time::Duration::from_secs(60);
+        let output = crate::platform::media_output(&mut command, limit).unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn test_folder(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("lith-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
+    /// A wide video that is red on the left, green in the middle and blue on the right.
+    fn striped_project(root: &Path) -> Project {
+        fs::create_dir_all(root).unwrap();
+        let media = root.join("clip.mp4");
+        run_tool(
+            "-f lavfi -i color=red:s=100x180:r=30:d=1 -f lavfi -i color=lime:s=120x180:r=30:d=1 -f lavfi -i color=blue:s=100x180:r=30:d=1 -filter_complex hstack=inputs=3 -c:v libx264 -pix_fmt yuv420p",
+            &media,
+        );
+        Project::open_or_create(media, 1_000_000_000).unwrap().0
+    }
+
+    /// The finished video's size, and the colour of some of its points.
+    fn seen(path: &Path, (width, height): (usize, usize), points: &[(usize, usize)]) -> Vec<char> {
+        let frame = frame_at(path, 0.5);
+        assert_eq!(frame.len(), width * height * 3, "{width}x{height}");
+        points
+            .iter()
+            .map(|(x, y)| match frame[(y * width + x) * 3..][..3] {
+                [r, g, b] if r > 180 && g > 180 && b > 180 => 'w',
+                [r, _, _] if r > 180 => 'r',
+                [_, g, _] if g > 180 => 'g',
+                [_, _, b] if b > 180 => 'b',
+                [r, g, b] if r < 40 && g < 40 && b < 40 => '-',
+                _ => '?',
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_shape_exports_its_size_and_the_chosen_part_of_the_picture() {
+        use framing::{Aspect, Framing, Quality};
+        let root = test_folder("shapes");
+        let mut project = striped_project(&root);
+        let original = fs::read(&project.media).unwrap();
+        let mut check =
+            |framing: Option<Framing>, size, points: &[(usize, usize)], colors: &str| {
+                project.framing = framing;
+                let video = render_trim(&project).unwrap();
+                let found: String = seen(&video, size, points).into_iter().collect();
+                assert_eq!(found, colors, "{framing:?}");
+            };
+        let across = |width: usize, y| [(4, y), (width / 2, y), (width - 5, y)];
+        check(None, (320, 180), &across(320, 90), "rgb");
+        let tall = Framing::new(Aspect::Tall);
+        check(Some(tall), (180, 320), &across(180, 160), "ggg");
+        let left = Framing { x: 0, ..tall };
+        check(Some(left), (180, 320), &across(180, 160), "rrr");
+        let right = Framing { x: 10_000, ..tall };
+        check(Some(right), (180, 320), &across(180, 160), "bbb");
+        let fit = Framing { fit: true, ..tall };
+        check(Some(fit), (180, 320), &across(180, 160), "rgb");
+        check(Some(fit), (180, 320), &[(90, 40), (90, 280)], "--");
+        let square = Framing::new(Aspect::Square);
+        check(Some(square), (180, 180), &across(180, 90), "rgb");
+        let square_left = Framing { x: 0, ..square };
+        check(Some(square_left), (180, 180), &across(180, 90), "rrg");
+        let wide = Framing {
+            zoom: 200,
+            x: 10_000,
+            ..Framing::new(Aspect::Wide)
+        };
+        check(Some(wide), (320, 180), &across(320, 90), "gbb");
+
+        // A smaller and rougher export of the tall shape.
+        project.framing = Some(tall);
+        let export = Export {
+            size: Some(90),
+            quality: Quality::Small,
+        };
+        let small = render(&project, export, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert_eq!(seen(&small, (90, 160), &[(45, 80)]), ['g']);
+        // A picture is placed on the finished video, over the black bars too.
+        let white = root.join("white.png");
+        run_tool("-f lavfi -i color=white:s=64x64 -frames:v 1", &white);
+        project.framing = Some(fit);
+        project.creative.overlays = vec![creative::Overlay::Image(creative::ImageOverlay {
+            path: white,
+            start_ns: 0,
+            end_ns: 1_000_000_000,
+            x: 0,
+            y: 0,
+            width: 5_000,
+            opacity: 100,
+        })];
+        let video = render_trim(&project).unwrap();
+        // Half as wide as the video, and still square.
+        let points = [(45, 45), (85, 85), (45, 95), (135, 45)];
+        assert_eq!(seen(&video, (180, 320), &points), ['w', 'w', '-', '-']);
+        let preview =
+            render_preview(&project, &root.join("cache"), &AtomicBool::new(false)).unwrap();
+        assert_eq!(frame_at(&preview, 0.5).len(), 360 * 640 * 3);
+        assert_eq!(fs::read(&project.media).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_export_leaves_nothing_behind() {
+        let root = test_folder("cancel");
+        let media = root.join("clip.mp4");
+        run_tool(
+            "-f lavfi -i testsrc2=s=640x360:r=30:d=60 -c:v libx264 -preset ultrafast -pix_fmt yuv420p",
+            &media,
+        );
+        let project = Project::open_or_create(media, 60_000_000_000).unwrap().0;
+        let files = || {
+            let entries = fs::read_dir(&root).unwrap();
+            let mut names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let before = files();
+        let cancel = AtomicBool::new(false);
+        let most = std::cell::Cell::new(0);
+        let result = render(&project, Export::default(), &cancel, &|percent| {
+            most.set(percent);
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(result, Err(CANCELLED.into()));
+        assert!(most.get() < 95, "it ran to the end");
+        assert_eq!(files(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_ffmpeg_run_says_why() {
+        let root = test_folder("failure");
+        let mut command = crate::platform::background_tool("ffmpeg");
+        command.args(["-v", "error", "-i", "nowhere.mp4", "-f", "null", "-"]);
+        let limit = Duration::from_secs(20);
+        let never = AtomicBool::new(false);
+        let error = run_media(&mut command, Some(&root.join("log")), limit, &never, |_| {});
+        let error = error.unwrap_err();
+        assert!(error.contains("nowhere.mp4"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_project_with_another_shape_gets_the_newer_version() {
+        use framing::{Aspect, Framing};
+        let root = test_folder("version");
+        let mut project = striped_project(&root);
+        let path = project_path(&project.media);
+        let saved = || fs::read_to_string(&path).unwrap();
+        assert!(saved().starts_with("version = 1\n") && !saved().contains("framing"));
+        project.framing = Some(Framing {
+            x: 1234,
+            ..Framing::new(Aspect::Tall)
+        });
+        project.save().unwrap();
+        assert!(saved().starts_with("version = 3\n"), "{}", saved());
+        let opened = Project::open_or_create(project.media.clone(), project.duration_ns)
+            .unwrap()
+            .0;
+        assert_eq!(opened.framing, project.framing);
+        project.framing = None;
+        project.save().unwrap();
+        assert!(saved().starts_with("version = 1\n"));
+        project.framing = Some(Framing {
+            zoom: 50,
+            ..Framing::new(Aspect::Tall)
+        });
+        assert!(project.save().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_video_that_its_file_turns_is_used_as_it_is_shown() {
+        use framing::{Aspect, Framing};
+        let root = test_folder("turned");
+        let flat = root.join("flat.mp4");
+        // Stored wide with red on the left; shown tall with it at the bottom.
+        run_tool(
+            "-f lavfi -i color=red:s=160x180:r=30:d=1 -f lavfi -i color=blue:s=160x180:r=30:d=1 -filter_complex hstack -c:v libx264 -pix_fmt yuv420p",
+            &flat,
+        );
+        let media = root.join("clip.mp4");
+        // FFmpeg 5.1 cannot turn a file, so write the turn into the MP4's track header.
+        let mut bytes = fs::read(&flat).unwrap();
+        let header = bytes.windows(4).position(|name| name == b"tkhd").unwrap();
+        let turn = [0, -0x10000, 0, 0x10000, 0, 0, 0, 0, 0x4000_0000_i32];
+        bytes[header + 44..][..36].copy_from_slice(&turn.map(i32::to_be_bytes).concat());
+        fs::write(&media, bytes).unwrap();
+        let video = probe_video(&media, &AtomicBool::new(false)).unwrap();
+        assert_eq!((video.width, video.height), (180, 320));
+
+        let mut project = Project::open_or_create(media.clone(), 1_000_000_000)
+            .unwrap()
+            .0;
+        let column = [(90, 10), (90, 310)];
+        let exported = render_trim(&project).unwrap();
+        assert_eq!(seen(&exported, (180, 320), &column), ['b', 'r']);
+        let preview =
+            render_preview(&project, &root.join("cache"), &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            seen(&preview, (360, 640), &[(180, 20), (180, 620)]),
+            ['b', 'r']
+        );
+        project.framing = Some(Framing {
+            fit: true,
+            ..Framing::new(Aspect::Square)
+        });
+        let fitted = render_trim(&project).unwrap();
+        assert_eq!(
+            seen(&fitted, (180, 180), &[(90, 10), (90, 170), (5, 90)]),
+            ['b', 'r', '-']
+        );
+        // A turned video that was added to a wide one stands upright in it.
+        let mut wide = striped_project(&root.join("wide"));
+        let extra = Extra::open(media, 1_000_000_000).unwrap();
+        edit::insert(&mut wide, Some(extra), 9_000_000_000).unwrap();
+        wide.framing = Some(Framing::new(Aspect::Wide));
+        let both = render_trim(&wide).unwrap();
+        let frame = frame_at(&both, 1.5);
+        assert_eq!(frame.len(), 320 * 180 * 3);
+        let pixel = |x: usize, y: usize| &frame[(y * 320 + x) * 3..][..3];
+        assert!(pixel(160, 10)[2] > 180 && pixel(160, 170)[0] > 180);
+        assert!(pixel(20, 90).iter().all(|channel| *channel < 40));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A source that never answers, as a file on a lost network drive would not.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_does_not_wait_for_ffprobe() {
+        let root = test_folder("stuck");
+        let mut project = striped_project(&root);
+        project.media = root.join("stuck.mp4");
+        let pipe = std::ffi::CString::new(project.media.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            let result = render(&project, Export::default(), &cancel, &|_| {});
+            assert_eq!(result, Err(CANCELLED.into()));
+        });
+        assert!(started.elapsed() < Duration::from_secs(3));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_export_choice_is_remembered_without_a_newer_version() {
+        use framing::Quality;
+        let root = test_folder("choice");
+        let mut project = striped_project(&root);
+        let path = project_path(&project.media);
+        assert!(!fs::read_to_string(&path).unwrap().contains("export"));
+        project.export = Export {
+            size: Some(720),
+            quality: Quality::Small,
+        };
+        project.save().unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with("version = 1\n"), "{saved}");
+        let opened = Project::open_or_create(project.media.clone(), project.duration_ns)
+            .unwrap()
+            .0;
+        assert_eq!(opened.export, project.export);
+        // Going back over edits keeps the choice.
+        let mut history = edit::History::<()>::default();
+        history.remember(Project {
+            export: Export::default(),
+            ..opened.clone()
+        });
+        assert_eq!(history.undo(&opened).unwrap().export, project.export);
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -4,6 +4,7 @@ use super::Message;
 use super::controls::{self, Button};
 use super::motion::{Marker, Progress};
 use iced::font::{Font, Weight};
+use iced::keyboard::key::Named;
 #[cfg(target_os = "linux")]
 use iced::widget::{Checkbox, checkbox};
 use iced::widget::{
@@ -509,7 +510,6 @@ pub fn segments<'a, T: PartialEq + 'a>(
             iced::widget::Canvas::new(Marker {
                 at: width * index as f32,
                 size: iced::Size::new(width, size.height),
-                vertical: false,
                 color: accent,
             })
             .width(size.width)
@@ -1157,6 +1157,15 @@ pub fn link(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// A card that is one large button: only its focus ring shows, with the picture's corners.
+pub fn picture(theme: &Theme, _: button::Status) -> button::Style {
+    button::Style {
+        text_color: theme.palette().text,
+        border: border::rounded(RADIUS_PICTURE),
+        ..Default::default()
+    }
+}
+
 /// Unframed clickable content such as cards and list rows.
 pub fn plain(theme: &Theme, status: button::Status) -> button::Style {
     button::Style {
@@ -1169,16 +1178,12 @@ pub fn plain(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
-/// Navigation items; the pill behind the current one is drawn separately so that it can slide.
+/// Navigation items; the pill on the current one is drawn over them so that it can slide.
 pub fn nav(theme: &Theme, status: button::Status, active: bool) -> button::Style {
     button::Style {
         background: (!active && pressed_or_hovered(status))
             .then(|| theme.palette().text.scale_alpha(0.07).into()),
-        text_color: if active {
-            on_container(theme)
-        } else {
-            theme.palette().text
-        },
+        text_color: theme.palette().text,
         border: shape(status),
         ..Default::default()
     }
@@ -1214,13 +1219,27 @@ pub fn select<'a, T, L, V>(
     options: L,
     selected: Option<V>,
     on_selected: impl Fn(T) -> Message + 'a,
-) -> PickList<'a, T, L, V, Message>
+) -> Select<'a, T, L, V>
 where
     T: ToString + PartialEq + Clone + 'a,
     L: Borrow<[T]> + 'a,
     V: Borrow<T> + 'a,
 {
-    pick_list(options, selected, on_selected)
+    // The arrows choose the neighbour; only the pointer can open the list.
+    let (previous, next) = {
+        let options = options.borrow();
+        let at = selected.as_ref().and_then(|selected| {
+            options
+                .iter()
+                .position(|option| option == selected.borrow())
+        });
+        let choose = |index: usize| options.get(index).cloned().map(&on_selected);
+        (
+            at.and_then(|at| choose(at.checked_sub(1)?)),
+            choose(at.map_or(0, |at| at + 1)),
+        )
+    };
+    let list = pick_list(options, selected, on_selected)
         .text_size(SMALL)
         .padding([10, 18])
         .style(|theme: &Theme, status| {
@@ -1247,7 +1266,61 @@ where
                 selected_background: background.stronger.color.into(),
                 shadow: Default::default(),
             }
-        })
+        });
+    // Up, Down and Enter would otherwise reach the page, where they pick and open clips.
+    let [left, right] = arrows(previous.clone(), next.clone());
+    Select {
+        list,
+        keys: [
+            left,
+            right,
+            (Named::ArrowUp, previous),
+            (Named::ArrowDown, next),
+            (Named::Enter, None),
+        ],
+    }
+}
+
+fn arrows(previous: Option<Message>, next: Option<Message>) -> [(Named, Option<Message>); 2] {
+    [(Named::ArrowLeft, previous), (Named::ArrowRight, next)]
+}
+
+/// A pick list that the keyboard can use as well.
+pub struct Select<'a, T, L, V>
+where
+    T: ToString + PartialEq + Clone,
+    L: Borrow<[T]> + 'a,
+    V: Borrow<T> + 'a,
+{
+    list: PickList<'a, T, L, V, Message>,
+    keys: [(Named, Option<Message>); 5],
+}
+
+impl<'a, T, L, V> Select<'a, T, L, V>
+where
+    T: ToString + PartialEq + Clone,
+    L: Borrow<[T]> + 'a,
+    V: Borrow<T> + 'a,
+{
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.list = self.list.width(width);
+        self
+    }
+    pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
+        self.list = self.list.placeholder(placeholder);
+        self
+    }
+}
+
+impl<'a, T, L, V> From<Select<'a, T, L, V>> for Element<'a, Message>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    L: Borrow<[T]> + 'a,
+    V: Borrow<T> + 'a,
+{
+    fn from(select: Select<'a, T, L, V>) -> Self {
+        controls::keys(select.list, select.keys, PILL)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1288,15 +1361,14 @@ pub fn check<'a>(checked: bool, label: impl text::IntoFragment<'a>) -> Checkbox<
         })
 }
 
-pub fn slide<'a, T>(
-    range: RangeInclusive<T>,
-    value: T,
-    on_change: impl Fn(T) -> Message + 'a,
-) -> Slider<'a, T, Message>
-where
-    T: Copy + From<u8> + PartialOrd,
-{
-    slider(range, value, on_change)
+pub fn slide<'a>(
+    range: RangeInclusive<f32>,
+    value: f32,
+    on_change: impl Fn(f32) -> Message + 'a,
+) -> Slide<'a> {
+    let on_change = std::rc::Rc::new(on_change);
+    let published = on_change.clone();
+    let slider = slider(range.clone(), value, move |value| published(value))
         .height(26)
         .style(|theme: &Theme, status| {
             let palette = theme.extended_palette();
@@ -1324,7 +1396,49 @@ where
                     border_color: Color::TRANSPARENT,
                 },
             }
-        })
+        });
+    Slide {
+        slider,
+        range,
+        value,
+        step: 1.0,
+        on_change: Box::new(move |value| on_change(value)),
+    }
+}
+
+/// A slider that the keyboard can use as well.
+pub struct Slide<'a> {
+    slider: Slider<'a, f32, Message>,
+    range: RangeInclusive<f32>,
+    value: f32,
+    step: f32,
+    on_change: Box<dyn Fn(f32) -> Message + 'a>,
+}
+
+impl<'a> Slide<'a> {
+    pub fn step(mut self, step: f32) -> Self {
+        self.slider = self.slider.step(step);
+        self.step = step;
+        self
+    }
+    pub fn width(mut self, width: impl Into<Length>) -> Self {
+        self.slider = self.slider.width(width);
+        self
+    }
+}
+
+impl<'a> From<Slide<'a>> for Element<'a, Message> {
+    fn from(slide: Slide<'a>) -> Self {
+        let (from, to) = slide.range.into_inner();
+        // Twenty presses cross the whole range.
+        let step = ((to - from) / 20.0).round().max(slide.step);
+        let change = |to: f32| (to != slide.value).then(|| (slide.on_change)(to));
+        let keys = arrows(
+            change((slide.value - step).max(from)),
+            change((slide.value + step).min(to)),
+        );
+        controls::keys(slide.slider, keys, PILL)
+    }
 }
 
 pub fn progress<'a>(range: RangeInclusive<f32>, value: f32) -> Element<'a, Message> {

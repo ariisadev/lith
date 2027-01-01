@@ -72,13 +72,98 @@ jobs:
             target/lith-windows-x64.zip
             target/SHA256SUMS-windows.txt
 
+  # The installer holds the files of the ZIP that was tested above.
+  installer:
+    needs: windows
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - run: sudo apt-get update && sudo apt-get install -y nsis
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: lith-windows-x64
+          path: target
+      - run: packaging/package-windows-installer.sh
+      - run: cd target && sha256sum lith-windows-x64-setup.exe > SHA256SUMS-windows-setup.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: lith-windows-x64-setup
+          path: |
+            target/lith-windows-x64-setup.exe
+            target/SHA256SUMS-windows-setup.txt
+
+  installer-windows:
+    needs: installer
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: lith-windows-x64-setup
+          path: target
+      - run: ./packaging/test-windows-installer.ps1
+        shell: pwsh
+
+  # The demo with its sample library, only for pull requests from a develop/ branch.
+  demo:
+    if: startsWith(github.head_ref, 'develop/')
+    needs: [rust, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg python3-numpy
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          path: ${{ runner.temp }}/built
+          merge-multiple: true
+      - name: Pack the programs that were tested above
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/built"
+          for sums in SHA256SUMS-*.txt; do tr -d '\r' < "$sums" | sha256sum --check --strict; done
+          mkdir linux windows
+          tar -xzf lith-linux-*.tar.gz -C linux
+          # The archive was written on Windows, which unzip only mentions.
+          unzip -q lith-windows-x64.zip -d windows || [ $? -eq 1 ]
+          "$GITHUB_WORKSPACE/demo/package-demo.sh" --out "$RUNNER_TEMP/demo" --windows windows/Lith \
+            --linux "$(find linux -type f -name lith-client)" \
+            --licenses "$(find linux -type f -name THIRD-PARTY-LICENSES.txt)"
+          cd "$RUNNER_TEMP/demo" && sha256sum --check --strict ./*.sha256
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: lith-demo-linux
+          path: ${{ runner.temp }}/demo/lith-demo-linux-*
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: lith-demo-windows
+          path: ${{ runner.temp }}/demo/lith-demo-windows-*
+
+  demo-windows:
+    needs: demo
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: lith-demo-windows
+          path: ${{ runner.temp }}/demo
+      - run: ./demo/test-windows.ps1 -Archive "$env:RUNNER_TEMP/demo/lith-demo-windows-x64.zip" -Output "$env:RUNNER_TEMP/shots"
+        shell: pwsh
+        timeout-minutes: 10
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: lith-demo-windows-screens
+          path: ${{ runner.temp }}/shots
+
   # A tag makes a draft release. A pull request from a release/ branch goes through the same steps
   # but the last, so that nothing about them is new when the tag is pushed.
   release:
     if: >-
       startsWith(github.ref, 'refs/tags/v') || (startsWith(github.head_ref, 'release/')
       && github.event.pull_request.head.repo.full_name == github.repository)
-    needs: [rust, windows]
+    needs: [rust, windows, installer-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
