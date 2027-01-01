@@ -6,6 +6,11 @@ on:
     tags: ['v*']
 permissions:
   contents: read
+# Updates supersede this PR only. Every push (including a release tag) gets its own group.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   rust:
     runs-on: ubuntu-24.04
@@ -14,6 +19,19 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libclang-dev pkg-config ffmpeg desktop-file-utils
       - run: rustup component add clippy rustfmt
       - run: cargo fmt --all -- --check
+      - name: Fingerprint installed Linux packages for native dependencies
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        shell: bash
+        run: |
+          packages=$(dpkg-query -W -f='${binary:Package}=${Version}\n' | LC_ALL=C sort | sha256sum)
+          echo "LITH_NATIVE_PACKAGES=${packages%% *}" >> "$GITHUB_ENV"
+      - name: Cache Cargo dependencies and installed tools
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Also bind fallback restores to the exact build inputs; never restore a release tag.
+          key: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/.cargo/config*', '**/rust-toolchain*', '.github/workflows/ci.yml') }}
+          env-vars: ImageOS ImageVersion LITH_NATIVE_PACKAGES
       - run: cargo check --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
@@ -51,6 +69,13 @@ jobs:
           (Resolve-Path target/ffmpeg-for-tests).Path >> $env:GITHUB_PATH
       - run: rustup component add clippy rustfmt
       - run: cargo fmt --all -- --check
+      - name: Cache Cargo dependencies and installed tools
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Also bind fallback restores to the exact build inputs; never restore a release tag.
+          key: ${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '**/.cargo/config*', '**/rust-toolchain*', '.github/workflows/ci.yml') }}
+          env-vars: ImageOS ImageVersion
       - run: cargo check --locked --workspace --all-targets
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # The sound tests run in real time. Beside tests that encode video, a small machine is too
