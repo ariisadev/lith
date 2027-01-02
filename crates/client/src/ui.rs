@@ -375,10 +375,7 @@ enum Message {
     EditClip(PathBuf),
     ProjectLoaded(Result<studio::Opened, String>),
     StudioMedia(u64, Result<studio::Media, String>),
-    StudioPicture(
-        PathBuf,
-        Result<(iced::widget::image::Handle, u32, u32), String>,
-    ),
+    StudioAsset(studio::assets::Event),
     /// Move the playhead and maybe select what was pressed.
     StudioScrub(u64, Option<Selected>),
     StudioSeekReleased,
@@ -440,7 +437,7 @@ enum Message {
     StudioAdd(studio::Adding),
     StudioPicked(u64, studio::Adding, Result<Option<PathBuf>, String>),
     /// The length of a music file, and its path if it is to be added.
-    StudioMusic(u64, Option<PathBuf>, Result<u64, String>),
+    StudioMusic(u64, PathBuf, Result<u64, String>),
     StudioZoom(f32),
     StudioSaved(Result<(), String>),
     StudioRender,
@@ -2131,7 +2128,7 @@ mod tests {
             sound: None,
         };
         let _ = app.update(Message::StudioVideo(0, 15 * S, Ok(extra.clone())));
-        let _ = app.update(Message::StudioMusic(0, Some("old.mp3".into()), Ok(S)));
+        let _ = app.update(Message::StudioMusic(0, "old.mp3".into(), Ok(S)));
         assert_eq!(app.studio.project.as_ref(), Some(&project));
         assert_eq!(app.studio.music_ns, None);
 

@@ -60,7 +60,82 @@ pub(crate) struct BackgroundAudio {
     pub fade_out_ns: u64,
 }
 
+/// A saved external reference, not a lane index (several overlays may use the same picture).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Source {
+    Picture(PathBuf),
+    Music(PathBuf),
+}
+
+impl Source {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Picture(path) | Self::Music(path) => path,
+        }
+    }
+
+    /// Check only this file: other sources can still be offline during recovery.
+    pub fn checked_file(path: &Path) -> Result<PathBuf, String> {
+        let path = canonical_media_path(path)?;
+        validate_canonical_media_path(&path)?;
+        Ok(path)
+    }
+}
+
 impl Creative {
+    pub fn sources(&self) -> impl Iterator<Item = Source> + '_ {
+        self.overlays
+            .iter()
+            .filter_map(|overlay| match overlay {
+                Overlay::Image(image) => Some(Source::Picture(image.path.clone())),
+                Overlay::Text(_) => None,
+            })
+            .chain(
+                self.background_audio
+                    .iter()
+                    .map(|audio| Source::Music(audio.path.clone())),
+            )
+    }
+
+    /// A relink is one path-only edit. Never recreate the layer or shorten its existing trim.
+    pub fn relink(
+        &mut self,
+        old: &Source,
+        new: PathBuf,
+        duration: Option<u64>,
+    ) -> Result<(), String> {
+        match old {
+            Source::Picture(path) => {
+                let mut found = false;
+                for layer in &mut self.overlays {
+                    if let Overlay::Image(image) = layer
+                        && image.path == *path
+                    {
+                        image.path = new.clone();
+                        found = true;
+                    }
+                }
+                if !found {
+                    return Err("That picture is no longer in this edit.".into());
+                }
+            }
+            Source::Music(path) => {
+                let audio = self
+                    .background_audio
+                    .as_mut()
+                    .filter(|audio| audio.path == *path)
+                    .ok_or("That music is no longer in this edit.")?;
+                if duration.is_none_or(|length| length < audio.source_out_ns) {
+                    return Err(
+                        "That music is too short for the saved trim. Choose a longer file.".into(),
+                    );
+                }
+                audio.path = new;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self, timeline_duration_ns: u64) -> Result<(), String> {
         if self.overlays.len() > MAX_OVERLAYS {
             return Err(format!("Creative overlays are limited to {MAX_OVERLAYS}"));

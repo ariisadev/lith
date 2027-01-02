@@ -113,6 +113,79 @@ pub fn duration_ns(path: &Path) -> Result<u64, String> {
     Ok((seconds * 1_000_000_000.0).round() as u64)
 }
 
+/// Inspect the first audio stream used by the renderer, not just its container;
+/// check that its encoded samples reach the saved trim rather than trusting its header alone.
+pub(super) fn music_ns(path: &Path, trim_end: u64) -> Result<u64, String> {
+    let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let mut probe = crate::platform::background_tool("ffprobe");
+    probe
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-read_intervals",
+            "%+#1",
+            "-show_entries",
+            "stream=codec_type,codec_name,duration:format=format_name:packet=pts_time",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(&path);
+    let output = crate::platform::media_output(&mut probe, Duration::from_secs(8))
+        .map_err(|e| e.to_string())?;
+    let info = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() || !info.lines().any(|line| line == "codec_type=audio") {
+        return Err("This file has no readable audio stream.".into());
+    }
+    let duration = info
+        .lines()
+        .find_map(|line| line.strip_prefix("duration=")?.parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0 && *s < u64::MAX as f64 / 1e9)
+        .map(|s| (s * 1e9).round() as u64);
+    let length = match duration {
+        Some(length) => length,
+        None => duration_ns(&path)?,
+    };
+    if length < trim_end {
+        return Err("That music is too short for the saved trim.".into());
+    }
+    let window = trim_end.min(50_000_000);
+    let mut start = (trim_end - window) as f64 / 1e9;
+    let mut decode = crate::platform::background_tool("ffmpeg");
+    decode.args(["-v", "error", "-xerror"]);
+    // Raw MP3 and Ogg Opus durations count encoder delay/padding. For the probe
+    // only, count the same samples against the same packet clock as the saved
+    // trim. Otherwise a renamed, byte-identical file fails precisely at its end.
+    // Playback and export still use the decoder’s normal gapless trimming.
+    let packet_clock = info.lines().any(|l| l == "format_name=mp3")
+        || (info.lines().any(|l| l == "format_name=ogg")
+            && info.lines().any(|l| l == "codec_name=opus"));
+    if packet_clock
+        && let Some(origin) = info
+            .lines()
+            .find_map(|l| l.strip_prefix("pts_time=")?.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    {
+        start += origin;
+        decode.args(["-flags2", "+skip_manual", "-seek_timestamp", "1"]);
+    }
+    decode
+        .args(["-ss", &format!("{start:.9}"), "-i"])
+        .arg(path)
+        .args([
+            "-map", "0:a:0", "-t", "0.05", "-ac", "1", "-ar", "8000", "-f", "s16le", "-",
+        ]);
+    let output = crate::platform::media_output(&mut decode, Duration::from_secs(8))
+        .map_err(|e| e.to_string())?;
+    // Allow one sample of resampling/rounding at the boundary, but never accept empty output.
+    let samples = output.stdout.len() as u64 / 2;
+    if !output.status.success() || samples == 0 || samples + 1 < window * 8000 / 1_000_000_000 {
+        return Err("Could not decode the music through the saved trim.".into());
+    }
+    Ok(length)
+}
+
 pub fn preview_at(path: &Path, time_ns: u64) -> Result<Preview, String> {
     preview_frame(path, time_ns, 1280, 720)
 }
@@ -159,6 +232,8 @@ pub fn picture(path: &Path) -> Result<(Handle, u32, u32), String> {
         .args(["stream=width,height", "-of", "csv=p=0:s=x"]);
     if still {
         probe.args(literal);
+    } else {
+        probe.args(["-f", "gif"]);
     }
     probe.arg(&path);
     let output = crate::platform::media_output(&mut probe, Duration::from_secs(8))
@@ -178,6 +253,8 @@ pub fn picture(path: &Path) -> Result<(Handle, u32, u32), String> {
     command.args(["-v", "error"]);
     if still {
         command.args(literal);
+    } else {
+        command.args(["-f", "gif"]);
     }
     command
         .arg("-i")
@@ -186,7 +263,7 @@ pub fn picture(path: &Path) -> Result<(Handle, u32, u32), String> {
         .args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"]);
     let output = crate::platform::media_output(&mut command, Duration::from_secs(8))
         .map_err(|e| e.to_string())?;
-    if output.stdout.len() != shown as usize * tall as usize * 4 {
+    if !output.status.success() || output.stdout.len() != shown as usize * tall as usize * 4 {
         return Err("Could not read this picture".into());
     }
     Ok((Handle::from_rgba(shown, tall, output.stdout), width, height))

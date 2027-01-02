@@ -88,6 +88,7 @@ Pick an FPS with a frame counter. Use the same place or benchmark both times.
 
 - [ ] Under **Clips**, choose **Edit** on a clip. Cut it (**S**), remove one part, add a text and a music file. **Expected:** preview plays with the changes.
 - [ ] Press **Back to clips**, then open the same clip again. **Expected:** the edits are still there.
+- [ ] Add a picture and trim the music. Return to Clips, move the picture and rename the music, then reopen the edit. Select each offline track and choose **Find it…**. Cancel once, then select the correct files. **Expected:** the original timing, picture placement and fades survive undo, redo and reopening.
 - [ ] Press **Export**, then **Play export**. **Expected:** the video matches the preview and the original clip is unchanged.
 
 ### Recovery after ending it in Task Manager

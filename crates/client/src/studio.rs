@@ -2293,7 +2293,7 @@ mod tests {
             creative: creative::Creative {
                 overlays: vec![
                     creative::Overlay::Image(creative::ImageOverlay {
-                        path: image,
+                        path: image.clone(),
                         start_ns: 0,
                         end_ns: 1_000_000_000,
                         x: 0,
@@ -2312,15 +2312,87 @@ mod tests {
                     }),
                 ],
                 background_audio: Some(creative::BackgroundAudio {
-                    path: audio,
+                    path: audio.clone(),
                     position_ns: 500_000_000,
-                    source_in_ns: 0,
-                    source_out_ns: 1_000_000_000,
+                    source_in_ns: 200_000_000,
+                    source_out_ns: 1_200_000_000,
                     fade_in_ns: 250_000_000,
                     fade_out_ns: 250_000_000,
                 }),
             },
         };
+        // The clip and its sidecar stay put. Two picture layers share a file; another
+        // picture does not. The music is renamed independently, outside the clip folder.
+        let mut duplicate = project.creative.overlays[0].clone();
+        if let creative::Overlay::Image(layer) = &mut duplicate {
+            layer.start_ns = 1_700_000_000;
+            layer.end_ns = 1_800_000_000;
+            layer.x = 2_500;
+            layer.width = 3_000;
+        }
+        project.creative.overlays.push(duplicate);
+        project = project.with_audio_tracks().unwrap();
+        project.audio_tracks[0].volume = 75;
+        project.save().unwrap();
+        let other = root.join("elsewhere");
+        fs::create_dir(&other).unwrap();
+        let found_image = other.join("renamed %03d.bmp");
+        let found_music = other.join("renamed.wav");
+        fs::rename(&image, &found_image).unwrap();
+        fs::rename(&audio, &found_music).unwrap();
+        let saved = project.clone();
+        let (mut project, note) =
+            Project::open_or_create(media.clone(), saved.duration_ns).unwrap();
+        assert_eq!(note, None);
+        assert_eq!(project, saved);
+        assert!(project.creative.validate_assets().is_err());
+        project
+            .creative
+            .relink(
+                &creative::Source::Picture(image.clone()),
+                found_image.clone(),
+                None,
+            )
+            .unwrap();
+        assert!(
+            project.creative.validate_assets().is_err(),
+            "the music is still missing"
+        );
+        let partial = project.clone();
+        assert!(
+            project
+                .creative
+                .relink(
+                    &creative::Source::Music(audio.clone()),
+                    found_music.clone(),
+                    Some(1_000_000_000)
+                )
+                .is_err()
+        );
+        assert_eq!(project, partial, "reject short music without trimming");
+        project
+            .creative
+            .relink(
+                &creative::Source::Music(audio),
+                found_music.clone(),
+                Some(2_000_000_000),
+            )
+            .unwrap();
+        let mut expected = saved;
+        for layer in &mut expected.creative.overlays {
+            if let creative::Overlay::Image(layer) = layer
+                && layer.path == image
+            {
+                layer.path = found_image.clone();
+            }
+        }
+        expected.creative.background_audio.as_mut().unwrap().path = found_music;
+        assert_eq!(project, expected, "only the requested paths may change");
+        project.save().unwrap();
+        assert_eq!(
+            Project::open_or_create(media.clone(), project.duration_ns).unwrap(),
+            (expected, None)
+        );
         let rendered = render_trim(&project).unwrap();
         let mixed_pixel = pixel_at(&rendered, 0.5);
         let original_pixel = pixel_at(&rendered, 1.5);
@@ -2364,6 +2436,9 @@ mod tests {
         let quieter = render_trim(&project).unwrap();
         assert!((mean_volume(&quieter) - mean_volume(&rendered) + 6.0).abs() < 1.0);
         let preview = render_preview(&project, &root.join("preview")).unwrap();
+        assert!(
+            mean_volume_between(&preview, 0.9, 1.2) > mean_volume_between(&preview, 0.1, 0.4) + 1.5
+        );
         for at in [0.5, 1.15] {
             let preview_pixel = pixel_at(&preview, at);
             let export_pixel = pixel_at(&quieter, at);

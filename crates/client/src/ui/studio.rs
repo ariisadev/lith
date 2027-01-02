@@ -1,11 +1,13 @@
 //! The clip editor: a stage, a transport bar, a timeline and an inspector for what is selected.
 
+pub(super) mod assets;
+
 use super::controls::button;
 use super::motion::slide;
 use super::timeline::{self, LAST_FRAME, LaneKind, Placement, Selected, Timeline, precise};
 use super::{App, Message, Tab, blocking, clips, library, style};
 use crate::desktop::{self, FileKind};
-use crate::studio::creative::{BackgroundAudio, ImageOverlay, Overlay, TextOverlay};
+use crate::studio::creative::{BackgroundAudio, ImageOverlay, Overlay, Source, TextOverlay};
 use crate::studio::edit::{Draft, History};
 use crate::studio::playback::{PreviewPlayer, PreviewState};
 use crate::studio::{Extra, Project, TimelineClip, WAVEFORM_HEIGHT, WAVEFORM_WIDTH};
@@ -163,6 +165,7 @@ pub(super) struct Studio {
     ready: Option<PathBuf>,
     /// Whether to play as soon as playback is ready.
     wanted: bool,
+    assets: assets::Assets,
     pub pictures: HashMap<PathBuf, (Handle, u32, u32)>,
     pub music_ns: Option<u64>,
     /// Counts opened clips, and frames asked for, to ignore results that come too late.
@@ -211,6 +214,7 @@ impl Default for Studio {
             cut: None,
             ready: None,
             wanted: false,
+            assets: assets::Assets::default(),
             pictures: HashMap::new(),
             music_ns: None,
             opened: 0,
@@ -456,14 +460,6 @@ fn file_name(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
     path.file_name().unwrap_or_default().to_string_lossy()
 }
 
-fn load_picture(path: PathBuf) -> Task<Message> {
-    let file = path.clone();
-    blocking(
-        move || library::picture(&file),
-        move |result| Message::StudioPicture(path, result),
-    )
-}
-
 impl App {
     /// Write Studio edits in the background if there are any.
     pub(super) fn keep_project(&mut self) -> Task<Message> {
@@ -541,6 +537,7 @@ impl App {
         studio.stop();
         let tasks = [
             self.load_extras(),
+            self.sync_assets(),
             self.prepare_early(),
             self.update_studio(Message::StudioSeekReleased),
         ];
@@ -652,8 +649,7 @@ impl App {
     }
 
     fn add_picture(&mut self, path: PathBuf, at: u64, (x, y): (u16, u16)) -> Task<Message> {
-        let picture = path.clone();
-        let edit = self.edit_project(|project| {
+        self.edit_project(|project| {
             let end = project.timeline_duration_ns();
             let start = at.min(end.saturating_sub(1_000_000_000));
             project.creative.overlays.push(Overlay::Image(ImageOverlay {
@@ -668,8 +664,7 @@ impl App {
             let index = project.creative.overlays.len() - 1;
             project.validate()?;
             Ok(Selected::Overlay(index))
-        });
-        Task::batch([edit, load_picture(picture)])
+        })
     }
 
     fn play_file(&mut self, path: PathBuf) {
@@ -738,23 +733,15 @@ impl App {
                                 move |result| Message::StudioMedia(opened, result),
                             ));
                         }
-                        for overlay in &project.creative.overlays {
-                            if let Overlay::Image(image) = overlay {
-                                tasks.push(load_picture(image.path.clone()));
-                            }
-                        }
-                        if let Some(audio) = &project.creative.background_audio {
-                            let path = audio.path.clone();
-                            tasks.push(blocking(
-                                move || library::duration_ns(&path),
-                                move |result| Message::StudioMusic(opened, None, result),
-                            ));
-                        }
                         self.studio.kept = Some(project.clone());
                         self.studio.project = Some(project);
                         self.studio.preview = preview;
                         self.studio.size = size;
-                        tasks.extend([self.load_extras(), self.prepare_early()]);
+                        tasks.extend([
+                            self.load_extras(),
+                            self.sync_assets(),
+                            self.prepare_early(),
+                        ]);
                         return Task::batch(tasks);
                     }
                     Err(error) => self.notice = format!("Could not open this clip: {error}"),
@@ -778,12 +765,7 @@ impl App {
                 }
                 Err(error) => self.studio.media_error = Some(error),
             },
-            Message::StudioPicture(path, result) => match result {
-                Ok(picture) => {
-                    self.studio.pictures.insert(path, picture);
-                }
-                Err(error) => self.notice = format!("Could not show the picture: {error}"),
-            },
+            Message::StudioAsset(event) => return self.asset_event(event),
             Message::StudioScrub(time, select) => {
                 let last = self.studio.duration().saturating_sub(LAST_FRAME);
                 self.studio.playhead = time.min(last);
@@ -1373,31 +1355,28 @@ impl App {
                     Ok(Some(path)) if adding == Adding::Music => {
                         let file = path.clone();
                         return blocking(
-                            move || library::duration_ns(&file),
-                            move |result| Message::StudioMusic(opened, Some(path), result),
+                            move || library::music_ns(&file, 0),
+                            move |result| Message::StudioMusic(opened, path, result),
                         );
                     }
                     Ok(Some(path)) => return self.add_files(vec![path], None, None),
                     Err(error) => self.notice = format!("Could not open the file: {error}"),
                 }
             }
-            Message::StudioMusic(opened, add, result) if opened == self.studio.opened => {
+            Message::StudioMusic(opened, path, result) if opened == self.studio.opened => {
                 match result {
                     Ok(length) => {
-                        self.studio.music_ns = Some(length);
-                        if let Some(path) = add {
-                            return self.edit_project(|project| {
-                                project.creative.background_audio = Some(BackgroundAudio {
-                                    path,
-                                    position_ns: 0,
-                                    source_in_ns: 0,
-                                    source_out_ns: length.min(project.timeline_duration_ns()),
-                                    fade_in_ns: 0,
-                                    fade_out_ns: 0,
-                                });
-                                Ok(Selected::Music)
+                        return self.edit_project(|project| {
+                            project.creative.background_audio = Some(BackgroundAudio {
+                                path,
+                                position_ns: 0,
+                                source_in_ns: 0,
+                                source_out_ns: length.min(project.timeline_duration_ns()),
+                                fade_in_ns: 0,
+                                fade_out_ns: 0,
                             });
-                        }
+                            Ok(Selected::Music)
+                        });
                     }
                     Err(error) => self.notice = format!("Could not read the music: {error}"),
                 }
@@ -1999,13 +1978,36 @@ impl App {
     fn lane_head<'a>(&'a self, project: &'a Project, kind: LaneKind) -> Element<'a, Message> {
         let (icon, name, target) = match kind {
             LaneKind::Film => (style::CLIPS, "Video".to_owned(), None),
-            LaneKind::Music => (style::MUSIC, "Music".into(), Some(Selected::Music)),
-            LaneKind::Overlay(index) => {
-                let picture = matches!(project.creative.overlays[index], Overlay::Image(_));
-                let (icon, name) = if picture {
-                    (style::PICTURE, "Picture")
+            LaneKind::Music => {
+                let name = if project
+                    .creative
+                    .background_audio
+                    .as_ref()
+                    .is_some_and(|audio| {
+                        self.studio
+                            .assets
+                            .failure(&Source::Music(audio.path.clone()))
+                            .is_some()
+                    }) {
+                    "Music (offline)"
                 } else {
-                    (style::TEXT, "Text")
+                    "Music"
+                };
+                (style::MUSIC, name.into(), Some(Selected::Music))
+            }
+            LaneKind::Overlay(index) => {
+                let (icon, name) = match &project.creative.overlays[index] {
+                    Overlay::Image(image)
+                        if self
+                            .studio
+                            .assets
+                            .failure(&Source::Picture(image.path.clone()))
+                            .is_some() =>
+                    {
+                        (style::PICTURE, "Pic (offline)")
+                    }
+                    Overlay::Image(_) => (style::PICTURE, "Picture"),
+                    Overlay::Text(_) => (style::TEXT, "Text"),
                 };
                 (icon, name.into(), Some(Selected::Overlay(index)))
             }
@@ -2093,6 +2095,19 @@ impl App {
             ]
             .spacing(4)
             .into()
+        };
+        let recovery = |source: Source| -> Option<Element<'a, Message>> {
+            let failure = self.studio.assets.failure(&source)?;
+            Some(
+                column![
+                    style::note(failure.message(source.path())),
+                    style::wide_action("Find it…", style::primary).on_press_maybe(
+                        idle.then_some(Message::StudioAsset(assets::Event::Find(source)))
+                    ),
+                ]
+                .spacing(style::NEAR)
+                .into(),
+            )
         };
         let remove = |label| {
             style::wide_action(label, style::danger)
@@ -2238,8 +2253,9 @@ impl App {
                         f32::from(picture.opacity),
                         |value| Change::Opacity(value as u8),
                     ),
-                    remove("Remove picture"),
                 ]
+                .extend(recovery(Source::Picture(picture.path.clone())))
+                .push(remove("Remove picture"))
                 .spacing(18)
                 .into(),
                 None => space().into(),
@@ -2265,8 +2281,9 @@ impl App {
                     fade("Fade out", audio.fade_out_ns, |value| {
                         Change::FadeOut((f64::from(value) * 1e9) as u64)
                     }),
-                    remove("Remove music"),
                 ]
+                .extend(recovery(Source::Music(audio.path.clone())))
+                .push(remove("Remove music"))
                 .spacing(18)
                 .into()
             }

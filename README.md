@@ -176,7 +176,7 @@ Search, sort, rename and favorite your clips, and group them by game. **Smart Ex
 
 ### Studio
 
-Cut clips on a timeline, and drag in text, pictures or music. Edits save themselves and can be undone.
+Cut clips on a timeline, and drag in text, pictures or music. Edits save themselves and can be undone. If a picture or music file moves, select its offline track and choose **Find it…** to reconnect it without redoing your edits.
 
 <img src="docs/images/studio.png" alt="Studio: a video preview above a timeline with text, picture, video and sound tracks">
 
