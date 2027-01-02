@@ -8,7 +8,7 @@ Please open an issue before you write a larger change.
 
 You need a current stable [Rust toolchain](https://rustup.rs).
 
-- **Linux:** on Debian or Ubuntu, `build-essential pkg-config libclang-dev libpipewire-0.3-dev libspa-0.2-dev libasound2-dev`. Running and testing also need `ffmpeg`.
+- **Linux:** on Debian or Ubuntu, `build-essential pkg-config libclang-dev libpipewire-0.3-dev libspa-0.2-dev libasound2-dev`. For capture and tests, install FFmpeg 5.1 or newer with `libx264` and `ffprobe`; see the [Linux setup](README.md#linux) for desktop requirements.
 - **Windows:** the MSVC build tools, and `ffmpeg` (with `libx264`) and `ffprobe` on `PATH` for the tests.
 
 ```sh
@@ -33,7 +33,9 @@ cargo test --locked --workspace -- --skip windows_audio
 cargo test --locked -p lith-client windows_audio -- --test-threads=1
 ```
 
-In your PR, list the commands you actually ran and their results. For docs or configuration, describe what you checked instead. [CI](.github/workflows/ci.yml) also generates the licence report, builds the packages and smoke-tests them. Passing CI does not verify physical capture, audio sync or driver behaviour. For those changes, use the relevant steps in the [Windows hardware checklist](docs/windows-testing.md) and say what remains untested. For a release, follow the [release checklist](docs/releasing.md). Do not claim a speed-up without a measurement.
+In your PR, list the commands you actually ran and their results. For docs or configuration, describe what you checked instead. [CI](.github/workflows/ci.yml) also generates the licence report, builds the packages and smoke-tests them. On Linux, CI also runs the packaged client's `--check` and the client tests in a Debian 12 container. After `packaging/package-linux.sh`, use [`packaging/test-linux-oldest.sh`](packaging/test-linux-oldest.sh) to repeat that check locally; it needs Docker and `jq`.
+
+Passing CI does not verify physical capture, audio sync or driver behaviour. For those changes, use the relevant steps in the [Windows hardware checklist](docs/windows-testing.md) and say what remains untested. For a release, follow the [release checklist](docs/releasing.md). Do not claim a speed-up without a measurement.
 
 ## Dependency changes
 
