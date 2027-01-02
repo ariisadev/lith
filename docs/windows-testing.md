@@ -43,6 +43,29 @@ Test PC: Ryzen 5 5600, Radeon RX 9060 XT.
 
 - [ ] Play a video with a visible click or flash that makes a sound, and clap once in front of the microphone while you play it. Wait 20 seconds, do both again, and save. **Expected:** at the start and at the end of the clip, the click is heard when it is seen. Your clap lines up the same way both times (compare it with the video you saw).
 
+### Audio reliability on real hardware (#51)
+
+Use a private test scene with a repeatable flash and click, not a call or someone
+else's gameplay. Record **Windows build, Lith commit, device/driver, format,
+sample rate/channels**, spatial setting, microphone state and encoder. Mark
+missing hardware **not tested**, not passed.
+
+1. With desktop sound on, run the same scene twice on stereo and on each available
+   multichannel device (quad, 5.1 or 7.1). Play a different short click on each
+   side. Repeat with microphone off and on. Listen for missing/reversed speakers,
+   spikes, silence in otherwise continuous audio and unexpected mic pickup.
+2. Run **Record everything** for at least 30 minutes during ordinary gameplay.
+   Include a flash/click near the start, every five minutes and at the end.
+   Save replays with F9 during the run, including while exporting a previous clip.
+   Compare the flash frame and click onset at each marker in the long recording
+   and in corresponding replay/Studio exports. Report offsets in milliseconds,
+   the video frame rate, any growing drift and the exact time of audible faults.
+   Matching audio/video *durations* alone do not prove sync.
+3. For DTS Headphone:X, also do the **Sound that seems to come from a room** A/B/C
+   comparison below. A roomy playback effect is not evidence of lost samples.
+   Save Diagnostics before stopping. Keep the clips locally and share only
+   consented, sanitized excerpts if needed.
+
 ### Saving many times during a recording
 
 - [ ] Press **Record everything**. Press **F9** ten times, about 5 seconds apart. Then press **Stop recording**. **Expected:** ten replay clips and one long clip, all of them play, and the long one has no jumps or silent parts at the moments you saved.

@@ -1,6 +1,6 @@
 use super::audio_timeline::{
     DEVICE_JITTER, DeviceClock, MicrophoneMute, Packet, SampleClock, SoundHealth, Timeline,
-    TimelineEnd,
+    TimelineEnd, WINDOWS_CAPTURE_BUFFER,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::BTreeMap;
@@ -32,8 +32,6 @@ pub const DEFAULT: &str = "@DEFAULT_MONITOR@";
 pub const DEFAULT_MICROPHONE: &str = "@DEFAULT_SOURCE@";
 /// Two seconds of the usual 10 ms blocks, as long as video may wait for an encoder that is held up.
 const QUEUE: usize = 200;
-/// What Windows keeps for a callback that is late.
-const BUFFER: Duration = Duration::from_millis(200);
 /// Time between two attempts to connect to a device.
 const RETRY: Duration = Duration::from_millis(500);
 
@@ -433,7 +431,7 @@ fn connect_device(
     let mut config = native.config();
     // The default is the smallest buffer there is, about two callbacks long. Anything that keeps
     // the callback waiting for longer tears the sound. This does not delay it.
-    let frames = config.sample_rate * BUFFER.as_millis() as u32 / 1000;
+    let frames = config.sample_rate * WINDOWS_CAPTURE_BUFFER.as_millis() as u32 / 1000;
     config.buffer_size = cpal::BufferSize::Fixed(frames);
     let format = match native.sample_format() {
         cpal::SampleFormat::F32 => "f32le",
@@ -503,7 +501,7 @@ fn connect_device(
                     }
                     if let Some(mute) = &capture_mute {
                         // Without a usable time it may have waited in the whole buffer.
-                        let earliest = known.unwrap_or_else(|| arrival - BUFFER);
+                        let earliest = known.unwrap_or_else(|| arrival - WINDOWS_CAPTURE_BUFFER);
                         mute.capture(&mut data_bytes, &mut quiet_until, earliest);
                     }
                     let packet = Packet {
@@ -654,26 +652,24 @@ fn send_audio(
     let frames = timeline.rate as usize / 50;
     let mut block = vec![0; frames * timeline.frame_bytes];
     while !stop.load(Ordering::Relaxed) {
-        let due = timeline.origin
-            + Duration::from_secs_f64(
-                (timeline.position as f64 + frames as f64) / f64::from(timeline.rate),
-            )
-            + Duration::from_millis(120);
-        let wait = due.saturating_duration_since(Instant::now());
-        if !wait.is_zero() {
-            thread::sleep(wait.min(Duration::from_millis(10)));
-            continue;
-        }
         let length = end.clip(&timeline, block.len());
         if length == 0 {
             break;
         }
-        let late = Instant::now().saturating_duration_since(due);
         while timeline.pending.len() < QUEUE
             && let Ok(packet) = input.try_recv()
         {
             timeline.pending.push_back(packet);
         }
+        let frames_to_write = length / timeline.frame_bytes;
+        let due = timeline.windows_write_due(frames_to_write);
+        let now = Instant::now();
+        let wait = due.saturating_duration_since(now);
+        if !wait.is_zero() {
+            thread::sleep(wait.min(Duration::from_millis(10)));
+            continue;
+        }
+        let late = now.saturating_duration_since(due);
         health.waited(timeline.pending.len(), late);
         timeline.render(&mut block);
         let applied_mute = mute.as_ref().map(|mute| mute.apply(&mut block));
