@@ -177,6 +177,10 @@ pub(super) const JITTER: Duration = Duration::from_millis(80);
 #[cfg(any(windows, test))]
 pub(super) const DEVICE_JITTER: Duration = Duration::from_millis(40);
 
+/// WASAPI's requested buffer can retain samples while its callback is descheduled.
+#[cfg(any(windows, test))]
+pub(super) const WINDOWS_CAPTURE_BUFFER: Duration = Duration::from_millis(200);
+
 /// Samples that a block may be moved to follow the clock, about 20 microseconds. Holes of that
 /// size are filled with the sample before them.
 fn step(rate: u32) -> u32 {
@@ -331,17 +335,39 @@ impl Timeline {
         }
     }
 
+    fn frame_at(&self, time: Instant) -> i64 {
+        let seconds = if time >= self.origin {
+            time.duration_since(self.origin).as_secs_f64()
+        } else {
+            -self.origin.duration_since(time).as_secs_f64()
+        };
+        (seconds * f64::from(self.rate)).round() as i64
+    }
+
+    /// When to commit the next Windows pipe block, including silence if no device is playing.
+    #[cfg(any(windows, test))]
+    pub fn windows_write_due(&self, frames: usize) -> Instant {
+        let block_end = self.position + frames as i64;
+        let end = self.origin + Duration::from_secs_f64(block_end as f64 / f64::from(self.rate));
+        // Capture hands packets on in order. Once it has reached the end of this block,
+        // waiting longer cannot fill any earlier gap. Otherwise don't commit silence while
+        // samples can still be waiting in WASAPI's ring. Never wait forever for a quiet device.
+        let captured = self.pending.back().is_some_and(|packet| {
+            self.frame_at(packet.time) + (packet.data.len() / self.frame_bytes) as i64 >= block_end
+        });
+        end + if captured {
+            Duration::from_millis(120)
+        } else {
+            WINDOWS_CAPTURE_BUFFER
+        }
+    }
+
     pub fn render(&mut self, output: &mut [u8]) {
         output.fill(0);
         let step = i64::from(step(self.rate));
         let end = self.position + (output.len() / self.frame_bytes) as i64;
         while let Some(packet) = self.pending.front() {
-            let time = if packet.time >= self.origin {
-                packet.time.duration_since(self.origin).as_secs_f64()
-            } else {
-                -self.origin.duration_since(packet.time).as_secs_f64()
-            };
-            let start = (time * f64::from(self.rate)).round() as i64;
+            let start = self.frame_at(packet.time);
             if start >= end {
                 break;
             }
@@ -392,6 +418,78 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_writer_keeps_its_normal_pace_when_audio_has_arrived() {
+        let origin = Instant::now();
+        let mut timeline = Timeline::new(origin, 48_000, 4, Arc::default());
+        let frames = 960;
+        let end = origin + Duration::from_millis(20);
+        assert_eq!(
+            timeline.windows_write_due(frames),
+            end + WINDOWS_CAPTURE_BUFFER
+        );
+        timeline.pending.push_back(Packet {
+            time: origin,
+            data: vec![1; (frames - 1) * 4],
+        });
+        assert_eq!(
+            timeline.windows_write_due(frames),
+            end + WINDOWS_CAPTURE_BUFFER
+        );
+        timeline.pending.back_mut().unwrap().data.extend([1; 4]);
+        assert_eq!(
+            timeline.windows_write_due(frames),
+            end + Duration::from_millis(120)
+        );
+    }
+
+    // Simulate WASAPI's 10 ms packets being drained in batches after the callback was
+    // descheduled. Wall time is virtual; each sample encodes its original timeline position.
+    #[test]
+    fn windows_buffered_callbacks_reach_the_pipe_without_drop_or_shift() {
+        const RATE: u32 = 8_000;
+        const PACKET: usize = 80;
+        const BLOCK: usize = 160;
+        const TOTAL: usize = RATE as usize * 2;
+        let origin = Instant::now();
+        let health = Arc::new(SoundHealth::default());
+        let mut timeline = Timeline::new(origin, RATE, 2, health.clone());
+        let mut next = 0usize;
+        let mut actual = Vec::new();
+        // Drain every 180 ms, within the requested 200 ms device buffer. After 2 s there
+        // is genuine silence: the final pipe blocks must still finish.
+        for ms in 0..=2500 {
+            let now = origin + Duration::from_millis(ms);
+            if ms != 0 && ms % 180 == 0 {
+                while next < TOTAL && next + PACKET <= ms as usize * 8 {
+                    timeline.pending.push_back(Packet {
+                        time: origin + Duration::from_secs_f64(next as f64 / f64::from(RATE)),
+                        data: (next..next + PACKET)
+                            .flat_map(|frame| (frame as i16 + 1).to_le_bytes())
+                            .collect(),
+                    });
+                    next += PACKET;
+                }
+            }
+            while timeline.windows_write_due(BLOCK) <= now && actual.len() < (TOTAL + BLOCK) * 2 {
+                let mut out = [0; BLOCK * 2];
+                timeline.render(&mut out);
+                actual.extend(out);
+            }
+        }
+        let expected = (0..TOTAL)
+            .flat_map(|frame| (frame as i16 + 1).to_le_bytes())
+            .chain(std::iter::repeat_n(0, BLOCK * 2));
+        assert_eq!(actual.len(), (TOTAL + BLOCK) * 2);
+        let wrong = actual
+            .into_iter()
+            .zip(expected)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(wrong, 0, "valid buffered samples were lost or shifted");
+        assert_eq!(health.report().gaps, 0);
+    }
 
     #[test]
     fn xrun_preserves_holes_but_not_small_timestamp_jitter() {
