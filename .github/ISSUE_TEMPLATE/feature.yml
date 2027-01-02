@@ -1,0 +1,20 @@
+name: Feature request
+description: Suggest a change to Lith
+body:
+  - type: markdown
+    attributes:
+      value: This is public. Describe the workflow without private recordings or sensitive logs.
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: Describe the task and how you handle it in Lith today.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What should Lith do instead?
+      description: Describe the result you would expect. Mention Linux or Windows if it matters.
+    validations:
+      required: true

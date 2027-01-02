@@ -118,6 +118,6 @@ Pick an FPS with a frame counter. Use the same place or benchmark both times.
 - This table.
 - **Diagnostics → Copy report**, taken before you close Lith, because it covers the current run.
 - `%LOCALAPPDATA%\Lith\ffmpeg.log`, and `%LOCALAPPDATA%\Lith\crash.log` if it exists.
-- One bad clip, if you have one.
+- A short clip recorded with test content, if it demonstrates the problem.
 
-Check them for private content first. The report leaves out your home folder's name but can name clip files, the logs can contain full paths, and a clip shows your screen and records your voice.
+Do not publish private recordings or sensitive logs. Review and redact what you share first. The report leaves out your home folder's name but can name clip files, the logs can contain full paths, and a clip shows your screen and records your voice.

@@ -3,7 +3,9 @@ description: Something in Lith does not work
 body:
   - type: markdown
     attributes:
-      value: Check reports, logs and clips for private content before you attach them.
+      value: >-
+        This is public. Use a synthetic clip or a redacted log; never attach private recordings or sensitive diagnostics.
+        For a suspected vulnerability, follow [security reporting](https://github.com/ariisadev/lith/security/policy) instead.
   - type: textarea
     attributes:
       label: What happened

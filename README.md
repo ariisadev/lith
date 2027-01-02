@@ -328,14 +328,7 @@ Smart Export writes an H.264 copy beside the original and keeps every audio trac
 
 ## Development
 
-Running the full test suite requires `ffmpeg` (with `libx264`) and `ffprobe` on `PATH`, plus the Linux build packages listed above.
-
-```sh
-cargo fmt --all -- --check
-cargo check --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
+See [Build and checks](CONTRIBUTING.md#build) for platform prerequisites and the exact local commands. Tests use `ffmpeg` (with `libx264`) and `ffprobe` on `PATH`.
 
 <details>
 <summary>Workspace layout and slow tests</summary>
