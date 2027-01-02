@@ -75,7 +75,27 @@ impl App {
                             format!("{} FPS", shown.target_fps)
                         },
                     ),
-                    ("Encoder", or_dash(&shown.encoder)),
+                    ("Graphics adapter vendors", or_dash(&self.adapter_vendors)),
+                    (
+                        "Available encoders",
+                        self.able.as_ref().map_or_else(
+                            || "Checking…".into(),
+                            |able| {
+                                let working = able
+                                    .iter()
+                                    .map(|(name, _)| *name)
+                                    .filter(|name| *name != "Auto")
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                if working.is_empty() {
+                                    "None verified".into()
+                                } else {
+                                    working
+                                }
+                            },
+                        ),
+                    ),
+                    ("Selected encoder", or_dash(&shown.encoder)),
                     (
                         "Continuous recording",
                         shown

@@ -1474,9 +1474,11 @@ fn writer(
     settings: Settings,
     shared: &Shared,
     resumed: Option<Resumed>,
+    detect: crate::encoder::session::Detect,
 ) -> io::Result<()> {
     let size = settings.width.zip(settings.height);
-    let (mut selected, mut encoder) = crate::encoder::detect(&settings.encoder)?;
+    let mut encoder = crate::encoder::session::Selection::start(&settings.encoder, detect)?;
+    let mut announce_fallback = encoder.fallback.is_some();
     // Who chooses the processor gets the full size. Automatic must not hand it more than it can do.
     let fit = settings.encoder != "Software";
     let mut previous: Option<Plan> = None;
@@ -1503,11 +1505,19 @@ fn writer(
         let inputs = AudioInputs::open(&dir, &settings, shared);
         let current = inputs.titles(settings.audio_tracks);
         let picture = size.or(video.format.map(|format| (format.width, format.height)));
-        let plan = Plan::new(&encoder, picture.unwrap_or_default(), fit, &settings.codec);
+        let plan = Plan::new(
+            &encoder.args,
+            picture.unwrap_or_default(),
+            fit,
+            &settings.codec,
+        );
         if settings.codec == "HEVC" && plan.codec != Codec::Hevc {
             let mut warning = shared.warning.lock().unwrap();
             warning.get_or_insert_with(|| {
-                format!("{selected} cannot record in HEVC here, so H.264 is used")
+                format!(
+                    "{} cannot record in HEVC here, so H.264 is used",
+                    encoder.name
+                )
             });
         }
         // Pieces of two codecs, sizes or sets of tracks cannot be joined.
@@ -1518,9 +1528,25 @@ fn writer(
         {
             series += 1;
         }
+        let mut description = describe_encoder(&encoder.name, &plan, picture);
+        if let Some(reason) = &encoder.fallback {
+            description.push_str(&format!(
+                " ({}×{}, {} FPS, target {} kbit/s; fallback: {reason})",
+                plan.width, plan.height, settings.fps, settings.bitrate
+            ));
+            if std::mem::take(&mut announce_fallback) {
+                // Warn once; Diagnostics retains the reason even after the toast is dismissed.
+                let mut warning = shared.warning.lock().unwrap();
+                let mut switched = format!("Switching to {description}");
+                if let Some(other) = warning.take() {
+                    switched.push_str(&format!(". {other}"));
+                }
+                *warning = Some(switched);
+            }
+        }
         {
             let mut report = shared.report.lock().unwrap();
-            report.encoder = describe_encoder(&selected, &plan, picture);
+            report.encoder = description;
             report.plan = Some(plan.clone());
             report.series = series;
             report.audio = inputs.describe(&settings);
@@ -1557,9 +1583,14 @@ fn writer(
             }
             End::Interrupted(reason) => Some(reason),
             End::EncoderFailed(error) => {
-                if settings.encoder == "Auto" && selected != "Software" {
-                    (selected, encoder) = crate::encoder::detect("Software")?;
-                }
+                let why = if video.previous.is_none_or(|(_, written)| written == 0) {
+                    "FFmpeg failed before accepting frames"
+                } else if error.kind() == io::ErrorKind::TimedOut {
+                    "FFmpeg stopped accepting frames (timeout)"
+                } else {
+                    "FFmpeg stopped accepting frames"
+                };
+                announce_fallback = encoder.after_failure(why, detect)?;
                 Some(error.to_string())
             }
         };
@@ -1578,9 +1609,13 @@ fn writer(
                 )));
             }
             eprintln!("Lith: restarting encoder: {reason}");
-            *shared.warning.lock().unwrap() = Some(format!(
-                "Recording resumed with {selected} after an interruption: {reason}"
-            ));
+            // The new software plan will say exactly which codec and size it will record.
+            if !announce_fallback {
+                *shared.warning.lock().unwrap() = Some(format!(
+                    "Recording resumed with {} after an interruption: {reason}",
+                    encoder.name
+                ));
+            }
         }
     }
     unreachable!("the run counter is unbounded")
@@ -2119,7 +2154,15 @@ impl FfmpegRecorder {
             ..BufferReport::default()
         };
         let gate = buffer.gate.clone();
-        Self::launch(settings, dir, capture, Some(resumed), report, gate)
+        Self::launch(
+            settings,
+            dir,
+            capture,
+            Some(resumed),
+            report,
+            gate,
+            crate::encoder::detect,
+        )
     }
 
     fn start_in(
@@ -2136,7 +2179,15 @@ impl FfmpegRecorder {
         + 'static,
     ) -> Self {
         let report = BufferReport::default();
-        Self::launch(settings, dir, capture, None, report, Arc::default())
+        Self::launch(
+            settings,
+            dir,
+            capture,
+            None,
+            report,
+            Arc::default(),
+            crate::encoder::detect,
+        )
     }
 
     fn launch(
@@ -2154,6 +2205,7 @@ impl FfmpegRecorder {
         resumed: Option<Resumed>,
         report: BufferReport,
         gate: Arc<Mutex<Known>>,
+        detect: crate::encoder::session::Detect,
     ) -> Self {
         // Footage that is continued already uses some of what was free before.
         let free = crate::platform::free_space(&dir).map(|free| free + report.bytes);
@@ -2183,7 +2235,7 @@ impl FfmpegRecorder {
             let error = error.clone();
             let shared = shared.clone();
             std::thread::spawn(move || {
-                if let Err(e) = writer(receiver, dir, settings, &shared, resumed) {
+                if let Err(e) = writer(receiver, dir, settings, &shared, resumed, detect) {
                     shared.microphone_mute.set_available(false);
                     if !shared.stop.load(Ordering::Relaxed) {
                         error.lock().unwrap().get_or_insert_with(|| e.to_string());
@@ -3005,26 +3057,32 @@ pub(crate) mod tests {
         }
     }
 
+    fn kill_encoder(pid: u32) {
+        #[cfg(unix)]
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+            };
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+            assert!(!handle.is_null());
+            let result = unsafe { TerminateProcess(handle, 42) };
+            unsafe { CloseHandle(handle) };
+            assert_ne!(result, 0);
+        }
+    }
+
+    fn simulated_card(mode: &str) -> io::Result<(String, Vec<String>)> {
+        // Both children really encode; only the hardware identity is simulated.
+        let (_, args) = crate::encoder::detect("Software")?;
+        Ok((mode.to_owned(), args))
+    }
+
     #[test]
     fn saves_live_replays_and_recovers_after_encoder_exit() {
         use std::sync::atomic::AtomicU32;
-
-        fn kill_encoder(pid: u32) {
-            #[cfg(unix)]
-            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
-            #[cfg(windows)]
-            {
-                use windows_sys::Win32::Foundation::CloseHandle;
-                use windows_sys::Win32::System::Threading::{
-                    OpenProcess, PROCESS_TERMINATE, TerminateProcess,
-                };
-                let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-                assert!(!handle.is_null());
-                let result = unsafe { TerminateProcess(handle, 42) };
-                unsafe { CloseHandle(handle) };
-                assert_ne!(result, 0);
-            }
-        }
 
         let root = std::env::temp_dir().join(format!(
             "lith-live-test-{}-{}",
@@ -3049,42 +3107,51 @@ pub(crate) mod tests {
                 duration: 8,
                 fps: 30,
                 bitrate: 3000,
-                encoder: "Software".into(),
+                encoder: "NVENC".into(),
                 audio: false,
                 ..Settings::default()
             };
             let sent = sent.clone();
             let dropped = dropped.clone();
-            FfmpegRecorder::start_in(settings, dir, move |sender, stop, _, fps, queued| {
-                sender
-                    .try_send(FrameMessage::Format(Format {
-                        width: 320,
-                        height: 180,
-                        pixel: "bgra",
-                    }))
-                    .map_err(io::Error::other)?;
-                let origin = Instant::now();
-                let mut index = 0u32;
-                while !stop.load(Ordering::Relaxed) {
-                    let time = origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
-                    std::thread::sleep(time.saturating_duration_since(Instant::now()));
-                    if !queued.claim(1000) {
-                        dropped.fetch_add(1, Ordering::Relaxed);
-                    } else if sender
-                        .try_send(FrameMessage::Frame(
-                            time,
-                            vec![index as u8; 320 * 180 * 4].into(),
-                        ))
-                        .is_ok()
-                    {
-                        sent.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        queued.release();
+            FfmpegRecorder::launch(
+                settings,
+                dir,
+                move |sender, stop, _, fps, queued| {
+                    sender
+                        .try_send(FrameMessage::Format(Format {
+                            width: 320,
+                            height: 180,
+                            pixel: "bgra",
+                        }))
+                        .map_err(io::Error::other)?;
+                    let origin = Instant::now();
+                    let mut index = 0u32;
+                    while !stop.load(Ordering::Relaxed) {
+                        let time =
+                            origin + Duration::from_secs_f64(f64::from(index) / f64::from(fps));
+                        std::thread::sleep(time.saturating_duration_since(Instant::now()));
+                        if !queued.claim(1000) {
+                            dropped.fetch_add(1, Ordering::Relaxed);
+                        } else if sender
+                            .try_send(FrameMessage::Frame(
+                                time,
+                                vec![index as u8; 320 * 180 * 4].into(),
+                            ))
+                            .is_ok()
+                        {
+                            sent.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            queued.release();
+                        }
+                        index += 1;
                     }
-                    index += 1;
-                }
-                Ok(())
-            })
+                    Ok(())
+                },
+                None,
+                BufferReport::default(),
+                Arc::default(),
+                simulated_card,
+            )
         };
 
         let mut recorder = start(buffer.clone());
@@ -3100,6 +3167,7 @@ pub(crate) mod tests {
         assert!(recorder.is_active());
         let report = recorder.report();
         assert!(report.bytes > 0 && report.bytes <= BUFFER_BYTES);
+        assert!(report.encoder.starts_with("NVENC"));
         // One crash resumes in a new encoder and keeps the finished segments.
         let gate = recorder.shared.gate.clone();
         let lock = gate.lock().unwrap();
@@ -3118,7 +3186,16 @@ pub(crate) mod tests {
                 && recorder.report().available_seconds >= 5.8
         });
         assert_eq!(recorder.error.lock().unwrap().clone(), None);
-        assert!(recorder.take_warning().unwrap().contains("resumed"));
+        assert!(
+            recorder
+                .take_warning()
+                .unwrap()
+                .contains("Switching to Software")
+        );
+        let selected = recorder.report().encoder;
+        assert!(selected.starts_with("Software, H.264"));
+        assert!(selected.contains("fallback: NVENC FFmpeg stopped accepting frames"));
+        assert!(selected.contains("320×180, 30 FPS, target 3000 kbit/s"));
         let joined = recorder.snapshot().unwrap().save().unwrap();
         // Repeated crashes stop the recorder with the replay still recoverable.
         let last = std::cell::Cell::new(None);
@@ -4074,10 +4151,31 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "requires a private PipeWire graph with pipewire-pulse"]
     fn isolated_desktop_audio_stays_in_sync_with_video() {
+        isolated_desktop_sync(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a private Pulse-compatible server"]
+    fn isolated_desktop_audio_stays_in_sync_after_hardware_fallback() {
+        isolated_desktop_sync(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn isolated_desktop_sync(fail_card: bool) {
         assert_eq!(std::env::var("LITH_ISOLATED_PIPEWIRE").as_deref(), Ok("1"));
+        let sink = if fail_card {
+            "lith-fallback"
+        } else {
+            "lith-sync"
+        };
         assert!(
             Command::new("pactl")
-                .args(["load-module", "module-null-sink", "sink_name=lith-sync"])
+                .args([
+                    "load-module",
+                    "module-null-sink",
+                    &format!("sink_name={sink}")
+                ])
                 .stdout(Stdio::null())
                 .status()
                 .unwrap()
@@ -4087,7 +4185,7 @@ pub(crate) mod tests {
             Command::new("ffmpeg")
                 .args(["-v", "quiet", "-nostdin", "-re", "-f", "lavfi", "-i"])
                 .args(["sine=f=440:r=48000", "-af", "volume=4", "-ac", "2"])
-                .args(["-f", "pulse", "-device", "lith-sync", "tone"])
+                .args(["-f", "pulse", "-device", sink, "tone"])
                 .spawn()
                 .unwrap(),
         );
@@ -4097,8 +4195,8 @@ pub(crate) mod tests {
             output: buffer.0.join("clips"),
             duration: 20,
             fps: 30,
-            encoder: "Software".into(),
-            audio_source: "lith-sync.monitor".into(),
+            encoder: if fail_card { "NVENC" } else { "Software" }.into(),
+            audio_source: format!("{sink}.monitor"),
             ..Settings::default()
         };
         fs::create_dir(&settings.output).unwrap();
@@ -4132,8 +4230,19 @@ pub(crate) mod tests {
                 Ok(())
             }
         };
-        let mut recorder =
-            FfmpegRecorder::start_in(settings.clone(), buffer.0.clone(), capture(flash.clone()));
+        let mut recorder = if fail_card {
+            FfmpegRecorder::launch(
+                settings.clone(),
+                buffer.0.clone(),
+                capture(flash.clone()),
+                None,
+                BufferReport::default(),
+                Arc::default(),
+                simulated_card,
+            )
+        } else {
+            FfmpegRecorder::start_in(settings.clone(), buffer.0.clone(), capture(flash.clone()))
+        };
         let wait = |recorder: &FfmpegRecorder, seconds: f64| {
             let deadline = Instant::now() + Duration::from_secs(20);
             while recorder.report().available_seconds < seconds {
@@ -4143,13 +4252,28 @@ pub(crate) mod tests {
             }
         };
         wait(&recorder, 3.8);
-        // Turned off for a moment while the sound goes on, then on again.
-        recorder.halt();
         let before = recorder.report().available_seconds;
-        std::thread::sleep(Duration::from_millis(1300));
-        let kept = recorder.hand_over().unwrap();
-        let mut recorder = FfmpegRecorder::resume(settings, kept, capture(flash));
-        wait(&recorder, before + 3.8);
+        if fail_card {
+            let committed = recorder.snapshot().unwrap().save().unwrap();
+            let original = fs::read(&committed).unwrap();
+            kill_encoder(recorder.report().encoder_pid.unwrap());
+            wait(&recorder, before + 3.8);
+            assert!(recorder.report().encoder.starts_with("Software, H.264"));
+            assert!(
+                recorder
+                    .take_warning()
+                    .unwrap()
+                    .contains("Switching to Software")
+            );
+            assert_eq!(fs::read(committed).unwrap(), original);
+        } else {
+            // Turned off for a moment while the sound goes on, then on again.
+            recorder.halt();
+            std::thread::sleep(Duration::from_millis(1300));
+            let kept = recorder.hand_over().unwrap();
+            recorder = FfmpegRecorder::resume(settings, kept, capture(flash));
+            wait(&recorder, before + 3.8);
+        }
         // Stop the tone and turn the screen white at the same moment.
         player.0.kill().unwrap();
         white.store(true, Ordering::Relaxed);
