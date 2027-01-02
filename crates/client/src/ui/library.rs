@@ -113,8 +113,8 @@ pub fn duration_ns(path: &Path) -> Result<u64, String> {
     Ok((seconds * 1_000_000_000.0).round() as u64)
 }
 
-/// Inspect the first audio stream used by the renderer, not just its container. In
-/// containers without a stream duration also verify that audio decodes at the trim end.
+/// Inspect the first audio stream used by the renderer, not just its container;
+/// check that its encoded samples reach the saved trim rather than trusting its header alone.
 pub(super) fn music_ns(path: &Path, trim_end: u64) -> Result<u64, String> {
     let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
     let mut probe = crate::platform::background_tool("ffprobe");
@@ -124,8 +124,10 @@ pub(super) fn music_ns(path: &Path, trim_end: u64) -> Result<u64, String> {
             "error",
             "-select_streams",
             "a:0",
+            "-read_intervals",
+            "%+#1",
             "-show_entries",
-            "stream=codec_type,duration",
+            "stream=codec_type,codec_name,duration:format=format_name:packet=pts_time",
             "-of",
             "default=nw=1",
         ])
@@ -149,17 +151,27 @@ pub(super) fn music_ns(path: &Path, trim_end: u64) -> Result<u64, String> {
         return Err("That music is too short for the saved trim.".into());
     }
     let window = trim_end.min(50_000_000);
-    let start = trim_end - window;
+    let mut start = (trim_end - window) as f64 / 1e9;
     let mut decode = crate::platform::background_tool("ffmpeg");
+    decode.args(["-v", "error", "-xerror"]);
+    // Raw MP3 and Ogg Opus durations count encoder delay/padding. For the probe
+    // only, count the same samples against the same packet clock as the saved
+    // trim. Otherwise a renamed, byte-identical file fails precisely at its end.
+    // Playback and export still use the decoder’s normal gapless trimming.
+    let packet_clock = info.lines().any(|l| l == "format_name=mp3")
+        || (info.lines().any(|l| l == "format_name=ogg")
+            && info.lines().any(|l| l == "codec_name=opus"));
+    if packet_clock
+        && let Some(origin) = info
+            .lines()
+            .find_map(|l| l.strip_prefix("pts_time=")?.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    {
+        start += origin;
+        decode.args(["-flags2", "+skip_manual", "-seek_timestamp", "1"]);
+    }
     decode
-        .args([
-            "-v",
-            "error",
-            "-xerror",
-            "-ss",
-            &format!("{:.9}", start as f64 / 1e9),
-            "-i",
-        ])
+        .args(["-ss", &format!("{start:.9}"), "-i"])
         .arg(path)
         .args([
             "-map", "0:a:0", "-t", "0.05", "-ac", "1", "-ar", "8000", "-f", "s16le", "-",

@@ -459,6 +459,38 @@ mod tests {
     }
 
     #[test]
+    fn renamed_gapless_music_relinks_at_its_full_saved_duration() {
+        let root = std::env::temp_dir().join(format!("lith-gapless-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for (ext, bytes) in [
+            (
+                "mp3",
+                include_bytes!("../../../testdata/relink/silence.mp3").as_slice(),
+            ),
+            (
+                "opus",
+                include_bytes!("../../../testdata/relink/silence.opus").as_slice(),
+            ),
+        ] {
+            let original = root.join(format!("original.{ext}"));
+            fs::write(&original, bytes).unwrap();
+            let saved_end = library::music_ns(&original, 0).unwrap();
+            let source = Source::Music(original.clone());
+            let moved = root.join(format!("moved.{ext}"));
+            fs::rename(original, &moved).unwrap();
+            assert!(
+                matches!(inspect(&source, &moved, saved_end, true), Ok(Data::Music(ns)) if ns == saved_end)
+            );
+            assert!(inspect(&source, &moved, saved_end + 1, true).is_err());
+            // The MP3 still advertises its original duration in its Xing header.
+            // Neither that header nor a partial Opus stream may mask missing data.
+            fs::write(&moved, &bytes[..bytes.len() * 2 / 3]).unwrap();
+            assert!(inspect(&source, &moved, saved_end, true).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn inspect_rejects_bad_contents_and_checks_real_audio_trim() {
         let root = std::env::temp_dir().join(format!("lith-asset-probe-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
