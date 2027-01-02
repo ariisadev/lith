@@ -7,7 +7,7 @@ A `v*` tag makes CI build the archives and create a **draft** prerelease. Nothin
 - [ ] The version is the same in `crates/client/Cargo.toml`, `crates/shared/Cargo.toml` and `crates/server/Cargo.toml`, and `Cargo.lock` is up to date.
 - [ ] The checks in [CONTRIBUTING](../CONTRIBUTING.md) pass, and CI is green.
 - [ ] A pull request from a branch called `release/…` is green. It goes through the whole release job, but makes no release. Its artifacts are the packages for the hardware test.
-- [ ] The hardware test is done ([Windows checklist](windows-testing.md)) and its failures are fixed or listed as known limits.
+- [ ] The hardware test is done ([cross-platform evidence sheet](hardware-verification.md), [Windows checklist](windows-testing.md)) and its failures are fixed or listed as known limits.
 - [ ] The release named `SOURCE_RELEASE` in `packaging/ffmpeg.env` holds the source of the FFmpeg in the Windows ZIP (see below).
 - [ ] The date is set in `CHANGELOG.md`, and the release notes in `docs/` are current.
 - [ ] All of the above is committed to `main`.

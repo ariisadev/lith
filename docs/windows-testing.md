@@ -150,6 +150,8 @@ Quit Lith first. This does not touch the copy from the ZIP.
 
 ## Results
 
+Use the [cross-platform evidence sheet](hardware-verification.md) for per-build, per-device results and repeatable A/V sync markers.
+
 | Test | Pass or fail | Notes |
 | --- | --- | --- |
 | Fresh start | | |
