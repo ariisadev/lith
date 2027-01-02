@@ -1,3 +1,6 @@
+pub(crate) mod adapters;
+pub(crate) mod session;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io;

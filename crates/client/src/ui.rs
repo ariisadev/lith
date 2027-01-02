@@ -334,7 +334,7 @@ enum Message {
     Dismiss,
     DiscardChanges,
     Advanced(bool),
-    Able(Vec<(&'static str, bool)>),
+    Able(String, Vec<(&'static str, bool)>),
     ReduceMotion(bool),
     #[cfg(unix)]
     CopyCommand(&'static str),
@@ -566,6 +566,8 @@ struct App {
     advanced: bool,
     /// The encoders that work here, and whether each can do HEVC. None until somebody looked.
     able: Option<Vec<(&'static str, bool)>>,
+    probing_encoders: bool,
+    adapter_vendors: String,
     /// Several clips are being chosen.
     selecting: bool,
     marked: BTreeSet<PathBuf>,
@@ -655,6 +657,8 @@ impl App {
             bars_height: 0.0,
             advanced: false,
             able: None,
+            probing_encoders: false,
+            adapter_vendors: String::new(),
             selecting: false,
             marked: BTreeSet::new(),
             cursor: None,
@@ -839,6 +843,21 @@ impl App {
         }
         // Their height and the gap under them.
         self.bars_height + BARS_BELOW + reveal::EDGE
+    }
+
+    /// Diagnostics and Advanced share one off-thread probe, even if the user switches tabs.
+    fn probe_encoders(&mut self) -> Task<Message> {
+        if self.able.is_some() || self.probing_encoders {
+            return Task::none();
+        }
+        self.probing_encoders = true;
+        blocking(
+            || Ok((crate::encoder::adapters::vendors(), crate::encoder::able())),
+            |result| {
+                let (vendors, able) = result.unwrap_or_default();
+                Message::Able(vendors, able)
+            },
+        )
     }
 
     fn show_tab(&mut self, tab: Tab) {
@@ -1256,6 +1275,9 @@ impl App {
                 self.confirm_delete = false;
                 self.selecting = false;
                 self.marked.clear();
+                if tab == Tab::Diagnostics {
+                    return Task::batch([keep, self.probe_encoders()]);
+                }
                 if tab == Tab::Games {
                     return Task::batch([
                         keep,
@@ -1359,14 +1381,15 @@ impl App {
             Message::Advanced(open) => {
                 self.advanced = open;
                 // Asked once, when somebody looks: it starts FFmpeg for each encoder.
-                if open && self.able.is_none() {
-                    return blocking(
-                        || Ok(crate::encoder::able()),
-                        |able| Message::Able(able.unwrap_or_default()),
-                    );
+                if open {
+                    return self.probe_encoders();
                 }
             }
-            Message::Able(able) => self.able = Some(able),
+            Message::Able(vendors, able) => {
+                self.adapter_vendors = vendors;
+                self.able = Some(able);
+                self.probing_encoders = false;
+            }
             Message::ReduceMotion(on) => {
                 self.form.reduce_motion = on;
                 motion::set_still(on);

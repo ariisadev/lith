@@ -131,7 +131,8 @@ fn check() -> i32 {
         let software = encode("Software").map_err(|error| error.to_string())?;
         let automatic = encode("Auto").map_err(|error| error.to_string())?;
         Ok(format!(
-            "{found}Encoders: {software} works, Automatic uses {automatic}\n  {}",
+            "{found}Graphics adapter vendors: {}\nEncoders: {software} works, Automatic uses {automatic}\n  {}",
+            encoder::adapters::vendors(),
             encoder::survey().join("\n  ")
         ))
     });
